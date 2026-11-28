@@ -185,11 +185,18 @@ fn dimer_errors(
 /// gates below.
 #[test]
 fn singleband_atomic_limit_crosscheck() {
+    check_singleband_atomic_limit(Solver::Ppsc, 1);
+}
+
+/// `singleband_atomic_limit_crosscheck` for a solver selection and
+/// order: the same assertion for the PPSC-like kernels and the XCA
+/// twins.
+fn check_singleband_atomic_limit(sel: Solver, order: usize) {
     let ham = mk_ham(U_HUB, NT + 2);
     let hs = build(1, SectorClass::SpinResolved);
     let ed = EdReference::build(&ham, &hs, &[], &[], BETA);
     for ntau in [NTAU, 64] {
-        let (up, dn) = solve_singleband(&ham, Solver::Ppsc, 1, 200, 0.0, ntau);
+        let (up, dn) = solve_singleband(&ham, sel, order, 200, 0.0, ntau);
         let mut w = 0.0f64;
         for m in 1..ntau {
             let tau = BETA * m as f64 / ntau as f64;
@@ -197,8 +204,17 @@ fn singleband_atomic_limit_crosscheck() {
                 .max((up[m] - ed.greens_tau(0, tau)).abs())
                 .max((dn[m] - ed.greens_tau(1, tau)).abs());
         }
-        println!("atomic crosscheck ntau {ntau}: max |G-Ged| {w:.3e}");
+        println!("atomic crosscheck {sel:?} order {order} ntau {ntau}: max |G-Ged| {w:.3e}");
         assert!(w < 1e-6, "atomic quadrature error too large: {w:.3e}");
+    }
+}
+
+/// Solver-selection parity: XCA order 1 and order 2 on the atomic-limit
+/// cross-check, same assertion as `singleband_atomic_limit_crosscheck`.
+#[test]
+fn singleband_atomic_limit_crosscheck_xca() {
+    for order in [1usize, 2] {
+        check_singleband_atomic_limit(Solver::Xca, order);
     }
 }
 

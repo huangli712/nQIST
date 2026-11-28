@@ -288,7 +288,7 @@ fn threeband_ed_selfchecks() {
 /// Dyson quadrature error) and must equal the ED Lehmann result. The
 /// residual must also shrink under grid refinement, which identifies
 /// it as quadrature error.
-fn atomic_crosscheck_error(ntau: usize) -> f64 {
+fn atomic_crosscheck_error(sel: Solver, order: usize, ntau: usize) -> f64 {
     use nqist::ed::EdReference;
     let hs = build(3, SectorClass::SpinResolved);
     let ham = mk_ham(U_HUB, J_HUND, CRYSTAL, NT + 2);
@@ -312,7 +312,8 @@ fn atomic_crosscheck_error(ntau: usize) -> f64 {
         });
     }
     let verts = up_verts(&hs);
-    let mut solver = ImpuritySolver::new(NT, ntau, BETA, 0.02, 5, 1, hs.clone(), ham.clone());
+    let mut solver =
+        ImpuritySolver::with_solver(NT, ntau, BETA, 0.02, 5, sel, order, hs.clone(), ham.clone());
     solver.solve_atomic();
     solver.pp_step(-1, &ints);
     solver.pp_step(-1, &ints);
@@ -328,10 +329,10 @@ fn atomic_crosscheck_error(ntau: usize) -> f64 {
     worst
 }
 
-#[test]
-fn threeband_atomic_limit_crosscheck() {
-    let coarse = atomic_crosscheck_error(NTAU);
-    let fine = atomic_crosscheck_error(2 * NTAU);
+/// `threeband_atomic_limit_crosscheck` for a solver selection and order.
+fn check_threeband_atomic_limit(sel: Solver, order: usize) {
+    let coarse = atomic_crosscheck_error(sel, order, NTAU);
+    let fine = atomic_crosscheck_error(sel, order, 2 * NTAU);
     println!(
         "atomic crosscheck [three-band]: worst |G_solver - G_ed| = {coarse:.3e} (ntau {NTAU}), {fine:.3e} (ntau {})",
         2 * NTAU
@@ -344,6 +345,20 @@ fn threeband_atomic_limit_crosscheck() {
         fine < 0.2 * coarse,
         "atomic: residual must shrink under grid refinement: {coarse:.3e} -> {fine:.3e}"
     );
+}
+
+#[test]
+fn threeband_atomic_limit_crosscheck() {
+    check_threeband_atomic_limit(Solver::Ppsc, 1);
+}
+
+/// Solver-selection parity: XCA order 1 and order 2 on the atomic-limit
+/// cross-check, same assertion as `threeband_atomic_limit_crosscheck`.
+#[test]
+fn threeband_atomic_limit_crosscheck_xca() {
+    for order in [1usize, 2] {
+        check_threeband_atomic_limit(Solver::Xca, order);
+    }
 }
 
 // ------------------------------------------------------------------
@@ -375,9 +390,14 @@ fn dimer_errors(
 /// three-band vertex algebra would not follow the scaling.
 #[test]
 fn threeband_dimer_nca_scaling() {
+    check_threeband_dimer_nca_scaling(Solver::Ppsc);
+}
+
+/// `threeband_dimer_nca_scaling` for the order-1 solver selection.
+fn check_threeband_dimer_nca_scaling(sel: Solver) {
     let ham = mk_ham(U_HUB, J_HUND, CRYSTAL, NT + 2);
-    let full = dimer_errors(&ham, Solver::Ppsc, 1, 1.0);
-    let half = dimer_errors(&ham, Solver::Ppsc, 1, 0.5);
+    let full = dimer_errors(&ham, sel, 1, 1.0);
+    let half = dimer_errors(&ham, sel, 1, 0.5);
     println!(
         "scaling [three-band]: NCA err {full:?} at V, {half:?} at V/2, ratios {:.4} {:.4} {:.4}",
         half[0] / full[0],
@@ -390,6 +410,13 @@ fn threeband_dimer_nca_scaling() {
             "orbital {o}: errors must shrink with the hybridization: {full:?} vs {half:?}"
         );
     }
+}
+
+/// Solver-selection parity: XCA order 1 on the hybridization-scaling
+/// diagnostic, same assertion as `threeband_dimer_nca_scaling`.
+#[test]
+fn threeband_dimer_nca_scaling_xca() {
+    check_threeband_dimer_nca_scaling(Solver::Xca);
 }
 
 /// Regression gate of the OCA Green's-function statistics sign on the
@@ -411,13 +438,29 @@ fn threeband_dimer_nca_scaling() {
 #[test]
 #[ignore = "heavy (~8 min); run via scripts/heavy_gates.sh"]
 fn threeband_dimer_oca_hybridization_scaling() {
+    check_threeband_dimer_order2_hybridization_scaling(Solver::Ppsc);
+}
+
+/// Solver-selection parity: XCA order 2 against XCA order 1 on the
+/// hybridization-scaling gate, same assertions as
+/// `threeband_dimer_oca_hybridization_scaling`. A default gate: XCA(2)
+/// solves this dimer in seconds where the native OCA needs ~145 s per
+/// solve (measured 34 s; errors identical to the native gate).
+#[test]
+fn threeband_dimer_xca_oca_hybridization_scaling() {
+    check_threeband_dimer_order2_hybridization_scaling(Solver::Xca);
+}
+
+/// `threeband_dimer_oca_hybridization_scaling` for a solver selection:
+/// its order 2 against its order 1 at V, V/2 and V/4.
+fn check_threeband_dimer_order2_hybridization_scaling(sel: Solver) {
     let ham = density_ham();
     let scales = [1.0f64, 0.5, 0.25];
     let mut oca = Vec::new();
     let mut nca = Vec::new();
     for &vscale in &scales {
-        let o = dimer_errors(&ham, Solver::Ppsc, 2, vscale);
-        let n = dimer_errors(&ham, Solver::Ppsc, 1, vscale);
+        let o = dimer_errors(&ham, sel, 2, vscale);
+        let n = dimer_errors(&ham, sel, 1, vscale);
         println!("scaling [three-band] hybridization x{vscale}: OCA err {o:?}, NCA err {n:?}");
         oca.push(o);
         nca.push(n);

@@ -1318,8 +1318,12 @@ fn check_two_band_nca(sel: Sel, tol: Tol) {
             r.split_whitespace().last().unwrap(),
         );
         let (o, rf) = (o.parse::<f64>().unwrap(), rf.parse::<f64>().unwrap());
+        // as in the single-band gate, the comparison floor of the printed
+        // errors is 1e-10: near convergence the error (~1e-8) is a difference
+        // of nearly cancelling quantities and responds to round-off-level
+        // changes of the quadrature weights
         assert!(
-            (o - rf).abs() <= 1e-5 * rf.abs().max(1e-300),
+            (o - rf).abs() <= 1e-5 * rf.abs().max(1e-300) || (o - rf).abs() <= 1e-10,
             "iter err {our} vs {r}"
         );
     }

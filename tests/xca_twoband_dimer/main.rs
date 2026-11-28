@@ -183,6 +183,11 @@ fn twoband_test_reference_matches_ed_module() {
 /// in the dense-block vertex algebra would not follow the scaling.
 #[test]
 fn kanamori_dimer_scaling() {
+    check_kanamori_dimer_scaling(Solver::Ppsc);
+}
+
+/// `kanamori_dimer_scaling` for the order-1 solver selection.
+fn check_kanamori_dimer_scaling(sel: Solver) {
     use nqist::ed::{BathCoupling, EdReference};
     use nqist::hamilton::LocalHamiltonian::TwoBandKanamori;
     let hs = build(2, SectorClass::SpinResolved);
@@ -224,7 +229,7 @@ fn kanamori_dimer_scaling() {
                 },
             ];
             let ed = EdReference::build(ham, &hs, &bath, &[], BETA);
-            let (g0, g1) = solve_twoband_ham(ham, Solver::Ppsc, 1, 200, V1 * scale, V2 * scale);
+            let (g0, g1) = solve_twoband_ham(ham, sel, 1, 200, V1 * scale, V2 * scale);
             let mut err = [0.0f64; 2];
             for i in 1..NTAU {
                 let tau = dtau * i as f64;
@@ -247,6 +252,13 @@ fn kanamori_dimer_scaling() {
             "errors must shrink with the hybridization: {errs:?}"
         );
     }
+}
+
+/// Solver-selection parity: XCA order 1 on the hybridization-scaling
+/// diagnostic, same assertion as `kanamori_dimer_scaling`.
+#[test]
+fn kanamori_dimer_scaling_xca() {
+    check_kanamori_dimer_scaling(Solver::Xca);
 }
 
 /// Tier 2 gate: real-time NCA with the full Kanamori variant. Two
@@ -1596,6 +1608,11 @@ fn check_kanamori_dimer_bz_field_vs_ed(sel: Solver) {
 /// subtle issue would show a visibly larger deviation than density).
 #[test]
 fn kanamori_atomic_limit_crosscheck() {
+    check_kanamori_atomic_limit(Solver::Ppsc, 1);
+}
+
+/// `kanamori_atomic_limit_crosscheck` for a solver selection and order.
+fn check_kanamori_atomic_limit(sel: Solver, order: usize) {
     use nqist::ed::EdReference;
     use nqist::hamilton::LocalHamiltonian::{TwoBand, TwoBandKanamori};
     let hs = build(2, SectorClass::SpinResolved);
@@ -1661,7 +1678,17 @@ fn kanamori_atomic_limit_crosscheck() {
     ];
     let dtau = BETA / NTAU as f64;
     for (tag, ham) in [("density", &density), ("kanamori", &kanamori)] {
-        let mut solver = ImpuritySolver::new(NT, NTAU, BETA, 0.02, 5, 1, hs.clone(), ham.clone());
+        let mut solver = ImpuritySolver::with_solver(
+            NT,
+            NTAU,
+            BETA,
+            0.02,
+            5,
+            sel,
+            order,
+            hs.clone(),
+            ham.clone(),
+        );
         solver.solve_atomic();
         solver.pp_step(-1, &pp_ints);
         solver.pp_step(-1, &pp_ints);
@@ -1675,11 +1702,22 @@ fn kanamori_atomic_limit_crosscheck() {
                 worst = worst.max(d);
             }
         }
-        println!("atomic crosscheck [{tag}]: worst |G_solver - G_ed| = {worst:.3e}");
+        println!(
+            "atomic crosscheck [{tag}] {sel:?} order {order}: worst |G_solver - G_ed| = {worst:.3e}"
+        );
         assert!(
             worst < 1e-6,
             "atomic [{tag}]: quadrature-level expected, got {worst:.3e}"
         );
+    }
+}
+
+/// Solver-selection parity: XCA order 1 and order 2 on the atomic-limit
+/// cross-check, same assertion as `kanamori_atomic_limit_crosscheck`.
+#[test]
+fn kanamori_atomic_limit_crosscheck_xca() {
+    for order in [1usize, 2] {
+        check_kanamori_atomic_limit(Solver::Xca, order);
     }
 }
 
@@ -1984,4 +2022,36 @@ fn xca_twoband_dimer_converges_to_exact() {
         errors[2][0] < 0.2 * errors[1][0] && errors[2][1] < 0.2 * errors[1][1],
         "{errors:?}"
     );
+}
+
+/// Solver-selection parity on the density dimer: XCA order 1 and
+/// order 2 against the same exact reference, with the same budgets as
+/// `xca_twoband_dimer_converges_to_exact` (which runs the PPSC-like
+/// route at these orders).
+#[test]
+fn density_dimer_xca_nca_oca_vs_exact() {
+    let hs = build(2, SectorClass::SpinResolved);
+    let ham = TwoBand {
+        mu: 0.0,
+        u: vec![U_HUB; NT + 2],
+        j: vec![J_HUND; NT + 2],
+        delta: vec![CRYSTAL; NT + 2],
+        bz: vec![0.0; NT + 2],
+    };
+    let dtau = BETA / NTAU as f64;
+    for (order, budget) in [(1usize, 1.1e-2), (2, 1.0e-3)] {
+        let (g0, g1) = solve_twoband_ham(&ham, Solver::Xca, order, 200, V1, V2);
+        let mut err = [0.0f64; 2];
+        for i in 1..NTAU {
+            let e0 = twoband_exact(&ham, &hs, 0, dtau * i as f64);
+            let e1 = twoband_exact(&ham, &hs, 1, dtau * i as f64);
+            err[0] = err[0].max((g0[i] - e0).abs());
+            err[1] = err[1].max((g1[i] - e1).abs());
+        }
+        println!(
+            "density XCA order {order}: max |G-Ged| orb1 {:+.6e} orb2 {:+.6e}",
+            err[0], err[1]
+        );
+        assert!(err[0] < budget && err[1] < budget, "XCA({order}): {err:?}");
+    }
 }

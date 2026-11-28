@@ -8391,9 +8391,9 @@ fn rt_kms_bridge_diagnostic() {
     let proj: Vec<_> = (0..4)
         .map(|c| super::fit::csoe_project_all(ints[c].delta, &rt_fits[c], beta, dtau, h, nt, ntau))
         .collect();
-    // main-repo API (post channel refactor): fit_channels and
-    // add_sigma_mat_xca take OcaChannel views
-    let eq_channels = crate::oca::channels_with_bath(&ints, None);
+    // main-repo API: fit_channels and add_sigma_mat_xca take the XCA
+    // channel views built by `xca::channels`
+    let eq_channels = crate::xca::channels(&ints, None);
     let eq_fits = crate::xca::fit_channels(
         &eq_channels,
         beta,

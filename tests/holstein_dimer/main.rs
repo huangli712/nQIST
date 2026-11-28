@@ -466,8 +466,13 @@ fn check_holstein_coupling_normalization_scan(sel: Solver) {
 /// vertex algebra would not follow the scaling.
 #[test]
 fn holstein_dimer_nca_scaling() {
-    let full = dimer_error(Solver::Ppsc, 1, 1.0);
-    let half = dimer_error(Solver::Ppsc, 1, 0.5);
+    check_holstein_dimer_nca_scaling(Solver::Ppsc);
+}
+
+/// `holstein_dimer_nca_scaling` for the order-1 solver selection.
+fn check_holstein_dimer_nca_scaling(sel: Solver) {
+    let full = dimer_error(sel, 1, 1.0);
+    let half = dimer_error(sel, 1, 0.5);
     println!(
         "scaling [holstein]: NCA err {full:.6e} at V, {half:.6e} at V/2"
     );
@@ -475,6 +480,13 @@ fn holstein_dimer_nca_scaling() {
         half < 0.5 * full,
         "errors must shrink with the hybridization: {full:.6e} vs {half:.6e}"
     );
+}
+
+/// Solver-selection parity: XCA order 1 on the hybridization-scaling
+/// diagnostic, same assertion as `holstein_dimer_nca_scaling`.
+#[test]
+fn holstein_dimer_nca_scaling_xca() {
+    check_holstein_dimer_nca_scaling(Solver::Xca);
 }
 
 /// Equilibrium gate: NCA and OCA against the phonon ED with the
