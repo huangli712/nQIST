@@ -1,0 +1,9 @@
+# exact diagonalization (pyed, the full Hamiltonian of the model) and the errors of the TRIQS/xca reference against it
+# G_tau_dense.txt: G(tau) on tau_dense.txt (2001 points from 0 to beta), columns (mu, kap) of the flavours, flattened
+obs_n0 0.44944676525122174
+obs_n1 0.44944676525122107
+obs_n0n1 1.1318108719927546e-06
+err_m1 0.012962088688065476
+err_m2 0.003512935309567755
+err_m3 0.0008031745793361661
+err_m4 0.00017893683167988228

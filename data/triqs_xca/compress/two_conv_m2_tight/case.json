@@ -1,0 +1,91 @@
+{
+ "generator": "gen_refs.py compress",
+ "adapol": "deps/adapol of TRIQS/xca 35b0c59 (snapshot e601b82), TriqsDLRCompression as fit_hybridization calls it",
+ "source": "the bath of two_conv_m2 at the upstream defaults (tol 1e-9, 4 bracket steps), which the reference cannot compress",
+ "beta": 5.0,
+ "lambda": 100.0,
+ "eps": 1e-10,
+ "r": 30,
+ "n_flavor": 4,
+ "tol": 1e-09,
+ "max_upwind_steps": 4,
+ "outcome": "failed",
+ "message": "Adapol: Compression failed to achieve the desired accuracy 1.00E-09 after 4 steps, with final error 5.24E-05. Consider increasing max_upwind_steps or relaxing tol.",
+ "n_poles": null,
+ "aaa_steps": null,
+ "error": null,
+ "quadrature_lambda": 199.89294616193018,
+ "passes": [
+  [
+   6,
+   9,
+   5.18505455652104e-09,
+   7.247043374857534e-08
+  ],
+  [
+   7,
+   7,
+   5.345310473746116e-05,
+   0.0005271885692178906
+  ],
+  [
+   8,
+   7,
+   5.345310517506779e-05,
+   0.0005271884902743569
+  ],
+  [
+   9,
+   7,
+   5.23911127480712e-05,
+   0.00048722260966525935
+  ]
+ ],
+ "cleanup_log_last": [
+  [
+   [
+    0,
+    1,
+    2,
+    3,
+    12,
+    13,
+    14,
+    15
+   ],
+   [
+    13,
+    11,
+    4
+   ]
+  ],
+  [
+   [
+    3,
+    4,
+    6,
+    7
+   ],
+   [
+    14,
+    8
+   ]
+  ],
+  [
+   [],
+   []
+  ]
+ ],
+ "time_s": 0.0223085880279541,
+ "files": {
+  "dlr_rf": "DLR frequencies w_k scaled by beta",
+  "coefs": "DLR coefficients of the bath (r x n*n), the residues of the input sum of poles",
+  "Z": "sample points i w_k / beta in the order of the DLR Matsubara mesh",
+  "F": "the input sum of poles at Z",
+  "aaa_*": "row s = state after s AAA steps: support (indices into Z), weights, residual, fitting mask (1 = still a fitting point), raw poles (complex, sorted by real part); *_final = after the cleanup of Froissart doublets",
+  "aaa_counts": "row s = state after s+1 AAA steps: (steps, support points before the cleanup, after it, poles before, after)",
+  "pass_counts": "one row per pass: (AAA steps, poles, meets the tolerance)",
+  "pass_*": "one row per pass of the search over the step count: steps, real poles, error (imaginary time L2), AAA residual",
+  "poles, residues": "result of the search"
+ }
+}

@@ -1,0 +1,8 @@
+beta 5.0
+lambda 100.0
+max_upwind_steps 12
+tol 1e-08
+outcome 1.0
+n_poles 9
+aaa_steps 5
+error 5.205910103694439e-09

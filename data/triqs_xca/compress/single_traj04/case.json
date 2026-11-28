@@ -1,0 +1,62 @@
+{
+ "generator": "gen_refs.py compress",
+ "adapol": "deps/adapol of TRIQS/xca 35b0c59 (snapshot e601b82), TriqsDLRCompression as fit_hybridization calls it",
+ "source": "bath of iteration 4 of the order-1 DMFT run from the free bath (err 8.7e-01, 37 iterations)",
+ "beta": 10.0,
+ "lambda": 200.0,
+ "eps": 1e-10,
+ "r": 36,
+ "n_flavor": 2,
+ "tol": 1e-09,
+ "max_upwind_steps": 4,
+ "outcome": "ok",
+ "message": "",
+ "n_poles": 13,
+ "aaa_steps": 7,
+ "error": 6.433855893779047e-10,
+ "quadrature_lambda": 399.78589232386037,
+ "passes": [
+  [
+   7,
+   13,
+   6.433855893779047e-10,
+   6.623975435478521e-10
+  ],
+  [
+   3,
+   5,
+   0.0005741963153686957,
+   0.0007371773180992469
+  ],
+  [
+   5,
+   9,
+   9.781367217843838e-07,
+   6.28734053791744e-07
+  ],
+  [
+   6,
+   11,
+   8.995052241332032e-08,
+   6.720066023567276e-08
+  ]
+ ],
+ "cleanup_log_last": [
+  [
+   [],
+   []
+  ]
+ ],
+ "time_s": 0.009678363800048828,
+ "files": {
+  "dlr_rf": "DLR frequencies w_k scaled by beta",
+  "coefs": "DLR coefficients of the bath (r x n*n), the residues of the input sum of poles",
+  "Z": "sample points i w_k / beta in the order of the DLR Matsubara mesh",
+  "F": "the input sum of poles at Z",
+  "aaa_*": "row s = state after s AAA steps: support (indices into Z), weights, residual, fitting mask (1 = still a fitting point), raw poles (complex, sorted by real part); *_final = after the cleanup of Froissart doublets",
+  "aaa_counts": "row s = state after s+1 AAA steps: (steps, support points before the cleanup, after it, poles before, after)",
+  "pass_counts": "one row per pass: (AAA steps, poles, meets the tolerance)",
+  "pass_*": "one row per pass of the search over the step count: steps, real poles, error (imaginary time L2), AAA residual",
+  "poles, residues": "result of the search"
+ }
+}

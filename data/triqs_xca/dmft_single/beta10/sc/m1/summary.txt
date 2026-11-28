@@ -1,0 +1,15 @@
+eta 0.16695311792422937
+diff_G 6.071713687383351e-09
+n_ppsc_iter 6
+tr_rho 1.0000000000000004
+partition_function_from_ppgf 1.0000000000000004
+dmft_iterations 37
+dmft_converged True
+dmft_final_err 8.715869546296588e-08
+selfconsistency_residual 1.96705020560721e-08
+n_hyb_poles 36
+obs_n_total 0.999999999999969
+obs_docc 0.013949446658266293
+obs_E_int 0.08369667994959776
+density_0 0.4999999999999845
+density_1 0.4999999999999845
