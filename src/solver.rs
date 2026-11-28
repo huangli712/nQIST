@@ -551,9 +551,9 @@ impl ImpuritySolver {
                 Solver::Xca => {
                     assert!(self.order >= 1, "XCA solver needs order >= 1");
                     self.zero_sigma();
-                    let xca_channels = oca::channels_with_bath(pp_ints, self.boson.as_ref());
-                    let fits = if self.order == 1 {
-                        // order 1 reads the raw hybridization: no fit
+                    let xca_channels = xca::channels(pp_ints, self.boson.as_ref());
+                    let fits = if self.order <= 2 {
+                        // orders 1 and 2 read the raw hybridization: no fit
                         xca::unused_fits(xca_channels.len(), self.beta)
                     } else {
                         xca::fit_channels_tol(
@@ -571,17 +571,16 @@ impl ImpuritySolver {
                         dtau: self.beta / self.ntau as f64,
                         pp_g: &self.pp_g,
                     };
-                    for m in 1..=self.order {
-                        xca::add_sigma_mat_xca(
-                            m,
-                            &self.hs,
-                            &xca_channels,
-                            &fits,
-                            &grids,
-                            &integ,
-                            &mut self.pp_sigma,
-                        );
-                    }
+                    xca::sigma_matsubara(
+                        self.order,
+                        &self.hs,
+                        &xca_channels,
+                        &fits,
+                        &grids,
+                        self.kt as i64,
+                        &integ,
+                        &mut self.pp_sigma,
+                    );
                 }
                 Solver::Ipt => panic!("ImpuritySolver cannot run the IPT solver"),
             }
@@ -1087,9 +1086,9 @@ impl ImpuritySolver {
             Solver::Xca => {
                 assert!(self.order >= 1, "XCA solver needs order >= 1");
                 let mut out = vec![vec![Complex::ZERO; self.ntau + 1]; verts.len()];
-                let xca_channels = oca::channels_with_bath(pp_ints, self.boson.as_ref());
-                let fits = if self.order == 1 {
-                    // order 1 reads the raw hybridization: no fit
+                let xca_channels = xca::channels(pp_ints, self.boson.as_ref());
+                let fits = if self.order <= 2 {
+                    // orders 1 and 2 read the raw hybridization: no fit
                     xca::unused_fits(xca_channels.len(), self.beta)
                 } else {
                     xca::fit_channels_tol(
@@ -1107,18 +1106,17 @@ impl ImpuritySolver {
                     dtau: self.beta / self.ntau as f64,
                     pp_g: &self.pp_g,
                 };
-                for m in 1..=self.order {
-                    xca::gf::add_gf_mat_xca(
-                        m,
-                        &self.hs,
-                        &xca_channels,
-                        &fits,
-                        verts,
-                        &grids,
-                        &integ,
-                        &mut out,
-                    );
-                }
+                xca::gf_matsubara(
+                    self.order,
+                    &self.hs,
+                    &xca_channels,
+                    &fits,
+                    verts,
+                    &grids,
+                    self.kt as i64,
+                    &integ,
+                    &mut out,
+                );
                 out
             }
             Solver::Ipt => panic!("ImpuritySolver cannot run the IPT solver"),

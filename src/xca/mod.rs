@@ -17,15 +17,19 @@
 //
 // This module reimplements the algorithm natively on the nQIST
 // Matsubara grid with the KadanoffBaym Gregory quadrature instead of
-// the DLR discretization used upstream; orders 1 and 2 reproduce the
-// existing NCA/OCA kernels and orders >= 3 add the crossing
+// the DLR discretization used upstream; orders 1 and 2 are evaluated
+// on the raw hybridization and reproduce the existing NCA/OCA kernels
+// exactly, orders >= 3 use the SOE separation and add the crossing
 // topologies in between.
 
+pub(crate) mod channel;
 pub(crate) mod gf;
+pub(crate) mod order2;
 pub(crate) mod sigma;
 pub(crate) mod soe;
 pub(crate) mod topology;
 
+pub(crate) use channel::{XcaChannel, channels};
 pub(crate) use sigma::add_sigma_mat_xca;
 pub(crate) use soe::{FIT_TOL_DEFAULT, SoeFit, soe_fit_tol};
 
@@ -48,7 +52,7 @@ pub const W_MAX_DEFAULT: f64 = 12.0;
 /// Fit every hybridization channel of `pp_ints` on the Matsubara grid
 /// with the default tolerance; one `SoeFit` per channel, in order.
 pub(crate) fn fit_channels(
-    channels: &[crate::oca::OcaChannel],
+    channels: &[XcaChannel],
     beta: f64,
     ntau: usize,
     max_poles: usize,
@@ -67,7 +71,7 @@ pub(crate) fn unused_fits(n: usize, beta: f64) -> Vec<SoeFit> {
 /// each channel's SOE on the Matsubara grid). Channels with identical
 /// sample data share one fit.
 pub(crate) fn fit_channels_tol(
-    channels: &[crate::oca::OcaChannel],
+    channels: &[XcaChannel],
     beta: f64,
     ntau: usize,
     max_poles: usize,
@@ -103,6 +107,59 @@ pub(crate) fn fit_channels_tol(
     fits.into_iter()
         .map(|f| f.expect("every channel fitted"))
         .collect()
+}
+
+/// The Matsubara self-energy of the XCA solver of `order`: order 1 on
+/// the raw hybridization (the NCA line), the second order on the raw
+/// hybridization too (the crossing diagrams), and the SOE backbone of
+/// orders `3..=order`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sigma_matsubara(
+    order: usize,
+    hs: &crate::hilbert::HilbertSpace,
+    channels: &[XcaChannel],
+    fits: &[SoeFit],
+    grids: &sigma::Grids,
+    kt: i64,
+    integ: &kadanoffbaym::weights::Integrator,
+    pp_sigma: &mut [kadanoffbaym::types::PseudoGreen],
+) {
+    for m in 1..=order {
+        if m == 2 {
+            order2::add_sigma_mat_raw(
+                hs, channels, grids.ntau, grids.dtau, kt, grids.pp_g, integ, pp_sigma,
+            );
+            continue;
+        }
+        sigma::add_sigma_mat_xca(m, hs, channels, fits, grids, integ, pp_sigma);
+    }
+}
+
+/// The Matsubara single-particle Green's function of the XCA solver of
+/// `order`: order 1 on the raw hybridization (the NCA closure), the
+/// second order on the raw hybridization too (the straddling
+/// diagrams), and the SOE backbone of orders `3..=order`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gf_matsubara(
+    order: usize,
+    hs: &crate::hilbert::HilbertSpace,
+    channels: &[XcaChannel],
+    fits: &[SoeFit],
+    verts: &[crate::nca::GfVertex],
+    grids: &gf::Grids,
+    kt: i64,
+    integ: &kadanoffbaym::weights::Integrator,
+    out: &mut [Vec<kadanoffbaym::complex::Complex>],
+) {
+    for m in 1..=order {
+        if m == 2 {
+            order2::add_gf_mat_raw(
+                hs, channels, verts, grids.ntau, grids.dtau, kt, grids.pp_g, integ, out,
+            );
+            continue;
+        }
+        gf::add_gf_mat_xca(m, hs, channels, fits, verts, grids, integ, out);
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +352,7 @@ mod tests {
         oca::add_gf_mat_oca(
             &hs, &pp_g, &verts, &pp_ints, None, BETA, 5, &integ, &mut want,
         );
-        let channels = oca::channels_with_bath(&pp_ints, None);
+        let channels = channels(&pp_ints, None);
         let fits = fit_channels(&channels, BETA, NTAU, 12, 6.0);
         let grids = gf::Grids {
             ntau: NTAU,
@@ -866,8 +923,9 @@ mod tests {
         let integ = Integrator::new(5);
         let mut want = empty();
         nca::set_sigma_mat(&hs, &pp_g, &pp_ints, &mut want);
-        let channels = oca::channels_with_bath(&pp_ints, None);
-        for d in &oca::build_sigma_diagrams_oca_channels(&hs, &channels) {
+        let channels = channels(&pp_ints, None);
+        let oca_channels = oca::channels_with_bath(&pp_ints, None);
+        for d in &oca::build_sigma_diagrams_oca_channels(&hs, &oca_channels) {
             oca::add_sigma_mat_oca(d, &pp_g, BETA, 5, &integ, &mut want);
         }
         let fits = fit_channels(&channels, BETA, NTAU, 12, 6.0);
@@ -981,7 +1039,7 @@ mod tests {
         let integ = Integrator::new(5);
         let mut want = empty();
         nca::set_sigma_mat(&hs, &pp_g, &pp_ints, &mut want);
-        let channels = oca::channels_with_bath(&pp_ints, None);
+        let channels = channels(&pp_ints, None);
         let fits = fit_channels(&channels, BETA, NTAU, 12, 6.0);
         for f in &fits {
             assert!(f.resid < 1.0e-10, "SOE resid {}", f.resid);
@@ -1013,7 +1071,7 @@ mod tests {
         let mut want = fx.empty_sigma();
         nca::set_sigma_mat(&fx.hs, &fx.pp_g, &pp_ints, &mut want);
         let mut got = fx.empty_sigma();
-        let chans = oca::channels_with_bath(&pp_ints, None);
+        let chans = channels(&pp_ints, None);
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         for f in &fits {
             assert!(f.resid < 1.0e-10, "SOE resid {}", f.resid);
@@ -1044,7 +1102,7 @@ mod tests {
         let fx = Fixture::new();
         let pp_ints = fx.pp_ints();
         let mut got = fx.empty_sigma();
-        let chans = oca::channels_with_bath(&pp_ints, None);
+        let chans = channels(&pp_ints, None);
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let grids = sigma::Grids {
             ntau: NTAU,
@@ -1084,7 +1142,7 @@ mod tests {
             blocks: crate::boson::docc_blocks(&fx.hs),
         };
 
-        let chans = oca::channels_with_bath(&pp_ints, Some(&bath));
+        let chans = channels(&pp_ints, Some(&bath));
         assert_eq!(chans.len(), 6, "4 fermion + 2 boson channels");
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         for (c, f) in fits.iter().enumerate() {
@@ -1148,7 +1206,7 @@ mod tests {
             d0_cc,
             blocks: crate::boson::docc_blocks(&fx.hs),
         };
-        let chans = oca::channels_with_bath(&pp_ints, Some(&bath));
+        let chans = channels(&pp_ints, Some(&bath));
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let grids = sigma::Grids {
             ntau: NTAU,
@@ -1159,7 +1217,8 @@ mod tests {
         let mut want2 = fx.empty_sigma();
         nca::set_sigma_mat(&fx.hs, &fx.pp_g, &pp_ints, &mut want2);
         nca::add_boson_sigma_mat(&bath, &fx.pp_g, &mut want2);
-        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &chans);
+        let oca_chans = oca::channels_with_bath(&pp_ints, Some(&bath));
+        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &oca_chans);
         for d in &diagrams {
             oca::add_sigma_mat_oca(d, &fx.pp_g, BETA, 5, &integ, &mut want2);
         }
@@ -1205,7 +1264,7 @@ mod tests {
     fn xca_holstein_m2_anchor_boson_only() {
         let fx = Fixture::new();
         let bath = holstein_bath(&fx);
-        let chans = oca::channels_with_bath(&[], Some(&bath));
+        let chans = channels(&[], Some(&bath));
         let fits = fit_channels_tol(
             &chans,
             BETA,
@@ -1222,7 +1281,8 @@ mod tests {
         let integ = Integrator::new(5);
         let mut want = fx.empty_sigma();
         nca::add_boson_sigma_mat(&bath, &fx.pp_g, &mut want);
-        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &chans);
+        let oca_chans = oca::channels_with_bath(&[], Some(&bath));
+        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &oca_chans);
         for d in &diagrams {
             oca::add_sigma_mat_oca(d, &fx.pp_g, BETA, 5, &integ, &mut want);
         }
@@ -1257,7 +1317,7 @@ mod tests {
                 });
             }
         }
-        let chans = oca::channels_with_bath(&zero_ints, Some(&bath));
+        let chans = channels(&zero_ints, Some(&bath));
         let fits = fit_channels_tol(
             &chans,
             BETA,
@@ -1275,7 +1335,8 @@ mod tests {
         let mut want = fx.empty_sigma();
         nca::set_sigma_mat(&fx.hs, &fx.pp_g, &zero_ints, &mut want);
         nca::add_boson_sigma_mat(&bath, &fx.pp_g, &mut want);
-        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &chans);
+        let oca_chans = oca::channels_with_bath(&zero_ints, Some(&bath));
+        let diagrams = oca::build_sigma_diagrams_oca_channels(&fx.hs, &oca_chans);
         for d in &diagrams {
             oca::add_sigma_mat_oca(d, &fx.pp_g, BETA, 5, &integ, &mut want);
         }
@@ -1327,7 +1388,7 @@ mod tests {
             d0_cc,
             blocks: crate::boson::docc_blocks(&fx.hs),
         };
-        let chans = oca::channels_with_bath(&pp_ints, Some(&bath));
+        let chans = channels(&pp_ints, Some(&bath));
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let verts = [GfVertex {
             op_ann_fl: fx.hs.flavor(0, 0, false),
@@ -1384,7 +1445,7 @@ mod tests {
         }
 
         let mut got = fx.empty_sigma();
-        let chans = oca::channels_with_bath(&pp_ints, None);
+        let chans = channels(&pp_ints, None);
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let grids = sigma::Grids {
             ntau: NTAU,
@@ -1421,7 +1482,7 @@ mod tests {
         }];
         let want = nca::gf_mat(&fx.hs, &fx.pp_g, &verts);
         let mut got = vec![vec![Complex::ZERO; NTAU + 1]; 1];
-        let chans = oca::channels_with_bath(&pp_ints, None);
+        let chans = channels(&pp_ints, None);
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let grids = gf::Grids {
             ntau: NTAU,
@@ -1543,7 +1604,7 @@ mod tests {
         );
 
         let mut got = vec![vec![Complex::ZERO; NTAU + 1]; 1];
-        let chans = oca::channels_with_bath(&pp_ints, None);
+        let chans = channels(&pp_ints, None);
         let fits = fit_channels(&chans, BETA, NTAU, 12, 6.0);
         let grids = gf::Grids {
             ntau: NTAU,
@@ -1566,11 +1627,204 @@ mod tests {
         // converges to zero with ntau (verified: ~ntau^-1)
         assert!(max_rel < 5.0e-3, "max relative deviation {max_rel}");
     }
+
+    /// References through the NCA/OCA modules in the production half of
+    /// a source text (everything before the first test module, comments
+    /// dropped): `(line, module::name)` for every `oca::` path and for
+    /// every `nca::` path outside the shared solver input types.
+    fn foreign_routine_refs(src: &str) -> Vec<(usize, String)> {
+        const SHARED_INPUTS: [&str; 3] = ["BosonBath", "GfVertex", "Hybridization"];
+        let production = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let mut out = Vec::new();
+        // an import group left open by `module::` followed by a brace
+        let mut open_group: Option<&'static str> = None;
+        for (lineno, line) in production.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            let mut rest = code;
+            let mut found: Vec<(&'static str, String)> = Vec::new();
+            if let Some(module) = open_group {
+                let (head, tail) = code.split_once("}").map_or((code, ""), |(h, t)| (h, t));
+                found.extend(
+                    head.split(',')
+                        .map(|name| (module, name.trim().to_string()))
+                        .filter(|(_, name)| !name.is_empty()),
+                );
+                rest = tail;
+                if code.contains("}") {
+                    open_group = None;
+                }
+            }
+            for module in ["nca", "oca"] {
+                let marker = format!("{module}::");
+                let mut search = rest;
+                while let Some(at) = search.find(&marker) {
+                    let after = &search[at + marker.len()..];
+                    let (names, tail, open) = match after.strip_prefix("{") {
+                        Some(inner) => match inner.split_once("}") {
+                            Some((names, tail)) => (names, tail, false),
+                            None => (inner.trim_end(), "", true),
+                        },
+                        None => {
+                            let end = after
+                                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                .unwrap_or(after.len());
+                            (&after[..end], &after[end..], false)
+                        }
+                    };
+                    found.extend(
+                        names
+                            .split(',')
+                            .map(|name| (module, name.trim().to_string()))
+                            .filter(|(_, name)| !name.is_empty()),
+                    );
+                    if open {
+                        open_group = Some(module);
+                    }
+                    search = tail;
+                }
+            }
+            for (module, name) in found {
+                let shared = module == "nca" && SHARED_INPUTS.contains(&name.as_str());
+                if !shared {
+                    out.push((lineno + 1, format!("{module}::{name}")));
+                }
+            }
+        }
+        out
+    }
+
+    /// The braced `Solver::Xca => { ... }` match arms of a source
+    /// text, as rustfmt lays them out: `(line of the arm, arm text)`.
+    /// An arm runs to the last line indented deeper than its opening
+    /// line, so braces inside string literals and comments do not end
+    /// it; a brace-less `Solver::Xca => ...,` arm is not extracted.
+    fn xca_match_arms(src: &str) -> Vec<(usize, String)> {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let mut arms = Vec::new();
+        let mut lines = src.lines().enumerate();
+        while let Some((lineno, line)) = lines.next() {
+            let Some(body) = line.trim_start().strip_prefix("Solver::Xca => {") else {
+                continue;
+            };
+            let width = indent(line);
+            let mut arm = vec![line.trim_start()];
+            // a one-line arm carries its closing brace on the opening line
+            if !body.trim_end().ends_with('}') {
+                for (_, inner) in lines.by_ref() {
+                    if !inner.trim().is_empty() && indent(inner) <= width {
+                        break;
+                    }
+                    arm.push(inner.trim_start());
+                }
+            }
+            arms.push((lineno + 1, arm.join("\n")));
+        }
+        arms
+    }
+
+    /// Independence boundary of the equilibrium XCA kernels: the
+    /// production code shares only the solver input types with the
+    /// NCA/OCA modules and reaches into neither module otherwise.
+    #[test]
+    fn production_code_borrows_no_nca_or_oca_routine() {
+        const SOURCES: [(&str, &str); 6] = [
+            ("channel", include_str!("channel.rs")),
+            ("gf", include_str!("gf.rs")),
+            ("mod", include_str!("mod.rs")),
+            ("sigma", include_str!("sigma.rs")),
+            ("soe", include_str!("soe.rs")),
+            ("topology", include_str!("topology.rs")),
+        ];
+        for (name, src) in SOURCES {
+            let refs = foreign_routine_refs(src);
+            assert!(
+                refs.is_empty(),
+                "{name}.rs reaches into another solver's module: {refs:?}"
+            );
+        }
+    }
+
+    /// Independence boundary at the dispatch point: the equilibrium
+    /// `Solver::Xca` arms of `solver.rs` (the pseudo-particle
+    /// self-energy and the Green's function) reach into the NCA/OCA
+    /// modules neither. Exactly two arms must be found, so that a
+    /// renamed dispatch cannot silence this check.
+    #[test]
+    fn solver_xca_arms_borrow_no_nca_or_oca_routine() {
+        let arms = xca_match_arms(include_str!("../solver.rs"));
+        assert_eq!(arms.len(), 2, "Solver::Xca arms found in solver.rs");
+        for (line, arm) in &arms {
+            let refs = foreign_routine_refs(arm)
+                .into_iter()
+                .map(|(l, name)| (line + l - 1, name))
+                .collect::<Vec<_>>();
+            assert!(
+                refs.is_empty(),
+                "solver.rs Solver::Xca arm at line {line}: {refs:?}"
+            );
+        }
+    }
+
+    /// The scanner flags module paths in the production half of a
+    /// source (comments dropped, multi-line import groups followed) and
+    /// lets the shared solver input types and the test half pass.
+    #[test]
+    fn foreign_routine_refs_flags_routines_not_shared_inputs_or_tests() {
+        const SRC: &str = "use crate::nca::GfVertex;\n\
+                           // oca::channels_with_bath in a comment\n\
+                           let x = oca::build_sigma_diagrams_oca(hs, c);\n\
+                           use crate::nca::{\n    Hybridization, set_sigma_mat,\n};\n\
+                           #[cfg(test)]\n\
+                           mod tests { use crate::oca; use crate::nca::gf_mat; }\n";
+        assert_eq!(
+            foreign_routine_refs(SRC),
+            vec![
+                (3, "oca::build_sigma_diagrams_oca".to_string()),
+                (5, "nca::set_sigma_mat".to_string()),
+            ]
+        );
+    }
+
+    /// The arm extractor follows rustfmt's layout: a braced
+    /// `Solver::Xca` arm runs to the last line indented deeper than its
+    /// opening line, whatever braces its string literals and comments
+    /// contain; a brace-less `Solver::Xca` arm (a validation expression)
+    /// is not an arm, and the neighbouring solvers' arms are left out.
+    #[test]
+    fn xca_match_arms_extract_the_braced_xca_arms_only() {
+        const SRC: &str = r#"
+match self.solver {
+    Solver::Xca => assert!(order >= 1),
+    Solver::Ppsc => {
+        nca::set_sigma_mat(x);
+    }
+    Solver::Xca => {
+        // oca::channels_with_bath in a comment
+        let s = format!("{{}}", x);
+        if x {
+            yca::g();
+        }
+        out
+    }
+    Solver::Ipt => panic!("no"),
+}
+"#;
+        let arms = xca_match_arms(SRC);
+        assert_eq!(arms.len(), 1);
+        assert_eq!(arms[0].0, 7);
+        assert!(arms[0].1.starts_with("Solver::Xca => {"));
+        assert!(arms[0].1.ends_with("out"));
+        assert!(arms[0].1.contains("yca::g();"));
+        assert!(!arms[0].1.contains("nca::set_sigma_mat"));
+        assert!(!arms[0].1.contains("panic!"));
+    }
 }
 
 #[cfg(test)]
 mod probe_test {
     use super::sigma::probe;
+    use crate::oca;
+    use crate::xca::channels;
 
     /// Warmup-row regression: with the sub-grid startup the XCA(2)
     /// single-pair evaluation reproduces the native OCA diagram to
@@ -1607,7 +1861,6 @@ mod probe_test {
     #[ignore = "A1 diagnosis driver (prints the per-class deviation table)"]
     fn a1_boson_pair_decomposition() {
         use crate::nca;
-        use crate::oca;
         use kadanoffbaym::complex::Complex;
         use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 
@@ -1626,7 +1879,8 @@ mod probe_test {
             d0_cc,
             blocks: crate::boson::docc_blocks(&fx.hs),
         };
-        let chans = oca::channels_with_bath(&pp_ints, Some(&bath));
+        let chans = channels(&pp_ints, Some(&bath));
+        let oca_chans = oca::channels_with_bath(&pp_ints, Some(&bath));
         let class = |c: usize| -> &'static str {
             let bos = c >= pp_ints.len();
             match (bos, chans[c].backward) {
@@ -1639,7 +1893,7 @@ mod probe_test {
         for c1 in 0..chans.len() {
             for c2 in 0..chans.len() {
                 let xca = probe::xca2_single_ch(&fx, &chans, [c1, c2]);
-                let (oca, picked) = probe::oca_single_ch(&fx, &chans, c1, c2);
+                let (oca, picked) = probe::oca_single_ch(&fx, &oca_chans, c1, c2);
                 let mut dev = 0.0f64;
                 let mut plus = 0.0f64;
                 let mut scale = 0.0f64;
@@ -1680,10 +1934,12 @@ mod probe_test {
         use crate::hamilton::LocalHamiltonian::SingleBand;
         use crate::hilbert::{HilbertSpace, SectorClass, build};
         use crate::nca::{self, GfVertex, Hybridization};
-        use crate::oca::{self, OcaChannel};
+        use crate::oca;
         use crate::solver::ImpuritySolver;
         use crate::xca::soe::SoeFit;
-        use crate::xca::{EQ_MAX_POLES_DEFAULT, W_MAX_DEFAULT, fit_channels_tol};
+        use crate::xca::{
+            EQ_MAX_POLES_DEFAULT, W_MAX_DEFAULT, XcaChannel, channels, fit_channels_tol,
+        };
         use kadanoffbaym::complex::Complex;
         use kadanoffbaym::types::{Contour, MATSUBARA, PseudoGreen, Sign};
         use kadanoffbaym::weights::Integrator;
@@ -1716,7 +1972,7 @@ mod probe_test {
                 run_equilibrium_probe(&mut solver, 0.5, 1e-8, 300, |_, _, _, _, _, _| {});
             assert!(log.converged, "NCA equilibrium did not converge");
             let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
-            let channels = oca::channels_with_bath(&pp_ints, None);
+            let channels = channels(&pp_ints, None);
             let scale = (0..=ntau)
                 .map(|m| delta.mat.block(m)[0].abs())
                 .fold(0.0f64, f64::max);
@@ -1765,7 +2021,7 @@ mod probe_test {
             beta: f64,
             kt: i64,
             hs: &HilbertSpace,
-            channels: &[OcaChannel],
+            channels: &[XcaChannel],
             fits: &[SoeFit],
             pp_g: &[PseudoGreen],
         ) -> Vec<PseudoGreen> {
@@ -1780,17 +2036,16 @@ mod probe_test {
                 .iter()
                 .map(|s| zero_ppgf(nt, ntau, beta, s.dim, s.sig))
                 .collect();
-            for m in 1..=order {
-                crate::xca::sigma::add_sigma_mat_xca(
-                    m,
-                    hs,
-                    channels,
-                    fits,
-                    &grids,
-                    &integ,
-                    &mut out,
-                );
-            }
+            crate::xca::sigma_matsubara(
+                order,
+                hs,
+                channels,
+                fits,
+                &grids,
+                kt,
+                &integ,
+                &mut out,
+            );
             out
         }
 
@@ -1801,7 +2056,7 @@ mod probe_test {
             beta: f64,
             kt: i64,
             hs: &HilbertSpace,
-            channels: &[OcaChannel],
+            channels: &[XcaChannel],
             fits: &[SoeFit],
             verts: &[GfVertex],
             pp_g: &[PseudoGreen],
@@ -1813,18 +2068,17 @@ mod probe_test {
                 pp_g,
             };
             let mut out = vec![vec![Complex::ZERO; ntau + 1]; verts.len()];
-            for m in 1..=order {
-                crate::xca::gf::add_gf_mat_xca(
-                    m,
-                    hs,
-                    channels,
-                    fits,
-                    verts,
-                    &grids,
-                    &integ,
-                    &mut out,
-                );
-            }
+            crate::xca::gf_matsubara(
+                order,
+                hs,
+                channels,
+                fits,
+                verts,
+                &grids,
+                kt,
+                &integ,
+                &mut out,
+            );
             out
         }
 
@@ -1924,9 +2178,10 @@ mod probe_test {
 
             // native order-2 state consistent with the returned Delta
             let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
-            let channels = oca::channels_with_bath(&pp_ints, None);
+            let channels = channels(&pp_ints, None);
             solver.pp_step(MATSUBARA, &pp_ints);
-            let diagrams = oca::build_sigma_diagrams_oca_channels(&hs, &channels);
+            let oca_channels = oca::channels_with_bath(&pp_ints, None);
+            let diagrams = oca::build_sigma_diagrams_oca_channels(&hs, &oca_channels);
             for d in &diagrams {
                 oca::add_sigma_mat_oca(d, &solver.pp_g, beta, kt, &integ, &mut solver.pp_sigma);
             }
@@ -2001,7 +2256,7 @@ mod probe_test {
                     delta.mat.block_mut(m)[0] = *v * Complex::new(1.0 + eps * n, 0.0);
                 }
                 let pp_ints_p = get_pp_ints(&delta, &delta_cc, &solver);
-                let channels_p = oca::channels_with_bath(&pp_ints_p, None);
+                let channels_p = crate::xca::channels(&pp_ints_p, None);
                 let fits_p = fit_channels_tol(
                     &channels_p,
                     beta,
@@ -2044,6 +2299,445 @@ mod probe_test {
                 );
             }
             assert!(sg < 1e-1 && gg < 1e-1, "sanity: kernels disagree");
+        }
+
+        /// Block-wise (worst, warmup-rows worst, scale = max |a|) over
+        /// every matrix entry of every sector's pseudo-particle
+        /// self-energy (the multi-band counterpart of `sigma_gap`, which
+        /// reads the first entry only).
+        fn sigma_gap_blocks(a: &[PseudoGreen], b: &[PseudoGreen]) -> (f64, f64, f64) {
+            let ntau = a[0].ntau;
+            let (mut worst, mut warm, mut scale) = (0.0f64, 0.0f64, 0.0f64);
+            for (x, y) in a.iter().zip(b) {
+                for m in 0..=ntau {
+                    for (p, q) in x.mat.block(m).iter().zip(y.mat.block(m)) {
+                        let d = (*p - *q).abs();
+                        worst = worst.max(d);
+                        if is_warmup(m, ntau) {
+                            warm = warm.max(d);
+                        }
+                        scale = scale.max(p.abs());
+                    }
+                }
+            }
+            (worst, warm, scale)
+        }
+
+        /// A difference in an off-diagonal matrix entry of a sector
+        /// block is reported (the single-band `sigma_gap` reads entry 0
+        /// only).
+        #[test]
+        fn sigma_gap_blocks_sees_off_diagonal_entries() {
+            // Given: two identical 2x2-block self-energies
+            let mut a = vec![zero_ppgf(4, 32, 5.0, 2, Sign::Fermi)];
+            let b = vec![zero_ppgf(4, 32, 5.0, 2, Sign::Fermi)];
+            a[0].mat.block_mut(16)[2] = Complex::new(3.0e-4, 0.0);
+            // When / Then: the entry (1, 0) of block 16 is the gap; it
+            // lies outside the warmup rows
+            assert_eq!(sigma_gap_blocks(&a, &b), (3.0e-4, 0.0, 3.0e-4));
+            assert_eq!(sigma_gap(&a, &b), (0.0, 0.0, 0.0));
+        }
+
+        /// Kernel-level gap of a multi-band Bethe case at one Matsubara
+        /// grid `(nt, ntau, fit tolerance)`: NCA equilibrium DMFT, then
+        /// the native NCA+OCA and the XCA(1)+XCA(2) Sigma / G on the same
+        /// converged state. Prints the fit quality, the gaps and the cost
+        /// of each side.
+        fn kernel_gap_multi(
+            norb: usize,
+            ham: crate::hamilton::LocalHamiltonian,
+            grid: (usize, usize, f64),
+        ) {
+            use crate::dmft::{get_gf_verts_multi, get_pp_ints_multi, run_equilibrium_multi};
+            let (nt, ntau, tol) = grid;
+            let (kt, beta, h) = (5i64, 5.0, 0.02);
+            let hs = build(norb, SectorClass::SpinResolved);
+            let mut solver =
+                ImpuritySolver::new(nt, ntau, beta, h, kt as usize, 1, hs.clone(), ham);
+            let tvec = vec![1.0f64; nt + 2];
+            let bath_map: Vec<usize> = (0..2 * norb).collect();
+            let (log, _gloc, deltas, deltas_cc) =
+                run_equilibrium_multi(&mut solver, &tvec, &bath_map, 0.5, 1e-8, 300);
+            assert!(log.converged, "NCA equilibrium did not converge");
+            let verts = get_gf_verts_multi(&solver);
+            let integ = Integrator::new(kt);
+
+            // native order-2 state consistent with the returned Delta
+            let pp_ints = get_pp_ints_multi(&deltas, &deltas_cc, &solver);
+            let xca_channels = channels(&pp_ints, None);
+            solver.pp_step(MATSUBARA, &pp_ints);
+            let oca_channels = oca::channels_with_bath(&pp_ints, None);
+            let diagrams = oca::build_sigma_diagrams_oca_channels(&hs, &oca_channels);
+            let t0 = std::time::Instant::now();
+            for d in &diagrams {
+                oca::add_sigma_mat_oca(d, &solver.pp_g, beta, kt, &integ, &mut solver.pp_sigma);
+            }
+            let dt_oca = t0.elapsed().as_secs_f64();
+            solver.solve_dyson(MATSUBARA);
+            // the native NCA + OCA Sigma on the final pp_g, the state
+            // the XCA Sigma is evaluated on
+            nca::set_sigma_mat(&hs, &solver.pp_g, &pp_ints, &mut solver.pp_sigma);
+            for d in &diagrams {
+                oca::add_sigma_mat_oca(d, &solver.pp_g, beta, kt, &integ, &mut solver.pp_sigma);
+            }
+
+            let t0 = std::time::Instant::now();
+            // diagnostic override of the spectral cutoff of the fit
+            let w_max = std::env::var("NQIST_DIAG_WMAX")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(W_MAX_DEFAULT);
+            let fits =
+                fit_channels_tol(&xca_channels, beta, ntau, EQ_MAX_POLES_DEFAULT, w_max, tol);
+            let dt_fit = t0.elapsed().as_secs_f64();
+            let resid_max = fits.iter().map(|f| f.resid).fold(0.0f64, f64::max);
+            let resid_rms = fits
+                .iter()
+                .map(|f| f.resid_l2 / (ntau + 1) as f64)
+                .fold(0.0f64, f64::max)
+                .sqrt();
+            let npoles: Vec<usize> = fits.iter().map(|f| f.poles.len()).collect();
+            let coef_max = fits
+                .iter()
+                .flat_map(|f| f.coefs.iter())
+                .fold(0.0f64, |m, c| m.max(c.abs()));
+            eprintln!(
+                "  [diag] fit w_max {w_max}: largest |coefficient| {coef_max:.3e}, largest |pole| {:.3}",
+                fits.iter()
+                    .flat_map(|f| f.poles.iter())
+                    .fold(0.0f64, |m, w| m.max(w.abs()))
+            );
+            let t0 = std::time::Instant::now();
+            let sig_xca = xca_sigma_sum(
+                2,
+                nt,
+                ntau,
+                beta,
+                kt,
+                &hs,
+                &xca_channels,
+                &fits,
+                &solver.pp_g,
+            );
+            let dt_sig = t0.elapsed().as_secs_f64();
+            let t0 = std::time::Instant::now();
+            let g_xca = xca_gf_sum(
+                2,
+                ntau,
+                beta,
+                kt,
+                &hs,
+                &xca_channels,
+                &fits,
+                &verts,
+                &solver.pp_g,
+            );
+            let dt_g = t0.elapsed().as_secs_f64();
+            let (sg, sg_warm, sg_scale) = sigma_gap_blocks(&solver.pp_sigma, &sig_xca);
+            let g_nat = native_gf_order2(&hs, &solver.pp_g, &verts, &pp_ints, beta, kt);
+            let (gg, gg_warm, gg_scale, gg_m) = gf_gap(&g_nat, &g_xca);
+            println!(
+                "[norb={norb} ntau={ntau} tol={tol:.0e}] iters {}, fit resid max {resid_max:.3e} \
+                 rms {resid_rms:.3e}, poles {npoles:?}",
+                log.iter_lines.len()
+            );
+            println!(
+                "  Sigma gap {sg:.3e} (warmup rows {sg_warm:.3e}), scale {sg_scale:.3e}; \
+                 G gap {gg:.3e} (warmup rows {gg_warm:.3e}) at m={gg_m}, scale {gg_scale:.3e}"
+            );
+            println!(
+                "  cost: native OCA Sigma {dt_oca:.2}s; XCA(2) fit {dt_fit:.2}s, \
+                 Sigma {dt_sig:.2}s, G {dt_g:.2}s"
+            );
+        }
+
+        /// The selector of an opt-in diagnostic driver from the environment
+        /// variable `name`, or `None` when the driver was not opted into.
+        fn driver_selected(name: &str) -> Option<String> {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        }
+
+        /// Grid scan of the multi-band kernel gap (diagnostic driver):
+        /// the XCA(2) vs native OCA gap of the two- and three-band Bethe
+        /// cases whose C++ references the XCA(2) twins are gated against
+        /// (equilibrium, U = 3, J = 0.4, half filling). Opt-in through
+        /// `NQIST_GRID_SCAN` = `twoband` or `threeband`; unset, the driver
+        /// does nothing.
+        #[test]
+        #[ignore = "grid-scan diagnostic driver (minutes): XCA(2) vs native gap vs ntau"]
+        fn kernel_gap_multi_band_grid_scan() {
+            use crate::hamilton::LocalHamiltonian::{ThreeBand, TwoBand};
+            let Some(which) = driver_selected("NQIST_GRID_SCAN") else {
+                return;
+            };
+            let series = |n: usize, v: f64| vec![v; n + 2];
+            if which == "twoband" {
+                for ntau in [64usize, 96, 128, 160, 200, 250] {
+                    let nt = 30usize;
+                    kernel_gap_multi(
+                        2,
+                        TwoBand {
+                            mu: 0.0,
+                            u: series(nt, 3.0),
+                            j: series(nt, 0.4),
+                            delta: series(nt, 0.0),
+                            bz: series(nt, 0.0),
+                        },
+                        (nt, ntau, 1.0e-9),
+                    );
+                }
+            }
+            if which == "threeband" {
+                for ntau in [40usize, 60, 80, 100, 128, 160] {
+                    let nt = 16usize;
+                    kernel_gap_multi(
+                        3,
+                        ThreeBand {
+                            mu: 0.0,
+                            u: series(nt, 3.0),
+                            j: series(nt, 0.4),
+                            delta: series(nt, 0.0),
+                            bz: series(nt, 0.0),
+                        },
+                        (nt, ntau, 1.0e-9),
+                    );
+                }
+            }
+        }
+
+        /// The trajectory distance is the iteration-count difference and
+        /// the worst relative deviation of the shared iteration errors.
+        #[test]
+        fn trajectory_gap_counts_iterations_and_errors() {
+            let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+            let ours = lines(&["iter: 1 err: 1", "iter: 2 err: 0.5", "iter: 3 err: 0.25"]);
+            let same = lines(&["iter: 1 err: 1", "iter: 2 err: 0.5", "iter: 3 err: 0.25"]);
+            let off = lines(&["iter: 1 err: 1", "iter: 2 err: 0.625"]);
+            assert_eq!(trajectory_gap(&ours, &same), (0, 0.0));
+            assert_eq!(trajectory_gap(&ours, &off), (1, 0.125 / 0.625));
+        }
+
+        /// The band the PPSC reference gates compare an iteration error
+        /// in is absolute-or-relative: two near-converged errors that
+        /// differ by an absolute 1e-13 are close whatever their
+        /// relative distance, two errors of order one that differ by an
+        /// absolute 1e-4 are not.
+        #[test]
+        fn gate_band_is_absolute_or_relative() {
+            assert!(gate_close(9.9001e-8, 9.9e-8));
+            assert!(!gate_close(1.0001, 1.0));
+            assert!(gate_close(10.00009, 10.0));
+        }
+
+        /// A diagnostic driver that was not opted into is not selected: a
+        /// blanket `--ignored` run skips it instead of starting its work.
+        #[test]
+        fn driver_without_a_selector_is_not_selected() {
+            assert_eq!(driver_selected("NQIST_NEVER_SET_SELECTOR"), None);
+        }
+
+        /// Distance of two DMFT trajectories: the difference of the
+        /// iteration counts and the largest relative deviation of the
+        /// iteration errors both trajectories have (the two assertions the
+        /// native tolerances of the PPSC reference gates make of a
+        /// trajectory).
+        /// The iteration error of a DMFT log line.
+        fn err_of(line: &str) -> f64 {
+            line.split_whitespace()
+                .next_back()
+                .and_then(|token| token.parse().ok())
+                .unwrap_or(0.0)
+        }
+
+        /// The band the PPSC reference gates compare one number with its
+        /// reference in: an absolute 1e-6 or a relative 1e-5.
+        fn gate_close(ours: f64, reference: f64) -> bool {
+            (ours - reference).abs() <= 1e-6 || (ours - reference).abs() <= 1e-5 * reference.abs()
+        }
+
+        fn trajectory_gap(ours: &[String], theirs: &[String]) -> (usize, f64) {
+            let worst = ours.iter().zip(theirs).fold(0.0f64, |worst, (a, b)| {
+                let (x, y) = (err_of(a), err_of(b));
+                worst.max((x - y).abs() / y.abs().max(1e-300))
+            });
+            (ours.len().abs_diff(theirs.len()), worst)
+        }
+
+        /// Equilibrium DMFT of the native OCA and of the XCA(2) solver on
+        /// the same multi-band Bethe case at one Matsubara grid (diagnostic
+        /// driver). Prints what the native tolerances of the PPSC reference
+        /// gates ask of a trajectory: the iteration counts, the iteration
+        /// errors side by side with the band the gates compare them in
+        /// (absolute 1e-6 or relative 1e-5) and their worst relative
+        /// deviation, the deviation of the converged local Green's
+        /// functions and of the observables (limit 1e-6 absolute or 1e-5
+        /// relative), and the cost of each solver.
+        fn dmft_trajectory_gap_multi(
+            norb: usize,
+            ham: crate::hamilton::LocalHamiltonian,
+            ntau: usize,
+        ) {
+            use crate::dmft::run_equilibrium_multi;
+            use crate::observable::{update_exp_vals_three_band, update_exp_vals_two_band};
+            use crate::solver::Solver;
+            let (nt, beta, h, kt) = (30usize, 5.0, 0.02, 5usize);
+            let tvec = vec![1.0f64; nt + 2];
+            let bath_map: Vec<usize> = (0..2 * norb).collect();
+            let hs = build(norb, SectorClass::SpinResolved);
+            let mut native = ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                beta,
+                h,
+                kt,
+                Solver::Ppsc,
+                2,
+                hs.clone(),
+                ham.clone(),
+            );
+            let t0 = std::time::Instant::now();
+            let (log_n, g_n, _delta, _delta_cc) =
+                run_equilibrium_multi(&mut native, &tvec, &bath_map, 0.5, 1e-8, 200);
+            let dt_n = t0.elapsed().as_secs_f64();
+            assert!(log_n.converged, "native OCA: DMFT did not converge");
+            let mut xca =
+                ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Xca, 2, hs, ham);
+            let t0 = std::time::Instant::now();
+            let (log_x, g_x, _delta, _delta_cc) =
+                run_equilibrium_multi(&mut xca, &tvec, &bath_map, 0.5, 1e-8, 200);
+            let dt_x = t0.elapsed().as_secs_f64();
+            assert!(log_x.converged, "XCA(2): DMFT did not converge");
+
+            let (count_gap, worst_rel) = trajectory_gap(&log_x.iter_lines, &log_n.iter_lines);
+            // the comparison the gates make, iteration by iteration
+            let mut outside = Vec::new();
+            for (i, (x, n)) in log_x.iter_lines.iter().zip(&log_n.iter_lines).enumerate() {
+                let (ex, en) = (err_of(x), err_of(n));
+                let close = gate_close(ex, en);
+                if !close {
+                    outside.push(i + 1);
+                }
+                println!(
+                    "    iter {:2}: native {en:.9e}  XCA(2) {ex:.9e}  |d| {:.3e}  rel {:.3e}{}",
+                    i + 1,
+                    (ex - en).abs(),
+                    (ex - en).abs() / en.abs().max(1e-300),
+                    if close { "" } else { "  outside the gate band" }
+                );
+            }
+            println!(
+                "  gate band (abs 1e-6 or rel 1e-5): {} outside: {outside:?}",
+                outside.len()
+            );
+            let dg = g_n.iter().zip(&g_x).fold(0.0f64, |worst, (a, b)| {
+                (0..=ntau).fold(worst, |worst, m| {
+                    (a.mat.block(m)[0] - b.mat.block(m)[0]).abs().max(worst)
+                })
+            });
+            let obs = if norb == 2 {
+                let a = update_exp_vals_two_band(&mut native, MATSUBARA);
+                let b = update_exp_vals_two_band(&mut xca, MATSUBARA);
+                format!(
+                    "e_int {:+.3e}, n1 {:+.3e}, n2 {:+.3e}, m {:+.3e}, \
+                     puu {:+.3e}, pud {:+.3e}, pdd {:+.3e}, p13 {:+.3e}",
+                    b.e_int - a.e_int,
+                    b.n1 - a.n1,
+                    b.n2 - a.n2,
+                    b.m - a.m,
+                    b.puu - a.puu,
+                    b.pud - a.pud,
+                    b.pdd - a.pdd,
+                    b.p13 - a.p13
+                )
+            } else {
+                let a = update_exp_vals_three_band(&mut native, MATSUBARA);
+                let b = update_exp_vals_three_band(&mut xca, MATSUBARA);
+                format!(
+                    "e_int {:+.3e}, n1 {:+.3e}, n2 {:+.3e}, n3 {:+.3e}, m {:+.3e}, \
+                     d1 {:+.3e}, d2 {:+.3e}, d3 {:+.3e}",
+                    b.e_int - a.e_int,
+                    b.n1 - a.n1,
+                    b.n2 - a.n2,
+                    b.n3 - a.n3,
+                    b.m - a.m,
+                    b.d1 - a.d1,
+                    b.d2 - a.d2,
+                    b.d3 - a.d3
+                )
+            };
+            println!(
+                "[norb={norb} ntau={ntau}] iterations: native OCA {} in {dt_n:.0}s, \
+                 XCA(2) {} in {dt_x:.0}s",
+                log_n.iter_lines.len(),
+                log_x.iter_lines.len()
+            );
+            println!(
+                "  iteration errors: worst relative deviation {worst_rel:.3e}, \
+                 count difference {count_gap} (limits 1e-5, 0)"
+            );
+            println!("  converged G: max |dG| {dg:.3e}");
+            println!("  observables, XCA(2) - native OCA: {obs}");
+        }
+
+        /// Equilibrium-trajectory scan of the multi-band Bethe cases
+        /// (diagnostic driver): native OCA vs XCA(2) at the grids listed in
+        /// `NQIST_TRAJ_NTAUS` (comma-separated) for the model selected by
+        /// `NQIST_TRAJ_SCAN` (`twoband` or `threeband`). Opt-in through both
+        /// variables; otherwise the driver does nothing.
+        #[test]
+        #[ignore = "diagnostic driver (up to hours): native OCA vs XCA(2) DMFT trajectories"]
+        fn dmft_trajectory_gap_multi_band_scan() {
+            use crate::hamilton::LocalHamiltonian::{ThreeBand, TwoBand};
+            let (Some(which), Some(list)) = (
+                driver_selected("NQIST_TRAJ_SCAN"),
+                driver_selected("NQIST_TRAJ_NTAUS"),
+            ) else {
+                return;
+            };
+            let grids: Vec<usize> = list
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            assert!(
+                !grids.is_empty(),
+                "NQIST_TRAJ_NTAUS: comma-separated Matsubara grid sizes"
+            );
+            // the two DMFT runs below are silent unless the library's
+            // progress lines are switched on at launch
+            if !crate::progress::enabled() {
+                eprintln!("NQIST_PROGRESS is not set: per-iteration progress is off");
+            }
+            let nt = 30usize;
+            let series = |v: f64| vec![v; nt + 2];
+            for &ntau in &grids {
+                if which == "twoband" {
+                    dmft_trajectory_gap_multi(
+                        2,
+                        TwoBand {
+                            mu: 0.0,
+                            u: series(3.0),
+                            j: series(0.4),
+                            delta: series(0.0),
+                            bz: series(0.0),
+                        },
+                        ntau,
+                    );
+                } else if which == "threeband" {
+                    dmft_trajectory_gap_multi(
+                        3,
+                        ThreeBand {
+                            mu: 0.0,
+                            u: series(3.0),
+                            j: series(0.4),
+                            delta: series(0.0),
+                            bz: series(0.0),
+                        },
+                        ntau,
+                    );
+                }
+            }
         }
     }
 }

@@ -25,6 +25,7 @@
 // `oca::add_sigma_mat_oca` up to quadrature error.
 
 use crate::hilbert::HilbertSpace;
+use crate::xca::channel::{XcaChannel, XcaVertex};
 use crate::xca::soe::SoeFit;
 use crate::xca::topology::connected_pairings;
 use kadanoffbaym::complex::Complex;
@@ -71,7 +72,7 @@ fn build_chain<'a>(
     m: usize,
     pairs: &[(usize, usize)],
     channels: &[usize],
-    pp_ints: &[crate::oca::OcaChannel<'a>],
+    pp_ints: &[XcaChannel<'a>],
     hs: &'a HilbertSpace,
     s0: usize,
 ) -> Option<Chain<'a>> {
@@ -91,8 +92,8 @@ fn build_chain<'a>(
             &pp_ints[channels[li]].ann
         };
         let (target, block) = match src {
-            crate::oca::VertSrc::Flavor(f) => hs.ops[*f].block(sectors[v])?,
-            crate::oca::VertSrc::Diag(list) => list.iter().find(|(s, _)| *s == sectors[v])?,
+            XcaVertex::Flavor(f) => hs.ops[*f].block(sectors[v])?,
+            XcaVertex::Diag(list) => list.iter().find(|(s, _)| *s == sectors[v])?,
         };
         sectors[v + 1] = *target;
         ops.push(block);
@@ -327,7 +328,7 @@ impl Workspace {
 pub(crate) fn add_sigma_mat_xca(
     m: usize,
     hs: &HilbertSpace,
-    pp_ints: &[crate::oca::OcaChannel],
+    pp_ints: &[XcaChannel],
     fits: &[SoeFit],
     grids: &Grids,
     integ: &Integrator,
@@ -472,7 +473,7 @@ fn eval_into(
     chain: &Chain,
     kern: &Kernels,
     fits: &[SoeFit],
-    pp_ints: &[crate::oca::OcaChannel],
+    pp_ints: &[XcaChannel],
     grids: &Grids,
     integ: &Integrator,
     pref: Complex,
@@ -643,7 +644,8 @@ pub(crate) mod probe {
     use super::*;
     use crate::hilbert::{SectorClass, build};
     use crate::nca::Hybridization;
-    use crate::oca::{self, OcaChannel};
+    use crate::oca;
+    use crate::xca::XcaChannel;
     use kadanoffbaym::complex::Complex;
     use kadanoffbaym::types::{Contour, ContourGreen, PseudoGreen, Sign};
     use kadanoffbaym::weights::Integrator;
@@ -740,29 +742,15 @@ pub(crate) mod probe {
         /// XCA(2) restricted to the channel assignment `cs` (single
     /// topology), evaluated into a fresh sigma buffer.
     pub(crate) fn xca2_single(fx: &ProbeFx, cs: [usize; 2]) -> Vec<PseudoGreen> {
-        let channels = fermion_channels(fx);
+        let channels = crate::xca::channels(&fx.pp_ints, None);
         xca2_single_ch(fx, &channels, cs)
-    }
-
-    /// Fermion-only channel view of the fixture.
-    pub(crate) fn fermion_channels(fx: &ProbeFx) -> Vec<OcaChannel<'static>> {
-        fx.pp_ints
-            .iter()
-            .map(|h| oca::OcaChannel {
-                delta: h.delta,
-                fermion: h.fermion,
-                backward: h.backward,
-                ann: oca::VertSrc::Flavor(h.op_ann_fl),
-                cre: oca::VertSrc::Flavor(h.op_cre_fl),
-            })
-            .collect()
     }
 
     /// XCA(2) for one channel assignment over an arbitrary channel
     /// set (the boson-extended diagnosis driver).
     pub(crate) fn xca2_single_ch(
         fx: &ProbeFx,
-        channels: &[OcaChannel],
+        channels: &[XcaChannel],
         cs: [usize; 2],
     ) -> Vec<PseudoGreen> {
         let ntau = 96usize;
@@ -824,7 +812,7 @@ pub(crate) mod probe {
 
         /// Native OCA diagrams filtered to one ordered channel pair.
     pub(crate) fn oca_single(fx: &ProbeFx, c1: usize, c2: usize) -> (Vec<PseudoGreen>, Vec<usize>) {
-        let channels = fermion_channels(fx);
+        let channels = oca::channels_with_bath(&fx.pp_ints, None);
         oca_single_ch(fx, &channels, c1, c2)
     }
 
@@ -832,7 +820,7 @@ pub(crate) mod probe {
     /// an arbitrary channel set (the boson-extended diagnosis driver).
     pub(crate) fn oca_single_ch(
         fx: &ProbeFx,
-        channels: &[OcaChannel],
+        channels: &[oca::OcaChannel],
         c1: usize,
         c2: usize,
     ) -> (Vec<PseudoGreen>, Vec<usize>) {

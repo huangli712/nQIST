@@ -23,7 +23,7 @@
 
 use crate::hilbert::HilbertSpace;
 use crate::nca::GfVertex;
-use crate::oca::OcaChannel;
+use crate::xca::channel::XcaChannel;
 use crate::xca::soe::SoeFit;
 use crate::xca::topology::connected_pairings;
 use kadanoffbaym::complex::Complex;
@@ -72,7 +72,7 @@ fn build_chain<'a>(
     m: usize,
     pairs: &[(usize, usize)],
     channels: &[usize],
-    pp_ints: &'a [OcaChannel<'a>],
+    pp_ints: &'a [XcaChannel<'a>],
     hs: &'a HilbertSpace,
     verts: &[GfVertex],
     vx: usize,
@@ -332,7 +332,7 @@ struct Workspace {
 pub(crate) fn add_gf_mat_xca<'a>(
     m: usize,
     hs: &'a HilbertSpace,
-    pp_ints: &'a [OcaChannel<'a>],
+    pp_ints: &'a [XcaChannel<'a>],
     fits: &[SoeFit],
     verts: &[GfVertex],
     grids: &Grids,
