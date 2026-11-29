@@ -18,19 +18,25 @@
 //!   evaluation and time-ordered convolution.
 //! * [`topology`] enumerates the connected chord diagrams and their signs.
 //! * [`sectors`] holds the Fock-space block structure, the block-sparse
-//!   fundamental operators and the atomic propagator.
+//!   operators (the fundamental ones and composed ones) and the atomic
+//!   propagator of a Hermitian `H_loc`.
 //! * [`hyb`] is the hybridization in pole form.
 //! * [`backbone`] describes one sum-of-exponentials-decomposed diagram.
 //! * [`compress`] compresses a hybridization to a few poles, by the
 //!   algorithm adapol runs for TRIQS/xca's `fit_hybridization`.
 //! * [`evaluator`] evaluates the skeleton diagrams, order by order and
-//!   topology by topology.
+//!   topology by topology: the self-energy, the single-particle Green's
+//!   function and one-time correlators of arbitrary operators.
 //! * [`linalg`] solves the dense complex systems of the Dyson equation.
-//! * [`solver`] iterates the self-consistent pseudo-particle propagator.
+//! * [`solver`] iterates the self-consistent pseudo-particle propagator,
+//!   with the six normalization schemes of TRIQS/xca.
 //! * [`spectral`] is the linear algebra of the compression: a one-sided
 //!   Jacobi SVD, complex eigenvalues, the poles of a barycentric rational.
 //! * [`dmft`] runs Bethe-lattice DMFT with the solver.
+//! * [`analytic`] (tests only) evaluates the bare diagrams in closed form.
 
+#[cfg(test)]
+mod analytic;
 pub mod backbone;
 pub mod compress;
 pub mod dmft;

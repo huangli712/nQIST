@@ -442,7 +442,7 @@ mod tests {
     /// the hybridization compressed when `compression` is set.
     fn check_dmft(case: &Case, orders: &[usize], bound: f64, compression: Option<(f64, usize)>) {
         let dir: PathBuf = testdata::dir(case.group, case.name);
-        let h_loc: Vec<f64> = testdata::read_real(&dir, "H_loc.txt")
+        let h_loc: Vec<Complex> = testdata::read_complex(&dir, "H_loc.txt")
             .iter()
             .flatten()
             .copied()
@@ -467,7 +467,7 @@ mod tests {
         let h_op = fock
             .block_diagonal_operator(
                 &(0..fock.dim * fock.dim)
-                    .map(|q| Complex::new(h_loc[q], 0.0))
+                    .map(|q| h_loc[q])
                     .collect::<Vec<_>>(),
             )
             .unwrap();
@@ -671,7 +671,7 @@ mod tests {
     fn check_fixed_bath(case: &Case, order: usize, bound: f64) {
         let dir: PathBuf = testdata::dir(case.group, case.name);
         let reference = dir.join(format!("sc/m{order}"));
-        let h_loc: Vec<f64> = testdata::read_real(&dir, "H_loc.txt")
+        let h_loc: Vec<Complex> = testdata::read_complex(&dir, "H_loc.txt")
             .iter()
             .flatten()
             .copied()
@@ -697,7 +697,7 @@ mod tests {
         let h_op = fock
             .block_diagonal_operator(
                 &(0..fock.dim * fock.dim)
-                    .map(|q| Complex::new(h_loc[q], 0.0))
+                    .map(|q| h_loc[q])
                     .collect::<Vec<_>>(),
             )
             .unwrap();

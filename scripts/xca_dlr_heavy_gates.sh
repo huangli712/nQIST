@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Heavy gates of the DLR-grid equilibrium XCA (src/xca_dlr): the #[ignore]
-# tests of the library that compare the highest expansion orders and the
-# Bethe DMFT solutions, with and without hybridization compression, with
-# TRIQS/xca (data/triqs_xca, see its README).
+# tests of the library that compare the highest expansion orders, the
+# normalization schemes, the Bethe DMFT solutions (with and without
+# hybridization compression) and the closed-form evaluator with TRIQS/xca
+# (data/triqs_xca, see its README).
 # They are too slow for the default `cargo test` suite and run in release
 # mode. scripts/heavy_gates.sh registers integration test targets only;
 # these library tests have their own script.
@@ -15,25 +16,29 @@
 #   scripts/xca_dlr_heavy_gates.sh <filter>         # only gates whose name contains <filter>
 #
 # Gates (one thread, reference machine; the tests print every iteration):
-#   - xca_dlr::evaluator::tests::highest_orders_match_the_bare_reference   (~1 min)
-#   - xca_dlr::solver::tests::highest_orders_match_triqs_xca               (~1 min)
+#   - xca_dlr::evaluator::tests::highest_orders_match_the_bare_reference   (~10 min)
+#   - xca_dlr::solver::tests::highest_orders_match_triqs_xca               (~20 min, includes the normalization schemes)
+#   - xca_dlr::analytic::tests::*_matches_the_dl_evaluator*                 (~seconds each: orders 5 / 4 / 3 in closed form)
 #   - xca_dlr::dmft::tests::dmft_matches_triqs_xca                         (~3 min)
 #   - xca_dlr::dmft::tests::dmft_third_order_matches_triqs_xca             (~35 min)
 #   - xca_dlr::dmft::tests::dmft_two_band_third_order_matches_triqs_xca    (~14 min)
 #   - xca_dlr::dmft::tests::dmft_with_compression_matches_triqs_xca                  (~4 min)
-#   - xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca  (hours)
+#   - xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca  (~7 h)
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 
 gates=(
-    "xca_dlr::evaluator::tests::highest_orders_match_the_bare_reference|1 min"
-    "xca_dlr::solver::tests::highest_orders_match_triqs_xca|1 min"
+    "xca_dlr::evaluator::tests::highest_orders_match_the_bare_reference|10 min"
+    "xca_dlr::solver::tests::highest_orders_match_triqs_xca|20 min"
+    "xca_dlr::analytic::tests::degenerate_fifth_order_matches_the_dl_evaluator|seconds"
+    "xca_dlr::analytic::tests::dimer_fourth_order_matches_the_dl_evaluator_and_the_reference|seconds"
+    "xca_dlr::analytic::tests::triangle_third_order_matches_the_dl_evaluator_and_the_reference|seconds"
     "xca_dlr::dmft::tests::dmft_matches_triqs_xca|3 min"
     "xca_dlr::dmft::tests::dmft_third_order_matches_triqs_xca|35 min"
     "xca_dlr::dmft::tests::dmft_two_band_third_order_matches_triqs_xca|14 min"
     "xca_dlr::dmft::tests::dmft_with_compression_matches_triqs_xca|4 min"
-    "xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca|hours"
+    "xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca|7 h"
 )
 
 log_dir="target/xca_dlr_heavy_gates"

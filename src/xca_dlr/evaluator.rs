@@ -781,21 +781,26 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    /// The raw single-particle Green's function of one topology on the
-    /// nodes, entries `(t, mu, kap)` =
-    /// `sum_backbones Tr[left c_mu right c^dag_kap]`, without the pairing
-    /// sign.
-    pub fn green_function_topology(
+    /// The raw one-time correlator of one topology on the nodes, entries
+    /// `(t, i, j)` = `sum_backbones Tr[left O_i right O_j]` for the
+    /// operators `O_i = ops_tau[i]` at `tau` and `O_j = ops_0[j]` at `0`,
+    /// without the pairing sign (TRIQS/xca `compute_one_time_correlator`).
+    /// With the fundamental operators `c` and `c^dag` this is the raw
+    /// single-particle Green's function.
+    pub fn correlator_topology(
         &mut self,
         g: &Ppgf,
         topo: &Topology,
+        ops_tau: &[&BlockOp],
+        ops_0: &[&BlockOp],
     ) -> Result<Vec<Complex>, String> {
         let mut bb = Backbone::new(topo, true)?;
         let (r, n, nmax) = (self.itops.r, self.fock.n, self.nmax);
         let fock = self.fock;
         let nb = fock.n_blocks();
         let m = bb.m;
-        let mut correlator = vec![Complex::ZERO; r * n * n];
+        let (n_tau, n_0) = (ops_tau.len(), ops_0.len());
+        let mut correlator = vec![Complex::ZERO; r * n_tau * n_0];
         let poles = self.hyb.poles.clone();
         for f_ix in 0..bb.n_backbones(n, poles.len()) {
             bb.set_flat_index(f_ix, n, &poles);
@@ -902,21 +907,21 @@ impl<'a> Evaluator<'a> {
                 ));
                 left_inds[b_ix] = path[2 * m - 1];
             }
-            // join: correlator(t, mu, kap) += Tr[left c_mu right c^dag_kap]
-            for mu in 0..n {
+            // join: correlator(t, i, j) += Tr[left O_i right O_j]
+            for (i, o_tau) in ops_tau.iter().enumerate() {
                 for b_ix in 0..nb {
                     if right_inds[b_ix] == NONE {
                         continue;
                     }
                     let ip0 = right_inds[b_ix];
-                    let Some(ip1) = fock.c[mu].dst(ip0) else {
+                    let Some(ip1) = o_tau.dst(ip0) else {
                         continue;
                     };
                     let (Some(right_b), Some(left_b)) = (&right[b_ix], &left[ip1]) else {
                         continue;
                     };
                     let c_ix = left_inds[ip1];
-                    let Some(o_mu) = fock.c[mu].block(ip0) else {
+                    let Some(o_i) = o_tau.block(ip0) else {
                         continue;
                     };
                     let (d0, d1, d2, d3) = (
@@ -932,7 +937,7 @@ impl<'a> Evaluator<'a> {
                             for j in 0..d0 {
                                 let mut s = Complex::ZERO;
                                 for k in 0..d1 {
-                                    s += o_mu.data[i * d1 + k] * rb[k * d0 + j];
+                                    s += o_i.data[i * d1 + k] * rb[k * d0 + j];
                                 }
                                 self.tmp[i * d0 + j] = s;
                             }
@@ -947,18 +952,18 @@ impl<'a> Evaluator<'a> {
                                 self.tmu[i * d0 + j] = s;
                             }
                         }
-                        for kap in 0..n {
-                            if let Some(o_kap) = fock.cdag[kap].block(c_ix) {
-                                if o_kap.dst != b_ix {
+                        for (j, o_0) in ops_0.iter().enumerate() {
+                            if let Some(o_j) = o_0.block(c_ix) {
+                                if o_j.dst != b_ix {
                                     continue;
                                 }
                                 let mut trace = Complex::ZERO;
                                 for i in 0..d3 {
                                     for k in 0..d0 {
-                                        trace += self.tmu[i * d0 + k] * o_kap.data[k * d3 + i];
+                                        trace += self.tmu[i * d0 + k] * o_j.data[k * d3 + i];
                                     }
                                 }
-                                correlator[(t * n + mu) * n + kap] += trace;
+                                correlator[(t * n_tau + i) * n_0 + j] += trace;
                             }
                         }
                     }
@@ -968,13 +973,33 @@ impl<'a> Evaluator<'a> {
         Ok(correlator)
     }
 
-    /// The increment of order `order` of the single-particle Green's
-    /// function on the nodes, entries `(t, mu, kap)`:
-    /// `sum_topologies (-1)^order sign raw`.
-    pub fn green_function_order(&mut self, g: &Ppgf, order: usize) -> Result<Vec<Complex>, String> {
-        let mut out = vec![Complex::ZERO; self.itops.r * self.fock.n * self.fock.n];
+    /// The raw single-particle Green's function of one topology on the
+    /// nodes, entries `(t, mu, kap)` =
+    /// `sum_backbones Tr[left c_mu right c^dag_kap]`, without the pairing
+    /// sign: the correlator of the fundamental operators.
+    pub fn green_function_topology(
+        &mut self,
+        g: &Ppgf,
+        topo: &Topology,
+    ) -> Result<Vec<Complex>, String> {
+        let fock = self.fock;
+        let (c, cdag): (Vec<&BlockOp>, Vec<&BlockOp>) =
+            (fock.c.iter().collect(), fock.cdag.iter().collect());
+        self.correlator_topology(g, topo, &c, &cdag)
+    }
+
+    /// The increment of order `order` of the one-time correlator, entries
+    /// `(t, i, j)`: `sum_topologies (-1)^order sign raw`.
+    pub fn correlator_order(
+        &mut self,
+        g: &Ppgf,
+        order: usize,
+        ops_tau: &[&BlockOp],
+        ops_0: &[&BlockOp],
+    ) -> Result<Vec<Complex>, String> {
+        let mut out = vec![Complex::ZERO; self.itops.r * ops_tau.len() * ops_0.len()];
         for topo in connected_topologies(order) {
-            let raw = self.green_function_topology(g, &topo)?;
+            let raw = self.correlator_topology(g, &topo, ops_tau, ops_0)?;
             let factor = if order % 2 == 0 {
                 topo.sign as f64
             } else {
@@ -987,20 +1012,44 @@ impl<'a> Evaluator<'a> {
         Ok(out)
     }
 
-    /// The single-particle Green's function of the orders
-    /// `1..=max_order` accumulated, entries `(t, mu, kap)`.
-    pub fn green_function(&mut self, g: &Ppgf, max_order: usize) -> Result<Vec<Complex>, String> {
-        let mut out = vec![Complex::ZERO; self.itops.r * self.fock.n * self.fock.n];
+    /// The one-time correlator of the orders `1..=max_order` accumulated,
+    /// entries `(t, i, j)`.
+    pub fn correlator(
+        &mut self,
+        g: &Ppgf,
+        max_order: usize,
+        ops_tau: &[&BlockOp],
+        ops_0: &[&BlockOp],
+    ) -> Result<Vec<Complex>, String> {
+        let mut out = vec![Complex::ZERO; self.itops.r * ops_tau.len() * ops_0.len()];
         for order in 1..=max_order {
-            let increment = self.green_function_order(g, order)?;
+            let increment = self.correlator_order(g, order, ops_tau, ops_0)?;
             for (o, x) in out.iter_mut().zip(&increment) {
                 *o += *x;
             }
         }
         Ok(out)
     }
-}
 
+    /// The increment of order `order` of the single-particle Green's
+    /// function on the nodes, entries `(t, mu, kap)`:
+    /// `sum_topologies (-1)^order sign raw`.
+    pub fn green_function_order(&mut self, g: &Ppgf, order: usize) -> Result<Vec<Complex>, String> {
+        let fock = self.fock;
+        let (c, cdag): (Vec<&BlockOp>, Vec<&BlockOp>) =
+            (fock.c.iter().collect(), fock.cdag.iter().collect());
+        self.correlator_order(g, order, &c, &cdag)
+    }
+
+    /// The single-particle Green's function of the orders
+    /// `1..=max_order` accumulated, entries `(t, mu, kap)`.
+    pub fn green_function(&mut self, g: &Ppgf, max_order: usize) -> Result<Vec<Complex>, String> {
+        let fock = self.fock;
+        let (c, cdag): (Vec<&BlockOp>, Vec<&BlockOp>) =
+            (fock.c.iter().collect(), fock.cdag.iter().collect());
+        self.correlator(g, max_order, &c, &cdag)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,11 +1060,13 @@ mod tests {
     /// Reference cases of `data/triqs_xca`: (group, case, beta, lambda,
     /// eps, class of every flavour, highest order of the bare reference
     /// data).
-    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize); 4] = [
+    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize); 5] = [
         ("dimer", "beta16", 16.0, 320.0, 1e-10, &[0, 0], 4),
         ("eg_disc", "beta16", 16.0, 160.0, 1e-10, &[0, 1, 0, 1], 3),
         ("dimer", "beta2", 2.0, 40.0, 1e-10, &[0, 0], 5),
         ("eg_metal", "beta8", 8.0, 80.0, 1e-6, &[0, 1, 0, 1], 3),
+        // a complex Hermitian H_loc and complex hybridization coefficients
+        ("triangle", "beta5", 5.0, 100.0, 1e-10, &[0, 0, 0], 3),
     ];
 
     type Case<'a> = (&'a str, &'a str, f64, f64, f64, &'a [usize], usize);
@@ -1048,7 +1099,7 @@ mod tests {
     /// atomic propagator.
     fn with_setup(case: &Case, check: impl FnOnce(&Path, &FockSpace, &mut Evaluator, &Ppgf)) {
         let dir: PathBuf = testdata::dir(case.0, case.1);
-        let h_loc: Vec<f64> = testdata::read_real(&dir, "H_loc.txt")
+        let h_loc: Vec<Complex> = testdata::read_complex(&dir, "H_loc.txt")
             .iter()
             .flatten()
             .copied()
@@ -1160,6 +1211,7 @@ mod tests {
         check_orders(&CASES[1], 2, "default");
         check_orders(&CASES[2], 3, "default");
         check_orders(&CASES[3], 2, "default");
+        check_orders(&CASES[4], 3, "default");
     }
 
     /// Heavy: the highest orders of the reference data (minutes, release

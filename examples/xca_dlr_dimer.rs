@@ -40,11 +40,12 @@ fn matrix(text: &str) -> Vec<Complex> {
 
 fn main() {
     let beta = 2.0;
-    let h_loc: Vec<f64> = rows(include_str!("../data/triqs_xca/dimer/beta2/H_loc.txt"))
+    let real: Vec<f64> = rows(include_str!("../data/triqs_xca/dimer/beta2/H_loc.txt"))
         .iter()
         .flatten()
         .copied()
         .collect();
+    let h_loc: Vec<Complex> = FockSpace::to_complex(&real);
     let dim = h_loc.len().isqrt();
     let c_mats: Vec<Vec<Complex>> = [
         include_str!("../data/triqs_xca/dimer/beta2/fundamental_0.txt"),
