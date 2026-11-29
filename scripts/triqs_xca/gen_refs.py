@@ -6,7 +6,7 @@ came from TRIQS 4.0.2, cppdlr 1.3.0 and TRIQS/xca 35b0c59 built from source):
     python -u gen_refs.py dlr                                             # DLR primitives (conventions + test functions)
     python -u gen_refs.py dimer  BETA MAXORDER [BARE_MAX] [OUT]           # paper V.1 spinless dimer (ED reference)
     python -u gen_refs.py eg_disc BETA MAXORDER [BARE_MAX] [OUT]          # paper V.2 two-band e_g, discrete bath (ED reference)
-    python -u gen_refs.py eg_metal BETA MAXORDER [BARE_MAX] [OUT]         # paper V.2 two-band e_g, metallic bath (no ED)
+    python -u gen_refs.py eg_metal BETA MAXORDER [BARE_MAX] [OUT] [TOL]    # paper V.2 two-band e_g, metallic bath (no ED; TOL = ppgf tolerance, default 1e-4)
     python -u gen_refs.py dmft1 BETA MAXORDER [DMFT_TOL] [OUT]           # single-band Hubbard U = 6, Bethe lattice, DMFT loop (no ED)
     python -u gen_refs.py dmft2 BETA MAXORDER [DMFT_TOL] [OUT]           # two-band Kanamori U = 3, J_H = 0.4, Bethe lattice, DMFT loop (no ED)
     python -u gen_refs.py compress [OUT] [SRC]                          # hybridization compression benchmarks (adapol)
@@ -26,7 +26,7 @@ MODELS (the Hamiltonians are the definitions; all from arXiv:2503.19727):
   e_g (V.2, eq. 34):    Kanamori H_loc (U, U' = U - 2 J_H, spin-flip + pair-hopping J_H), mu = (3U - 5 J_H)/2 - 1.5,
                        rho_{kl}(w) = (delta_kl + s (1 - delta_kl)) t^2 J(w), spin-degenerate, Delta(i nu) = int dw rho(w)/(i nu - w).
        eg_disc:         J(w) = delta(w + 2.3t) + delta(w - 2.3t), U = 2.0, J_H = 0.2, s = 0.5, Lambda = 10 beta, eps = 1e-10, tol = 1e-6
-       eg_metal:        J(w) = 2/(pi D^2) sqrt(D^2 - w^2), D = 2t, s = 1, Lambda = 10 beta, eps = 1e-6, tol = 1e-4
+       eg_metal:        J(w) = 2/(pi D^2) sqrt(D^2 - w^2), D = 2t, s = 1, Lambda = 10 beta, eps = 1e-6, tol = 1e-4 (default; argument TOL)
 """
 
 import json
@@ -636,11 +636,11 @@ def gen_eg_disc(out, beta, max_order, bare_max):
              density_ops=[n("eg", i) for i in range(4)])
 
 
-def gen_eg_metal(out, beta, max_order, bare_max):
+def gen_eg_metal(out, beta, max_order, bare_max, tol=1e-4):
     from triqs.gfs import Gf, SemiCircular
     H_loc, fops, prm, _ = eg_models()
     t, s, D = prm["t"], 1.0, 2.0
-    lamb, eps, tol = 10.0 * beta, 1e-6, 1e-4
+    lamb, eps = 10.0 * beta, 1e-6
 
     def set_delta(S, d):
         gsc = Gf(mesh=S.mesh_tau, target_shape=[])
@@ -1066,9 +1066,12 @@ if __name__ == "__main__":
         gen_dlr(Path(sys.argv[2]) if narg > 2 else out)
     elif what == "dimer":
         gen_dimer(Path(sys.argv[5]) if narg > 5 else out, float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if narg > 4 else int(sys.argv[3]))
-    elif what in ("eg_disc", "eg_metal"):
-        fn = gen_eg_disc if what == "eg_disc" else gen_eg_metal
-        fn(Path(sys.argv[5]) if narg > 5 else out, float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if narg > 4 else int(sys.argv[3]))
+    elif what == "eg_disc":
+        gen_eg_disc(Path(sys.argv[5]) if narg > 5 else out, float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if narg > 4 else int(sys.argv[3]))
+    elif what == "eg_metal":
+        # BETA MAXORDER [BARE_MAX] [OUT] [TOL]
+        gen_eg_metal(Path(sys.argv[5]) if narg > 5 else out, float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if narg > 4 else int(sys.argv[3]),
+                     tol=float(sys.argv[6]) if narg > 6 else 1e-4)
     elif what in ("dmft1", "dmft2"):
         # BETA MAXORDER [DMFT_TOL] [OUT]
         gen_dmft(Path(sys.argv[5]) if narg > 5 else out, "single" if what == "dmft1" else "two", float(sys.argv[2]), int(sys.argv[3]),

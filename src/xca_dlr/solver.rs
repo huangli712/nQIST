@@ -551,8 +551,11 @@ mod tests {
     /// flavour, highest order of the reference data, bound on the
     /// deviations relative to the reference scale). The reference of
     /// e_g/beta16 stopped at diff_G = 1.7e-7 and that of e_g/beta2 at
-    /// 6.4e-8, so their bounds are looser than the dimer's.
-    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize, f64); 4] = [
+    /// 6.4e-8, so their bounds are looser than the dimer's; that of
+    /// eg_metal/beta8 (ppgf tolerance 1e-4) at diff_G about 5e-5 and its
+    /// single-particle G at order 2 by 1.6e-4. The metallic case has no
+    /// exact diagonalization.
+    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize, f64); 5] = [
         ("dimer", "beta16", 16.0, 320.0, 1e-10, &[0, 0], 4, 1e-8),
         ("dimer", "beta2", 2.0, 40.0, 1e-10, &[0, 0], 4, 1e-8),
         (
@@ -566,6 +569,7 @@ mod tests {
             1e-5,
         ),
         ("eg_disc", "beta2", 2.0, 20.0, 1e-10, &[0, 1, 0, 1], 3, 1e-6),
+        ("eg_metal", "beta8", 8.0, 80.0, 1e-6, &[0, 1, 0, 1], 3, 1e-3),
     ];
 
     type Case<'a> = (&'a str, &'a str, f64, f64, f64, &'a [usize], usize, f64);
@@ -623,8 +627,9 @@ mod tests {
     }
 
     /// Self-consistent solutions of the orders `first..=last` against the
-    /// reference data of a case.
-    fn check_self_consistent(case: &Case, first: usize, last: usize, tier: &str) {
+    /// reference data of a case and, when `with_ed`, against its exact
+    /// diagonalization.
+    fn check_self_consistent(case: &Case, first: usize, last: usize, with_ed: bool, tier: &str) {
         let (group, name, beta, lambda, eps, classes, _, bound) = *case;
         let dir: PathBuf = testdata::dir(group, name);
         let inp = load_inputs(&dir);
@@ -695,57 +700,59 @@ mod tests {
                 );
                 assert!(dev <= bound.max(1e-9), "observable {name}");
             }
-            // The exact diagonalization: G on the dense grid through the
-            // DLR representation. The error must fall order by order and
-            // equal the error of the reference.
-            let ed = dir.join("ed");
-            let n2 = fock.n * fock.n;
-            let mut gcoef = vec![Complex::ZERO; itops.r * n2];
-            itops.vals2coefs_columns_into(&g_tau, n2, &mut gcoef);
-            let g_ed = flat(&ed, "G_tau_dense.txt");
-            let taus: Vec<f64> = testdata::read_real(&dir, "tau_dense.txt")
-                .iter()
-                .map(|row| row[0])
-                .collect();
-            let mut err_ed = 0.0f64;
-            for (t, &tau) in taus.iter().enumerate() {
-                let basis = itops.basis(tau);
-                for q in 0..n2 {
-                    let mut value = Complex::ZERO;
-                    for k in 0..itops.r {
-                        value += basis[k] * gcoef[k * n2 + q];
+            if with_ed {
+                // The exact diagonalization: G on the dense grid through the
+                // DLR representation. The error must fall order by order and
+                // equal the error of the reference.
+                let ed = dir.join("ed");
+                let n2 = fock.n * fock.n;
+                let mut gcoef = vec![Complex::ZERO; itops.r * n2];
+                itops.vals2coefs_columns_into(&g_tau, n2, &mut gcoef);
+                let g_ed = flat(&ed, "G_tau_dense.txt");
+                let taus: Vec<f64> = testdata::read_real(&dir, "tau_dense.txt")
+                    .iter()
+                    .map(|row| row[0])
+                    .collect();
+                let mut err_ed = 0.0f64;
+                for (t, &tau) in taus.iter().enumerate() {
+                    let basis = itops.basis(tau);
+                    for q in 0..n2 {
+                        let mut value = Complex::ZERO;
+                        for k in 0..itops.r {
+                            value += basis[k] * gcoef[k * n2 + q];
+                        }
+                        err_ed = err_ed.max((value - g_ed[t * n2 + q]).abs());
                     }
-                    err_ed = err_ed.max((value - g_ed[t * n2 + q]).abs());
                 }
-            }
-            let err_ref = summary_value(&ed, &format!("err_m{order}"));
-            println!(
-                "    max |G - G_ED| on the dense grid = {err_ed:.6e} (TRIQS/xca {err_ref:.6e})"
-            );
-            assert!(
-                err_ed <= 1.001 * err_ref + 1e-6,
-                "the error against the exact diagonalization is {err_ed:e}, the reference has {err_ref:e}"
-            );
-            if order > 1 {
-                assert!(
-                    err_ed < err_ed_previous,
-                    "the error against the exact diagonalization does not fall from order {} to {order}",
-                    order - 1
-                );
-            }
-            err_ed_previous = err_ed;
-            for name in observable_names(&ed) {
-                let Some(weight) = observable_weight(&name, &occ) else {
-                    continue;
-                };
-                let want = summary_value(&ed, &format!("obs_{name}"));
-                let got = expectation(&itops, &fock, &sc.ppgf, &fock.diagonal(weight))
-                    .unwrap()
-                    .re;
+                let err_ref = summary_value(&ed, &format!("err_m{order}"));
                 println!(
-                    "    against ED: {name} = {got:.9} (ED {want:.9}), deviation {:.3e}",
-                    (got - want).abs()
+                    "    max |G - G_ED| on the dense grid = {err_ed:.6e} (TRIQS/xca {err_ref:.6e})"
                 );
+                assert!(
+                    err_ed <= 1.001 * err_ref + 1e-6,
+                    "the error against the exact diagonalization is {err_ed:e}, the reference has {err_ref:e}"
+                );
+                if order > 1 {
+                    assert!(
+                        err_ed < err_ed_previous,
+                        "the error against the exact diagonalization does not fall from order {} to {order}",
+                        order - 1
+                    );
+                }
+                err_ed_previous = err_ed;
+                for name in observable_names(&ed) {
+                    let Some(weight) = observable_weight(&name, &occ) else {
+                        continue;
+                    };
+                    let want = summary_value(&ed, &format!("obs_{name}"));
+                    let got = expectation(&itops, &fock, &sc.ppgf, &fock.diagonal(weight))
+                        .unwrap()
+                        .re;
+                    println!(
+                        "    against ED: {name} = {got:.9} (ED {want:.9}), deviation {:.3e}",
+                        (got - want).abs()
+                    );
+                }
             }
             println!(
                 "    worst deviation relative to the reference scale: {worst:.3e} (bound {bound:.0e})"
@@ -756,8 +763,9 @@ mod tests {
     #[test]
     fn self_consistent_solutions_match_triqs_xca() {
         for (i, last) in [3, 3, 2, 2].into_iter().enumerate() {
-            check_self_consistent(&CASES[i], 1, last, "default");
+            check_self_consistent(&CASES[i], 1, last, true, "default");
         }
+        check_self_consistent(&CASES[4], 1, 2, false, "default");
     }
 
     /// Heavy: the highest orders (minutes in debug mode, seconds in
@@ -766,7 +774,8 @@ mod tests {
     #[ignore]
     fn highest_orders_match_triqs_xca() {
         for i in [0usize, 1, 3] {
-            check_self_consistent(&CASES[i], CASES[i].6, CASES[i].6, "heavy");
+            check_self_consistent(&CASES[i], CASES[i].6, CASES[i].6, true, "heavy");
         }
+        check_self_consistent(&CASES[4], 3, 3, false, "heavy");
     }
 }

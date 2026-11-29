@@ -1011,10 +1011,11 @@ mod tests {
     /// Reference cases of `data/triqs_xca`: (group, case, beta, lambda,
     /// eps, class of every flavour, highest order of the bare reference
     /// data).
-    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize); 3] = [
+    const CASES: [(&str, &str, f64, f64, f64, &[usize], usize); 4] = [
         ("dimer", "beta16", 16.0, 320.0, 1e-10, &[0, 0], 4),
         ("eg_disc", "beta16", 16.0, 160.0, 1e-10, &[0, 1, 0, 1], 3),
-        ("dimer", "beta2", 2.0, 40.0, 1e-10, &[0, 0], 4),
+        ("dimer", "beta2", 2.0, 40.0, 1e-10, &[0, 0], 5),
+        ("eg_metal", "beta8", 8.0, 80.0, 1e-6, &[0, 1, 0, 1], 3),
     ];
 
     type Case<'a> = (&'a str, &'a str, f64, f64, f64, &'a [usize], usize);
@@ -1158,6 +1159,7 @@ mod tests {
         check_orders(&CASES[0], 3, "default");
         check_orders(&CASES[1], 2, "default");
         check_orders(&CASES[2], 3, "default");
+        check_orders(&CASES[3], 2, "default");
     }
 
     /// Heavy: the highest orders of the reference data (minutes, release
@@ -1165,8 +1167,8 @@ mod tests {
     #[test]
     #[ignore]
     fn highest_orders_match_the_bare_reference() {
-        check_orders(&CASES[0], CASES[0].6, "heavy");
-        check_orders(&CASES[1], CASES[1].6, "heavy");
-        check_orders(&CASES[2], CASES[2].6, "heavy");
+        for i in 0..CASES.len() {
+            check_orders(&CASES[i], CASES[i].6, "heavy");
+        }
     }
 }
