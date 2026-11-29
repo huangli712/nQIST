@@ -167,7 +167,21 @@ Read on 2026-11-28 from `deps/adapol/src/adapol/{triqs,sop_compr,_pipeline,aaa,b
 * 'classic' normalization (`normalize_pseudo_particle_gf`): `Z = -Tr G(beta)`, `deta = log|Z|/beta`,
   `G(tau) <- G(tau) exp(-tau deta)`, `eta <- eta + deta`. At self-consistency `-Tr G(beta) = 1`.
   Physical partition function `Z = -Tr G(beta) * exp(-beta eta)`.
-* Other schemes available upstream ('root', 'ode+root', 'odeG+root', ...) all gave identical results on the dimer (5 digits).
+* The other normalization schemes of TRIQS/xca (`normalization` of `solve()`), compared scheme by scheme with nQIST on
+  `dimer/beta16` (orders 1-3) and `hubbard/beta50` (orders 1-3) in `norm/<scheme>/m<M>` (`gen_refs.py norm`); every solve
+  of the reference starts from `eta = 0`, `G = G0`:
+  - 'root': at fixed self-energy `eta` solves `Z_eta = 1`, `Z_eta = -Tr G_eta(beta)` with `G_eta` the solution of the Dyson
+    equation at `eta`, with scipy's `root_scalar(method='halley')` (`xtol = 10 eps`, at most 50 iterations, started at the
+    current `eta`; step `s / (1 - s f'' / (2 f'))` with `s = f/f'`), `Z' = -Tr (G*G)(beta)`, `Z'' = -2 Tr (G*G*G)(beta)`;
+    then `G = G_eta`.
+  - 'ode+root' / 'ode+classic': `eta` follows the root along the adiabatic switching `alpha Sigma`, `alpha: 0 -> 1`, by
+    integrating `d eta/d alpha = -Tr[G_alpha * Sigma * G_alpha] / -Tr[G_alpha * G_alpha]` from `eta(0) = 0` (`G_alpha`
+    solves the Dyson equation with `alpha Sigma`, the convolutions carry `Sigma` itself), with scipy's
+    `solve_ivp(method='RK23')` (`atol = 100 eps`, `rtol = 1e-3`, Hairer's initial step, root-mean-square norm of the
+    scaled error, safety 0.9, step factors 0.2 .. 10); then 'root' or 'classic'.
+  - 'odeG+root' / 'odeG+classic': as above, but the propagator is integrated,
+    `dG/d alpha = G * Sigma * G - (G * G) Tr[G * Sigma * G] / Tr[G * G]` from `G(0) = G0`, then
+    `eta = Tr[G - G0 - G0 * Sigma * G] / Tr[G0 * G]` (traces at `beta`); then 'root' or 'classic'.
 * Observables: `<O> = -Tr[O G(beta)]`; many-body density matrix `rho = -G(beta)` per block.
 * Convergence criterion: `max |G_new - G_old|` on the nodes < `tol`; plain mixing `G <- mix * G_new + (1 - mix) * G`.
 
@@ -293,17 +307,28 @@ G_tau = sum_{k=1..m} G_k[G]           # single-particle Green's function on the 
 
 ## 7. Reference cases
 
+`hubbard/beta50/corr` (generator `gen_refs.py corr hubbard`): one-time correlators of TRIQS/xca (`eval_one_time_correlator`, the
+same backbones and join as the single-particle Green's function with the operators `[S_z, S_+]` at `tau` and `[S_z, S_-]` at `0`,
+`S_z = (n_up - n_down)/2`, `S_+ = c^dag_up c_down`; columns `(S_z,S_z), (S_z,S_-), (S_+,S_z), (S_+,S_-)`): `bare/corr_m<M>_topo<k>_raw.txt`
+on the atomic propagator, `sc/corr_cum_m<M>.txt` and `sc/corr_inc_m<M>.txt` on the converged propagator of order `M`, and
+`ed/corr_tau_dense.txt`. Sign: the library value is `-<T O(tau) O(0)>` for any two operators (with `c, c^dag` it is the
+Green's function `G = -<T c c^dag>`), confirmed against the exact `<T S_z S_z>` and `<T S_+ S_->`: XCA `corr(0)` = -0.2027,
+-0.1956, -0.1939 for orders 1-3 against the exact -0.193825. Only `(S_z,S_z)` and `(S_+,S_-)` are non-zero (S_z conservation).
+
 | Case | Model | Parameters | Orders | Reference | Files |
 |---|---|---|---|---|---|
 | `dlr/beta{2,16,8,10}_...` | DLR primitives | (beta, Lambda, eps) = (2,40,1e-10), (16,320,1e-10), (8,80,1e-6), (10,60,1e-10) | - | closed forms | nodes, cf2it, ipmat, LU, test functions f1/f2, convolution |
 | `dimer/beta2`, `dimer/beta16` | paper A sec. V.1 spinless dimer | t=1, t_b=1.5, v=1.5, U=4; Lambda=20 beta, eps=1e-10, tol=1e-9 | self-consistent 1-4, bare 1-4 (1-5 at beta=2) | ED | inputs, bare, sc/m*, ed |
 | `eg_disc/beta2`, `eg_disc/beta16` | paper A sec. V.2 e_g, discrete bath | U=2, J_H=0.2, s=0.5, eps_k=+-2.3, mu=(3U-5J_H)/2-1.5; Lambda=10 beta, eps=1e-10, tol=1e-6 | 1-3 | ED | same |
-| `eg_metal/beta8` | paper A sec. V.2 e_g, semicircular bath | D=2, s=1, beta=8; Lambda=80, eps=1e-6, tol=1e-4 | 1-3 | none (MC in the paper) | same |
+| `eg_metal/beta8` | paper A sec. V.2 e_g, semicircular bath | D=2, s=1, beta=8; Lambda=80, eps=1e-6, tol=1e-7 (the committed data; tol=1e-4 was generated first and gave references at diff_G 5e-5); the compression fails at that tolerance, so the bath is the full DLR basis of 20 poles | 1-3 | none (MC in the paper) | same |
+| `hubbard/beta50` | Hubbard atom at half filling (Kramers-degenerate ground state) with two bath levels per spin (`gen_refs.py hubbard`, `hubbard_models`) | U=4, mu=2, eps_b=+-1, V=1; Lambda=20 beta, eps=1e-10, tol=1e-9 | self-consistent 1-3 | ED (64 states) | inputs, sc/m*, ed; the low-temperature case of the normalization schemes |
+| `dimer/beta16/norm`, `hubbard/beta50/norm` | the normalization schemes of TRIQS/xca other than 'classic' on those cases (`gen_refs.py norm`) | as the case | 1-3, `norm/<scheme>/m<M>` with the files of `sc/m<M>` plus `trace.txt` ('root' on the Hubbard atom: 20 iterations at most, it does not converge) | 'classic' of the same case | eta, G, Sigma, G_tau, summary, trace |
 | `dmft_single/beta10`, `dmft_two/beta5` | Bethe-lattice DMFT, half filling, Delta(i nu) = t^2 G(i nu), t = 1 | single: U = 6, mu = U/2, beta = 10; two: Kanamori U = 3, J_H = 0.4, mu = (3U-5J_H)/2, beta = 5; Lambda = 20 beta, eps = 1e-10, ppsc tol = 1e-8, DMFT tol = 1e-7, mixing 0.5 | 1-3, each converged from the free bath | none | inputs, atom_diag basis, per order: ppgf, Sigma_pp, G, Delta (tau and i nu), hybridization poles used, DMFT history |
 
 Convergence vs ED (max abs error of G on the dense grid), TRIQS/xca:
 dimer beta=2: 3.25e-2, 6.71e-3, 1.08e-3, 1.60e-4 (orders 1-4); dimer beta=16: 1.30e-2, 3.51e-3, 8.03e-4, 1.79e-4;
-e_g discrete beta=2: 1.22e-1, 4.63e-2, 1.57e-2 (orders 1-3); e_g discrete beta=16: 1.21e-1, 4.58e-2, 1.76e-2 (orders 1-3).
+e_g discrete beta=2: 1.22e-1, 4.63e-2, 1.57e-2 (orders 1-3); e_g discrete beta=16: 1.21e-1, 4.58e-2, 1.76e-2 (orders 1-3);
+hubbard beta=50: 5.53e-2, 1.14e-2, 3.03e-3 (orders 1-3), double occupancy 0.0944, 0.1087, 0.1120 against 0.11235 (ED).
 
 Basis of the exported arrays (all cases): `H_loc.txt`, `fundamental_<a>.txt` and every ppgf-space array (r, N_fock, N_fock) use one
 Fock basis (the fundamental-operator order of `flavors`), block diagonal in the subspaces listed in `case.json:atom_diag`;
@@ -331,3 +356,34 @@ single-particle arrays are (r, n_flavor, n_flavor). Generator: `gen_refs.py`; in
 10. The count table was first mis-transcribed here as `1, 1, 1, 4, 27, 248` for `m = 1..6`; the correct table is
     `1, 1, 4, 27, 248, 2830` (OEIS A000699 starts with the empty diagram). Confirmed by an independent enumeration and by the
     topology lists TRIQS/xca exported for orders 1-4 (`dimer/beta16/topologies.txt`).
+11. The DLR solution of the Volterra equation is unreliable when `eta` is far from its self-consistent value `eta*`: the solution
+    grows like `exp(beta |eta - eta*|)` and so does the condition number of `(I - C_K)`. On `hubbard/beta50` at `eta = 0`
+    TRIQS/xca and nQIST both give `-Tr G(beta) = -1e12` where a quadrature solution of the same equation gives `+1.5e12`: the
+    growing mode comes out with the wrong sign and the Volterra residual of the DLR solution is O(1). Consequences: 'root'
+    started at `eta = 0` fails there (TRIQS/xca wanders to `eta = -9.2e+02`, or reports convergence at `4e+260` at order 3);
+    'classic' still works because `log|Z|/beta` is right to 1% and points to `eta*` (0.55 against 0.70 at the first iteration);
+    the adiabatic continuation keeps every evaluation near a root. `hubbard/beta50` has `beta eta*` = 35 .. 40 and is the
+    reference case for all of this; the gapped dimer shows no such effect up to beta = 8192 (all six schemes converge there).
+12. The magnitude `|Z|` in 'classic' is essential for that case: requiring `Z > 0` makes 'classic' fail in its first iteration.
+13. Halley's step in scipy is `s / (1 - s f'' / (2 f'))` with `s = f/f'`. With a factor 2 too much the iteration oscillates around
+    the root forever (found on the first iteration of `hubbard/beta50`, where the ODE start is 3.6e-5 from the root).
+14. scipy's `norm` of the IVP module is the root mean square over the components, not the 2-norm; with the 2-norm RK23 takes
+    different steps (found by comparing the number of evaluations and `y(1)` of `y' = y cos t` with `solve_ivp`).
+15. `exact_greens_function` takes the two conserved number operators `N_up`, `N_down`, each annihilation lowering exactly one of
+    them. Passing `(N_total, N_up)` silently drops every `c_up` contribution (`G_00 = 0`, `G_11` correct).
+16. The Hubbard atom has to be coupled to spin-resolved bath levels (two per spin) for `Delta` to be proportional to the identity.
+    A spinless bath coupled to both spins has `Delta` proportional to the all-ones matrix and breaks `S_z` conservation: the ED
+    then has `G_up,down != 0` and the XCA error against it does not fall with the order.
+17. 'ode+classic' and 'odeG+classic' carry the relative error (1e-3) of the continuation into `eta`: at the same `diff_G` their
+    `eta` differs from the root by up to 2.4e-5. Compare `eta` of these two schemes with a 1e-6 bound; the root-finding schemes
+    agree with TRIQS/xca to 1e-12 in `eta` and to `diff_G` itself in the propagators.
+18. pyed's `get_tau_greens_function_component` returned 0 when called with a single time point in this version (it agrees with
+    the block-wise Lehmann sum on the dimer when given several points). The generator cross-checks the Hubbard atom against an
+    explicit dense Lehmann evaluation on the full Fock space instead (`explicit_greens_function`).
+19. `gen_refs.py` wrote the dense-grid propagators with `.real`, which drops the imaginary part of a complex `G` (the triangle
+    then showed a constant error of 0.247 against ED, the size of that imaginary part); the dense exports are complex now.
+20. The three-orbital ring needs two bath levels that couple to linearly independent orbital combinations. With one common
+    combination the impurity is a single channel and the order-2 self-energy vanishes identically (both evaluation paths of
+    TRIQS/xca agree on that zero); the reference bath uses the phase patterns `e^{2 pi i theta_k a}` with `theta = (0.4, 0.7)`.
+21. In an explicit Lehmann evaluation the eigenvector matrix of a Hermitian (complex) eigenproblem has to be put back as
+    `V e^{-t w} V^+`; a transpose (harmless for real matrices) gave a wrong dense cross-check.

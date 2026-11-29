@@ -1,0 +1,14 @@
+iter = 1, diff_G = 3.74E-01, Z-1 = +0.00E+00, eta = 7.89E-03
+iter = 2, diff_G = 4.29E-02, Z-1 = +0.00E+00, eta = 1.56E-02
+iter = 3, diff_G = 7.46E-03, Z-1 = +0.00E+00, eta = 1.43E-02
+iter = 4, diff_G = 1.41E-03, Z-1 = -3.33E-16, eta = 1.40E-02
+iter = 5, diff_G = 5.27E-04, Z-1 = -1.11E-16, eta = 1.41E-02
+iter = 6, diff_G = 8.47E-05, Z-1 = -5.55E-16, eta = 1.41E-02
+iter = 7, diff_G = 2.78E-05, Z-1 = -1.11E-16, eta = 1.41E-02
+iter = 8, diff_G = 3.91E-06, Z-1 = -4.44E-16, eta = 1.41E-02
+iter = 9, diff_G = 1.11E-06, Z-1 = -3.33E-16, eta = 1.41E-02
+iter = 10, diff_G = 2.64E-07, Z-1 = -5.55E-16, eta = 1.41E-02
+iter = 11, diff_G = 4.64E-08, Z-1 = -4.44E-16, eta = 1.41E-02
+iter = 12, diff_G = 1.65E-08, Z-1 = -1.11E-16, eta = 1.41E-02
+iter = 13, diff_G = 2.52E-09, Z-1 = -1.11E-16, eta = 1.41E-02
+iter = 14, diff_G = 7.87E-10, Z-1 = -2.22E-16, eta = 1.41E-02

@@ -1,0 +1,11 @@
+normalization 'odeG+root'
+eta 0.7035897870962493
+diff_G 2.3632812373719503e-10
+converged 1
+n_ppsc_iter 17
+maxiter 200
+tr_rho 1.0000000000000013
+partition_function_from_ppgf 1.0000000000000013
+obs_n0 0.499999999999789
+obs_n1 0.499999999999789
+obs_n0n1 0.09438249643657849

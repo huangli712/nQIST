@@ -10,6 +10,10 @@ came from TRIQS 4.0.2, cppdlr 1.3.0 and TRIQS/xca 35b0c59 built from source):
     python -u gen_refs.py dmft1 BETA MAXORDER [DMFT_TOL] [OUT]           # single-band Hubbard U = 6, Bethe lattice, DMFT loop (no ED)
     python -u gen_refs.py dmft2 BETA MAXORDER [DMFT_TOL] [OUT]           # two-band Kanamori U = 3, J_H = 0.4, Bethe lattice, DMFT loop (no ED)
     python -u gen_refs.py compress [OUT] [SRC]                          # hybridization compression benchmarks (adapol)
+    python -u gen_refs.py hubbard BETA MAXORDER [OUT]                    # Hubbard atom (U = 4, half filling) with two bath levels +-1 (ED reference), 'classic' solutions
+    python -u gen_refs.py triangle BETA MAXORDER [BARE_MAX] [OUT]        # three-orbital ring with flux and complex hybridization (ED reference): the complex-H_loc case
+    python -u gen_refs.py corr hubbard BETA MAXORDER [OUT]              # one-time correlators <T S_z S_z>, <T S_z S_+>, ... of the Hubbard atom: bare per topology, self-consistent, ED
+    python -u gen_refs.py norm WHICH BETA MAXORDER [OUT]                 # the other normalization schemes of a dimer|hubbard case -> norm/<scheme>/m<M>
 For every case: self-consistent solutions for orders 1..MAXORDER (each started from the atomic ppgf), bare (fixed G0) evaluation
 up to BARE_MAX, values on the DLR nodes and on a dense equidistant grid, per-topology raw evaluator output, case.json.
 
@@ -29,6 +33,8 @@ MODELS (the Hamiltonians are the definitions; all from arXiv:2503.19727):
        eg_metal:        J(w) = 2/(pi D^2) sqrt(D^2 - w^2), D = 2t, s = 1, Lambda = 10 beta, eps = 1e-6, tol = 1e-4 (default; argument TOL)
 """
 
+import contextlib
+import io
 import json
 import sys
 import time
@@ -79,6 +85,12 @@ def write_json(path, d):
     Path(path).write_text(json.dumps(d, indent=1, default=conv) + "\n")
 
 
+def write_summary(out, summary):
+    """`key value` lines, the layout of the summary.txt files of the committed references."""
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.txt").write_text("".join(f"{k} {v!r}\n" for k, v in summary.items()))
+
+
 def fock_assemble(ad, gf, N):
     """Full-Fock-space data (r, N, N) of a ppgf-space BlockGf (G0/G/Sigma, indexed by AtomDiag subspace). TRIQS/xca keeps these in
     the Fock basis restricted to each subspace; block b is placed at that subspace's Fock states (no unitary involved)."""
@@ -115,9 +127,10 @@ def exact_greens_function(ed, fops, n_up_op, n_dn_op, beta, tau, pairs, chunk=48
         evals[k], evecs[k] = np.linalg.eigh(H[np.ix_(idx, idx)])
     e0 = min(w.min() for w in evals.values())
     Z = sum(np.exp(-beta * (evals[k] - e0)).sum() for k in keys)
-    out = np.zeros((len(tau), len(pairs)))
+    # complex for a complex-valued H (the imaginary part is zero for the real cases)
+    out = np.zeros((len(tau), len(pairs)), dtype=complex)
     for pi, (a, b) in enumerate(pairs):
-        acc = np.zeros(len(tau))
+        acc = np.zeros(len(tau), dtype=complex)
         for kj in keys:
             # c_a maps sector (nu, nd) onto (nu - 1, nd) or (nu, nd - 1); i is the sector after annihilation
             for dk in ((-1, 0), (0, -1)):
@@ -422,7 +435,7 @@ def gen_case(out, name, *, H_loc, fops, gf_struct, block, flavor_labels, beta, l
     bare = per_order(S, base, "bare", S.G0, bare_max, topologies, sign_checks, timings, beta, N)
     for m, arrs in bare.items():
         for k in ("g_cum", "g_inc"):
-            write_arr(base / "bare" / f"{k}_m{m}_dense.txt", d.coefs2eval(d.vals2coefs(arrs[k]), tau_dense).real)
+            write_arr(base / "bare" / f"{k}_m{m}_dense.txt", d.coefs2eval(d.vals2coefs(arrs[k]), tau_dense))
     dump("bare")
 
     results = {}
@@ -441,7 +454,7 @@ def gen_case(out, name, *, H_loc, fops, gf_struct, block, flavor_labels, beta, l
         write_arr(base / label / "G_nodes.txt", G)
         write_arr(base / label / "sigma_nodes.txt", Sig)
         write_arr(base / label / "G_tau_nodes.txt", gtau)
-        write_arr(base / label / "G_tau_dense.txt", d.coefs2eval(d.vals2coefs(gtau), tau_dense).real)
+        write_arr(base / label / "G_tau_dense.txt", d.coefs2eval(d.vals2coefs(gtau), tau_dense))
         rho = S.many_body_density_matrix(S.G)
         res = {"eta": float(S.eta), "diff_G": float(S.diff_G), "n_ppsc_iter": int(S.n_ppsc_iter),
                "tr_rho": float(sum(np.trace(mat).real for _, mat in rho)),
@@ -449,7 +462,7 @@ def gen_case(out, name, *, H_loc, fops, gf_struct, block, flavor_labels, beta, l
                "observables": {k: float(np.real(S.expectation_value(o))) for k, o in observables.items()},
                "flavor_densities": [float(np.real(S.expectation_value(o))) for o in (density_ops or [])]}
         on_G = per_order(S, base, label, S.G, m, topologies, sign_checks, timings, beta, N)
-        g_dense = d.coefs2eval(d.vals2coefs(gtau), tau_dense).real
+        g_dense = d.coefs2eval(d.vals2coefs(gtau), tau_dense)
         res["max_abs_sigma_increment_on_converged_G"] = [maxabs(on_G[k]["sig_inc"]) for k in range(1, m + 1)]
         res["max_abs_g_increment_on_converged_G"] = [maxabs(on_G[k]["g_inc"]) for k in range(1, m + 1)]
         if g_ed is not None:
@@ -530,6 +543,219 @@ def gen_dimer(out, beta, max_order, bare_max):
              model_text="paper V.1 spinless dimer (see the module docstring of gen_refs.py; the Hamiltonian is the definition)",
              parameters={"t": t, "t_b": t_b, "v": v, "U": U, "mu": 0.0}, ed=ed, density_ops=[n("d", 0), n("d", 1)],
              observables={"n0": n("d", 0), "n1": n("d", 1), "n0n1": n("d", 0) * n("d", 1)})
+
+
+# ----------------------------------------------------------------------------- Hubbard atom with two bath levels (low-temperature normalization)
+
+def explicit_greens_function(rep, H_full, fops_all, beta, tau, pairs):
+    """Dense Lehmann evaluation `-Tr[e^{-(beta - tau) H} c_a e^{-tau H} c_b^dag] / Z` on the full Fock space (at most a
+    few thousand states): an independent check of the block-wise exact_greens_function."""
+    H = np.array(rep.sparse_matrix(H_full).todense())
+    c = [np.array(rep.sparse_matrix(o).todense()) for o in fops_all]
+    w, v = np.linalg.eigh(H)
+    w = w - w[0]
+    z = np.exp(-beta * w).sum()
+    out = np.zeros((len(tau), len(pairs)), dtype=complex)
+    for k, t in enumerate(tau):
+        # e^{-t H} = V e^{-t w} V^+ with the unitary V of the Hermitian eigenproblem
+        ev = (v * np.exp(-t * w)) @ v.conj().T
+        er = (v * np.exp(-(beta - t) * w)) @ v.conj().T
+        for q, (a, b) in enumerate(pairs):
+            out[k, q] = -np.trace(er @ c[a] @ ev @ c[b].T) / z
+    return out
+
+
+def hubbard_models(U=4.0, eb=1.0, V=1.0):
+    """One-band Hubbard atom at half filling, mu = U/2 (Kramers-degenerate ground state), coupled for each spin s to the
+    two bath levels (s, +-eb) with the amplitude V, so that Delta_ss'(i nu) = delta_ss' V^2 sum_b (i nu - eps_b)^-1;
+    flavors (d0, d1) = (up, down)."""
+    fops = [c("d", 0), c("d", 1)]
+    nops = [n("d", 0), n("d", 1)]
+    H_loc = U * nops[0] * nops[1] - 0.5 * U * (nops[0] + nops[1])
+    bfops = [c("b", s, b) for s in (0, 1) for b in (0, 1)]
+    H_bath = eb * sum(n("b", s, 0) - n("b", s, 1) for s in (0, 1))
+    H_coup = V * sum(c_dag("d", s) * c("b", s, b) + c_dag("b", s, b) * c("d", s) for s in (0, 1) for b in (0, 1))
+    return H_loc, H_loc + H_bath + H_coup, fops + bfops, (U, eb, V)
+
+
+def hubbard_delta_poles(U=4.0, eb=1.0, V=1.0):
+    """Delta(i nu) = V^2 sum_b (i nu - eps_b)^-1 with eps_b = +-eb, spin diagonal: the exact poles of the bath of hubbard_models."""
+    return np.array([eb, -eb]), np.array([V**2 * np.eye(2)] * 2, dtype=complex)
+
+
+def gen_hubbard(out, beta, max_order):
+    H_loc, H_full, fops_all, (U, eb, V) = hubbard_models()
+    lamb, eps, tol = 20.0 * beta, 1e-10, 1e-9
+    poles, coefs = hubbard_delta_poles()
+
+    def set_delta(S, d):
+        S.fit_hybridization = lambda tol=None, compression=False, verbose=False: S.set_hybridization_poles_and_coefficients(poles, coefs)
+        S.set_hybridization_poles_and_coefficients(poles, coefs)
+        S.Delta_tau["d"].data[:] = np.einsum("ik,kab->iab", d.K(d.tau, poles), coefs.real)
+        # cross-check against TRIQS's own Fourier transform of the Matsubara hybridization
+        from triqs.gfs import make_gf_dlr_imfreq, make_gf_dlr_imtime
+        Dw = make_gf_dlr_imfreq(S.Delta_tau["d"])
+        Dw.data[:] = np.array([V**2 * sum(1.0 / (z - e) for e in (eb, -eb)) * np.eye(2) for z in (complex(x) for x in Dw.mesh)])
+        err = maxabs(S.Delta_tau["d"].data - make_gf_dlr_imtime(Dw).data.real)
+        assert err < 1e-8, err
+        return {"representation": "exact poles (the two bath levels)", "poles": poles, "coefs": coefs, "nodes_vs_triqs_fourier": err}
+
+    def ed(tau_dense):
+        ed = TriqsExactDiagonalization(H_full, fops_all, beta)
+        pairs = [(a, b) for a in range(2) for b in range(2)]
+        # N_up and N_down are conserved (each bath level carries a spin)
+        n_up = n("d", 0) + n("b", 0, 0) + n("b", 0, 1)
+        n_dn = n("d", 1) + n("b", 1, 0) + n("b", 1, 1)
+        g = exact_greens_function(ed, fops_all[:2], n_up, n_dn, beta, tau_dense, pairs)
+        g = g.reshape(len(tau_dense), 2, 2)
+        # cross-check against the dense Lehmann evaluation on the full Fock space, on a subset of points
+        ref = explicit_greens_function(ed.rep, H_full, fops_all, beta, tau_dense[::250], pairs)
+        for q, (a, b) in enumerate(pairs):
+            assert maxabs(ref[:, q] - g[::250, a, b]) < 1e-12, (a, b, maxabs(ref[:, q] - g[::250, a, b]))
+        obs = {k: float(np.real(ed.get_expectation_value(o))) for k, o in (("n0", n("d", 0)), ("n1", n("d", 1)), ("n0n1", n("d", 0) * n("d", 1)))}
+        return g, {"E0_full": float(ed.get_ground_state_energy()), "Z_full": float(ed.get_partition_function()),
+                   "F_full": float(ed.get_free_energy()), "observables_full": obs,
+                   "bath_realization": "for each spin two bath levels at +-eb, coupled to the impurity of that spin with the amplitude V"}
+
+    base = out / "hubbard" / f"beta{beta:g}"
+    gen_case(out, f"hubbard/beta{beta:g}", H_loc=H_loc, fops=fops_all[:2], gf_struct=[["d", 2]], block="d", flavor_labels=["up", "down"],
+             beta=beta, lamb=lamb, eps=eps, tol=tol, max_order=max_order, bare_max=0, set_delta=set_delta,
+             model_text="one-band Hubbard atom U n0 n1 - U/2 (n0 + n1) coupled to two bath levels at +-eb (hubbard_models is the definition)",
+             parameters={"U": U, "mu": 0.5 * U, "eb": eb, "V": V}, ed=ed, density_ops=[n("d", 0), n("d", 1)],
+             observables={"n0": n("d", 0), "n1": n("d", 1), "n0n1": n("d", 0) * n("d", 1)})
+    export_case_summaries(base)
+
+
+# ----------------------------------------------------------------------------- one-time correlators (spin)
+
+def gen_corr(out, which, beta, max_order):
+    """One-time correlators of TRIQS/xca (`eval_one_time_correlator`) for the Hubbard atom with the operators
+    `[S_z, S_+]` at tau and `[S_z, S_-]` at 0 (`S_z = (n_up - n_down) / 2`, `S_+ = c^dag_up c_down`, `S_- = S_+^dag`), columns
+    (S_z, S_z), (S_z, S_-), (S_+, S_z), (S_+, S_-): the raw value of every topology on the atomic
+    propagator (corr/bare), the increments of the self-consistent solution of every order (corr/sc), and the exact
+    time-ordered correlator <T O_i(tau) O_j(0)> of the full Hamiltonian on the dense grid (corr/ed)."""
+    if which != "hubbard":
+        raise ValueError("the correlator references exist for the Hubbard atom only")
+    _, H_full, fops_all, _ = hubbard_models()
+    lamb, eps, tol = 20.0 * beta, 1e-10, 1e-9
+    base = out / "hubbard" / f"beta{beta:g}"
+    sz = 0.5 * (n("d", 0) - n("d", 1))
+    ops_tau = [sz, c_dag("d", 0) * c("d", 1)]
+    ops_0 = [sz, c_dag("d", 1) * c("d", 0)]
+    for sub in ("bare", "sc", "ed"):
+        (base / "corr" / sub).mkdir(parents=True, exist_ok=True)
+    S = solver_for(which, beta)
+    d = Dlr(beta, lamb, eps)
+    # bare: on the atomic propagator
+    S.eta = 0.0
+    S.G = S.G0.copy()
+    S.init_diagram_evaluator()
+    for m in range(1, max_order + 1):
+        for k, (sgn, topo) in enumerate(all_connected_pairings(m)):
+            topo = np.array(topo, dtype=np.int32)
+            n_max = S.d.get_num_single_ptcle_gf_backbones(topo)
+            arr = S.d.compute_one_time_correlator(S.G0, ops_tau, ops_0, S.atom_diag, topo, np.arange(n_max, dtype=np.int32))
+            write_arr(base / "corr" / "bare" / f"corr_m{m}_topo{k}_raw.txt", arr)
+    # self-consistent: the increments of every order on the converged propagator
+    previous = None
+    for m in range(1, max_order + 1):
+        S = solver_for(which, beta)
+        S.eta = 0.0
+        S.G = S.G0.copy()
+        S.solve(max_order=m, tol=tol, maxiter=200, mix=1.0, verbose=False)
+        cum = np.array(S.eval_one_time_correlator(S.G, m, ops_tau, ops_0).data)
+        write_arr(base / "corr" / "sc" / f"corr_cum_m{m}.txt", cum)
+        write_arr(base / "corr" / "sc" / f"corr_inc_m{m}.txt", cum if previous is None else cum - previous)
+        print(f"[hubbard/beta{beta:g}] correlator order {m}: self-consistent increments done, eta = {S.eta:+.10e}", flush=True)
+        previous = cum
+    # exact: <T O_i(tau) O_j(0)> = Z^-1 sum_ab e^{-beta E_a} e^{tau (E_a - E_b)} O_i[a, b] O_j[b, a]
+    ed = TriqsExactDiagonalization(H_full, fops_all, beta)
+    w, v = np.linalg.eigh(np.asarray(ed.ed.H.todense()))
+    w = w - w.min()
+    z = np.exp(-beta * w).sum()
+    mats = [v.conj().T @ np.array(ed.rep.sparse_matrix(o).todense()) @ v for o in ops_tau + ops_0]
+    n_ops = len(ops_tau)
+    tau_dense = np.linspace(0.0, beta, 2001)
+    corr = np.zeros((len(tau_dense), n_ops, n_ops), dtype=complex)
+    for a in range(len(w)):
+        for b in range(len(w)):
+            e = np.exp(-beta * w[a] + tau_dense * (w[a] - w[b])) / z
+            for i in range(n_ops):
+                for j in range(n_ops):
+                    corr[:, i, j] += mats[i][a, b] * mats[n_ops + j][b, a] * e
+    write_arr(base / "corr" / "ed" / "corr_tau_dense.txt", corr)
+    print(f"[hubbard/beta{beta:g}] correlator references done -> {base / 'corr'}", flush=True)
+
+
+# ----------------------------------------------------------------------------- three-orbital ring with flux (a complex H_loc)
+
+def triangle_models(U=2.0, v=1.0, flux=0.2, eb=1.0, V=1.0, theta=(0.4, 0.7)):
+    """Three spinless impurity orbitals on a ring with the hopping amplitudes v, v, v e^{2 pi i flux} (the flux, in units of
+    2 pi, breaks time reversal) and nearest-neighbour repulsion U; orbital a couples to the bath level k = 0, 1 with the
+    amplitude V / sqrt(3) e^{2 pi i theta_k a}, so that Delta_ab(i nu) = sum_k V_ak V_bk^* / (i nu - eps_k) is complex
+    Hermitian and couples all orbitals; flavors (d0, d1, d2). The two levels couple to linearly independent orbital
+    combinations (distinct theta_k): with one common combination the impurity would be a single channel coupled to the bath,
+    for which the order-2 self-energy vanishes identically."""
+    d = [c("d", a) for a in range(3)]
+    nd = [n("d", a) for a in range(3)]
+    H_loc = U * (nd[0] * nd[1] + nd[1] * nd[2] + nd[2] * nd[0])
+    for i, j, t in [(0, 1, 1.0), (1, 2, 1.0), (2, 0, np.exp(2j * np.pi * flux))]:
+        H_loc += -v * (t * c_dag("d", i) * c("d", j) + np.conj(t) * c_dag("d", j) * c("d", i))
+    vab = np.array([[V / np.sqrt(3.0) * np.exp(2j * np.pi * theta[k] * a) for k in range(2)] for a in range(3)])
+    bfops = [c("b", k) for k in range(2)]
+    H_full = H_loc + eb * (n("b", 0) - n("b", 1)) + sum(vab[a, k] * c_dag("d", a) * c("b", k) + np.conj(vab[a, k]) * c_dag("b", k) * c("d", a)
+                                                     for a in range(3) for k in range(2))
+    return H_loc, H_full, d + bfops, (U, v, flux, eb, vab, theta)
+
+
+def triangle_delta_poles(U=2.0, v=1.0, flux=0.2, eb=1.0, V=1.0, theta=(0.4, 0.7)):
+    """The exact poles of the bath of triangle_models: Delta(i nu) = sum_k V_{.k} V_{.k}^+ / (i nu - eps_k)."""
+    *_, (U_, v_, flux_, eb_, vab, _theta) = triangle_models(U, v, flux, eb, V, theta)
+    return np.array([eb_, -eb_]), np.array([np.outer(vab[:, k], vab[:, k].conj()) for k in range(2)])
+
+
+def gen_triangle(out, beta, max_order, bare_max=None):
+    H_loc, H_full, fops_all, (U, v, flux, eb, vab, theta) = triangle_models()
+    poles, coefs = triangle_delta_poles()
+    lamb, eps, tol = 20.0 * beta, 1e-10, 1e-9
+    nf = 3
+
+    def set_delta(S, d):
+        S.fit_hybridization = lambda tol=None, compression=False, verbose=False: S.set_hybridization_poles_and_coefficients(poles, coefs)
+        S.set_hybridization_poles_and_coefficients(poles, coefs)
+        S.Delta_tau["d"].data[:] = np.einsum("ik,kab->iab", d.K(d.tau, poles), coefs)
+        # cross-check against TRIQS's own Fourier transform of the Matsubara hybridization built from the couplings
+        from triqs.gfs import make_gf_dlr_imfreq, make_gf_dlr_imtime
+        level = (eb, -eb)
+        Dw = make_gf_dlr_imfreq(S.Delta_tau["d"])
+        Dw.data[:] = np.array([[[sum(vab[a, k] * np.conj(vab[b, k]) / (z - level[k]) for k in range(2)) for b in range(nf)] for a in range(nf)]
+                               for z in (complex(x) for x in Dw.mesh)])
+        err = maxabs(S.Delta_tau["d"].data - make_gf_dlr_imtime(Dw).data)
+        assert err < 1e-8, err
+        return {"representation": "exact poles (the two bath levels)", "poles": poles, "coefs": coefs, "nodes_vs_triqs_fourier": err}
+
+    def ed(tau_dense):
+        ed = TriqsExactDiagonalization(H_full, fops_all, beta)
+        pairs = [(a, b) for a in range(nf) for b in range(nf)]
+        # only the total particle number is conserved (the bath levels are shared by the orbitals)
+        n_tot = sum(n("d", a) for a in range(nf)) + n("b", 0) + n("b", 1)
+        g = exact_greens_function(ed, fops_all[:nf], n_tot, 0 * n("d", 0), beta, tau_dense, pairs)
+        g = g.reshape(len(tau_dense), nf, nf)
+        ref = explicit_greens_function(ed.rep, H_full, fops_all, beta, tau_dense[::250], pairs)
+        for q, (a, b) in enumerate(pairs):
+            assert maxabs(ref[:, q] - g[::250, a, b]) < 1e-12, (a, b, maxabs(ref[:, q] - g[::250, a, b]))
+        obs = {k: float(np.real(ed.get_expectation_value(o))) for k, o in (("n0", n("d", 0)), ("n1", n("d", 1)), ("n2", n("d", 2)),
+                                                                           ("n0n1", n("d", 0) * n("d", 1)), ("n1n2", n("d", 1) * n("d", 2)))}
+        return g, {"E0_full": float(ed.get_ground_state_energy()), "Z_full": float(ed.get_partition_function()), "F_full": float(ed.get_free_energy()),
+                   "observables_full": obs, "bath_realization": "two shared bath levels at +-eb, amplitudes V / sqrt(3) e^{2 pi i theta_k a}"}
+
+    base = out / "triangle" / f"beta{beta:g}"
+    gen_case(out, f"triangle/beta{beta:g}", H_loc=H_loc, fops=fops_all[:nf], gf_struct=[["d", nf]], block="d", flavor_labels=["0", "1", "2"],
+             beta=beta, lamb=lamb, eps=eps, tol=tol, max_order=max_order, bare_max=max_order if bare_max is None else bare_max, set_delta=set_delta,
+             model_text="three spinless orbitals on a ring, hopping v, v, v e^{2 pi i flux}, nearest-neighbour repulsion U; two shared bath levels (triangle_models is the definition)",
+             parameters={"U": U, "v": v, "flux": flux, "eb": eb, "V": 1.0, "theta": list(theta)}, ed=ed, density_ops=[n("d", a) for a in range(nf)],
+             observables={"n0": n("d", 0), "n1": n("d", 1), "n2": n("d", 2), "n0n1": n("d", 0) * n("d", 1), "n1n2": n("d", 1) * n("d", 2)})
+    export_case_summaries(base)
 
 
 # ----------------------------------------------------------------------------- paper V.2: two-band e_g
@@ -1056,6 +1282,80 @@ def gen_compress(out, src=None):
         export(name, delta_tau, beta, lamb, tol, steps, source)
 
 
+def export_case_summaries(base):
+    """summary.txt of sc/m<M> and of ed in the layout of the committed references, from the case.json of a finished gen_case run."""
+    info = json.loads((base / "case.json").read_text())
+    for key, res in info["selfconsistent"].items():
+        summary = {"eta": res["eta"], "diff_G": res["diff_G"], "n_ppsc_iter": res["n_ppsc_iter"], "tr_rho": res["tr_rho"],
+                   "partition_function_from_ppgf": res["partition_function_from_ppgf"]}
+        summary.update({f"obs_{k}": v for k, v in res["observables"].items()})
+        write_summary(base / "sc" / key, summary)
+    ed = info.get("ed") or {}
+    lines = ["# exact diagonalization (pyed, the full Hamiltonian of the model) and the errors of the TRIQS/xca reference against it",
+             "# G_tau_dense.txt: G(tau) on tau_dense.txt (2001 points from 0 to beta), columns (mu, kap) of the flavours, flattened"]
+    lines += [f"obs_{k} {v!r}" for k, v in (ed.get("observables_full") or {}).items()]
+    lines += [f"err_{key} {res['max_abs_err_G_vs_ed']!r}" for key, res in info["selfconsistent"].items() if "max_abs_err_G_vs_ed" in res]
+    (base / "ed").mkdir(exist_ok=True)
+    (base / "ed" / "summary.txt").write_text("\n".join(lines) + "\n")
+
+
+NORMALIZATION_SCHEMES = ("classic", "root", "ode+classic", "ode+root", "odeG+classic", "odeG+root")
+
+
+def solver_for(which, beta, eps=1e-10):
+    """A fresh BlockSparseSolver with the exact-pole hybridization of the dimer or the Hubbard atom (the setups of gen_dimer / gen_hubbard)."""
+    H_loc = dimer_hamiltonian()[0] if which == "dimer" else hubbard_models()[0]
+    poles, coefs = dimer_delta_poles() if which == "dimer" else hubbard_delta_poles()
+    lamb = 20.0 * beta
+    S = BlockSparseSolver(H_loc=H_loc, beta=beta, w_max=lamb / beta, eps=eps, gf_struct=[["d", 2]], verbose=False)
+    d = Dlr(beta, lamb, eps)
+    S.fit_hybridization = lambda tol=None, compression=False, verbose=False: S.set_hybridization_poles_and_coefficients(poles, coefs)
+    S.set_hybridization_poles_and_coefficients(poles, coefs)
+    S.Delta_tau["d"].data[:] = np.einsum("ik,kab->iab", d.K(d.tau, poles), coefs.real)
+    return S
+
+
+def gen_norm(out, which, beta, max_order, schemes):
+    """Self-consistent solutions of TRIQS/xca under the normalization schemes other than 'classic' (the sc/m<M> references
+    are 'classic'), every solve started from the atomic ppgf with eta = 0: <case>/norm/<scheme>/m<M>/ with the files of
+    sc/m<M>, a summary.txt that also holds the keys 'converged' and 'maxiter', and trace.txt with the 'iter = ' lines of
+    the reference (iteration, diff_G, Z - 1, eta). 'root' gets at most 20 self-consistency iterations on the Hubbard atom,
+    where Halley's method started at eta = 0 does not converge."""
+    group = "dimer" if which == "dimer" else "hubbard"
+    base = out / group / f"beta{beta:g}"
+    base.mkdir(parents=True, exist_ok=True)
+    observables = {"n0": n("d", 0), "n1": n("d", 1), "n0n1": n("d", 0) * n("d", 1)}
+    tol = 1e-9
+    for m in range(1, max_order + 1):
+        for scheme in schemes:
+            S = solver_for(which, beta)
+            (ad, N) = (S.atom_diag, 4)
+            maxiter = 20 if (which != "dimer" and scheme == "root") else 200
+            S.eta = 0.0
+            S.G = S.G0.copy()
+            t1 = time.time()
+            log = io.StringIO()
+            with contextlib.redirect_stdout(log):
+                S.solve(max_order=m, tol=tol, maxiter=maxiter, mix=1.0, verbose=True, normalization=scheme)
+            trace = [ln for ln in log.getvalue().splitlines() if ln.startswith("iter = ")]
+            out_dir = base / "norm" / scheme / f"m{m}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            write_arr(out_dir / "eta.txt", np.array([S.eta]))
+            write_arr(out_dir / "G_nodes.txt", fock_assemble(ad, S.G, N))
+            write_arr(out_dir / "sigma_nodes.txt", fock_assemble(ad, S.Sigma, N))
+            write_arr(out_dir / "G_tau_nodes.txt", np.array(S.G_tau["d"].data))
+            rho = S.many_body_density_matrix(S.G)
+            summary = {"normalization": scheme, "eta": float(S.eta), "diff_G": float(S.diff_G), "converged": int(bool(S.diff_G < tol)),
+                       "n_ppsc_iter": int(S.n_ppsc_iter), "maxiter": maxiter,
+                       "tr_rho": float(sum(np.trace(mat).real for _, mat in rho)),
+                       "partition_function_from_ppgf": float(S.partition_function_from_ppgf(S.G)),
+                       **{f"obs_{k}": float(np.real(S.expectation_value(o))) for k, o in observables.items()}}
+            write_summary(out_dir, summary)
+            (out_dir / "trace.txt").write_text("".join(ln + "\n" for ln in trace))
+            print(f"[{group}/beta{beta:g}] norm {scheme} order {m}: converged={summary['converged']}, {S.n_ppsc_iter} iterations, "
+                  f"diff_G={S.diff_G:.2e}, eta={S.eta:+.12e}, {time.time() - t1:.1f}s", flush=True)
+
+
 if __name__ == "__main__":
     # default output directory: generated data stays out of the source tree (target/ is ignored)
     out = Path(__file__).resolve().parents[2] / "target" / "triqs_xca_refs"
@@ -1080,5 +1380,17 @@ if __name__ == "__main__":
     elif what == "compress":
         # [OUT] [SRC]
         gen_compress(Path(sys.argv[2]) if narg > 2 else out, Path(sys.argv[3]) if narg > 3 else None)
+    elif what == "hubbard":
+        # BETA MAXORDER [OUT]
+        gen_hubbard(Path(sys.argv[4]) if narg > 4 else out, float(sys.argv[2]), int(sys.argv[3]))
+    elif what == "corr":
+        # WHICH(dimer|hubbard) BETA MAXORDER [OUT]
+        gen_corr(Path(sys.argv[5]) if narg > 5 else out, sys.argv[2], float(sys.argv[3]), int(sys.argv[4]))
+    elif what == "triangle":
+        # BETA MAXORDER [BARE_MAX] [OUT]
+        gen_triangle(Path(sys.argv[5]) if narg > 5 else out, float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if narg > 4 else None)
+    elif what == "norm":
+        # WHICH(dimer|hubbard) BETA MAXORDER [OUT]: the five schemes other than 'classic'
+        gen_norm(Path(sys.argv[5]) if narg > 5 else out, sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), NORMALIZATION_SCHEMES[1:])
     else:
         sys.exit(__doc__)

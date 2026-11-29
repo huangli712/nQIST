@@ -39,7 +39,7 @@ Files of a case directory:
 
 | file | content |
 |---|---|
-| `H_loc.txt` | local Hamiltonian, `N x N`, real symmetric, Fock basis |
+| `H_loc.txt` | local Hamiltonian, `N x N`, Hermitian (real symmetric except in `triangle/beta5`, whose imaginary part is `H_loc.im.txt`), Fock basis |
 | `fundamental_a.txt` | annihilation operator `c_a` of flavour `a`, `N x N` |
 | `eta0.txt`, `G0_nodes.txt` | atomic pseudo-particle chemical potential and propagator |
 | `hyb_poles.txt`, `hyb_coefs.txt` | hybridization `sum_l c_l K(tau, om_l)`: physical poles, `P x (n*n)` coefficients |
@@ -47,6 +47,8 @@ Files of a case directory:
 | `bare/` | bare expansion on `G0`: increments and sums of the self-energy and the single-particle Green's function per order, and the raw value of every topology |
 | `sc/m<M>/` | self-consistent solution of the orders `1..=M`: `eta.txt`, `G_nodes.txt`, `sigma_nodes.txt`, `G_tau_nodes.txt`, `summary.txt` (convergence, iteration counts, observables) |
 | `ed/` | exact diagonalization of the full Hamiltonian (pyed): `G_tau_dense.txt` on the dense grid `tau_dense.txt`, and `summary.txt` with its observables and the error of the reference against it per order |
+| `norm/<scheme>/m<M>/` | the self-consistent solution under another normalization scheme of TRIQS/xca (`root`, `ode+root`, `ode+classic`, `odeG+root`, `odeG+classic`; `sc/m<M>` is `classic`): the files of `sc/m<M>` and `trace.txt` (the iterations of the reference) |
+| `corr/` | one-time correlators (`hubbard/beta50`): `bare/` the raw value of every topology on `G0`, `sc/` the sums and increments per order on the converged propagator, `ed/` the exact time-ordered correlator on the dense grid |
 | `dlr/` | DLR primitives of four `(beta, Lambda, eps)` sets: nodes, basis matrices, test functions |
 
 Every `sc/m<M>/` of the DMFT cases also stores the hybridization that
@@ -59,10 +61,12 @@ those nodes (`nu.txt`, `nu.im.txt`, `i nu`).
 the first self-consistency iteration of TRIQS/xca, before the
 normalization step.
 
-The dimer and `e_g` cases have `ed/`: the Green's function of the exact
-diagonalization on 2001 points from 0 to `beta`, computed with pyed from
-the full Hamiltonian (impurity and bath), i.e. with a code independent of
-TRIQS/xca's solver.
+The dimer, `e_g` (discrete bath), Hubbard atom and triangle cases have
+`ed/`: the Green's function of the exact diagonalization on 2001 points
+from 0 to `beta`, computed with pyed from the full Hamiltonian (impurity
+and bath), i.e. with a code independent of TRIQS/xca's solver. The cases
+without an exact solution are `eg_metal/beta8` (the paper compares it with
+Monte Carlo) and the two DMFT cases.
 
 ## Cases
 
@@ -72,9 +76,12 @@ TRIQS/xca's solver.
 | `eg_disc/beta16`, `eg_disc/beta2` | two-band `e_g` model of Sec. V.2 (`U = 2`, `J_H = 0.2`, `s = 0.5`, bath levels `+-2.3 t`) | 16, 2 | 160, 20 | 34, 18 |
 | `dmft_single/beta10` | single-band Hubbard `U = 6`, half filling, Bethe lattice `t = 1` | 10 | 200 | 36 |
 | `dmft_two/beta5` | two-band Kanamori `U = 3`, `J_H = 0.4`, half filling, Bethe lattice `t = 1` | 5 | 100 | 30 |
+| `eg_metal/beta8` | two-band `e_g` model with a semicircular bath (`D = 2`, `s = 1`); compressed by the reference only to its full DLR basis of 20 poles; reference converged to 4.5e-8 | 8 | 80 | 20 |
+| `hubbard/beta50` | Hubbard atom `U = 4`, half filling (Kramers-degenerate ground state), two spin-resolved bath levels `+-1` with `V = 1`: the low-temperature case of the normalization schemes (`beta eta*` = 35..40) | 50 | 1000 | 50 |
+| `triangle/beta5` | three spinless orbitals on a ring with flux (`v`, `v`, `v e^{0.4 pi i}`), nearest-neighbour repulsion `U = 2`, two shared bath levels `+-1` with complex couplings: a complex Hermitian `H_loc` and hybridization | 5 | 100 | 30 |
 | `compress/<bath>` | hybridizations to compress (see below) | 10, 5, 16 | 200, 100, 320 | 36, 30, 41 |
 
-Every set uses `eps = 1e-10`.
+Every set uses `eps = 1e-10`, except `eg_metal/beta8` (`1e-6`).
 
 ## Hybridization compression (`compress/`)
 
@@ -127,6 +134,21 @@ errors between 1.6e-11 and 5.2e-9.
 - The reference self-consistent solutions of `eg_disc` are converged to
   `diff_G` = 1.7e-7 (`beta16`) and 6.4e-8 (`beta2`) only; the
   corresponding tests bound the deviations relative to that.
+- The hybridization coefficients are the residues of
+  `Delta(i nu) = V g(i nu) V^+`, `c_l = V_{.l} V_{.l}^+` (complex Hermitian
+  for the triangle; `hyb_coefs.im.txt`).
+- The one-time correlator of TRIQS/xca follows the sign convention of the
+  Green's function: its value is `-<T O(tau) O(0)>` for any two operators
+  (with `c`, `c^dag` it is `G = -<T c c^dag>`). `hubbard/beta50/corr`
+  stores the operators `[S_z, S_+]` at `tau` and `[S_z, S_-]` at `0`
+  (`S_z = (n_up - n_down)/2`, `S_+ = c^dag_up c_down`); its exact
+  reference is the time-ordered correlator itself, so the tests compare
+  `-C` with it.
+- The normalization schemes (`norm/`) are all started from the atomic
+  propagator with `eta = 0`, as the reference does. Without a final root
+  finding (`ode+classic`, `odeG+classic`) the solution keeps the relative
+  error (1e-3) of the adiabatic continuation, and the two schemes are
+  compared with a 1e-6 bound.
 
 ## Tests that use it
 
@@ -134,9 +156,12 @@ errors between 1.6e-11 and 5.2e-9.
 |---|---|
 | `xca_dlr::grid`, `xca_dlr::imtime` | `dlr/`; the imaginary-frequency nodes of `dmft_*` (`nu.txt`) and `compress/*` (`Z.txt`) |
 | `xca_dlr::compress` | `compress/` |
-| `xca_dlr::sectors` | `G0_nodes`, `eta0`, `H_loc`, `fundamental_*` of `dimer/beta16` and `eg_disc/beta16` |
-| `xca_dlr::hyb`, `xca_dlr::evaluator` | inputs and `bare/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16` |
-| `xca_dlr::solver` | `sc/` and `ed/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_disc/beta2`, and `dimer/beta16/dyson` |
+| `xca_dlr::sectors` | `G0_nodes`, `eta0`, `H_loc`, `fundamental_*` of `dimer/beta16`, `eg_disc/beta16` and `triangle/beta5` |
+| `xca_dlr::hyb`, `xca_dlr::evaluator` | inputs and `bare/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_metal/beta8`, `triangle/beta5` |
+| `xca_dlr::solver` | `sc/` and `ed/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_disc/beta2`, `hubbard/beta50`, `triangle/beta5`, and `dimer/beta16/dyson` |
+| `xca_dlr::solver` (normalization) | `norm/` of `dimer/beta16` and `hubbard/beta50` |
+| `xca_dlr::solver` (correlator) | `hubbard/beta50/corr` |
+| `xca_dlr::analytic` (tests only) | inputs and `bare/` of `dimer/beta2`, `triangle/beta5`; the closed forms of `analytic_diagrams.py` of TRIQS/xca |
 | `xca_dlr::dmft` | `dmft_single/beta10/sc/m1..m3`, `dmft_two/beta5/sc/m1..m3` |
 
 `xca_dlr::solver` also checks the solutions against the exact
@@ -144,7 +169,9 @@ diagonalization: on the dense grid the error of `G` against `ed/` must
 fall from order to order and must equal the error recorded for the
 reference (dimer `beta16`: 1.30e-2, 3.51e-3, 8.03e-4, 1.79e-4; dimer
 `beta2`: 3.24e-2, 6.71e-3, 1.08e-3, 1.60e-4; `e_g` `beta16`: 1.21e-1,
-4.58e-2; `e_g` `beta2`: 1.22e-1, 4.63e-2, 1.57e-2).
+4.58e-2; `e_g` `beta2`: 1.22e-1, 4.63e-2, 1.57e-2; Hubbard atom
+`beta50`: 5.53e-2, 1.14e-2, 3.03e-3; triangle `beta5`: 3.08e-2, 2.71e-3,
+3.78e-4).
 
 `xca_dlr::dmft` compares the DMFT loop itself for the single-band
 orders `1..=3` and the two-band orders `1..=2`; the deviations lie within
@@ -191,14 +218,57 @@ represents the same function as the bath the reference used (normalized
 trajectories). It takes 214 s in release mode, 168 s of them for the
 single-band order 3, where the uncompressed loop takes 31 minutes.
 
-The tests of the highest orders and of the DMFT loops, with and without
+The normalization schemes are compared scheme by scheme with `norm/`:
+the iteration counts equal those of the reference and `eta` agrees to 12
+digits (the root-finding schemes: `root` on `dimer/beta16`, orders 1-3;
+`ode+root` and `odeG+root` on `hubbard/beta50`, orders 1-3); the
+propagators agree to the convergence residual of the reference
+(7.9e-10 on the dimer). `ode+classic` and `odeG+classic` keep the
+integration error of the continuation in `eta` (1.6e-8 on the dimer) and
+in the propagators (8.9e-8); their bound is 1e-6. On `hubbard/beta50`
+the test also shows what the schemes are for: Halley's method started at
+the atomic `eta = 0` fails there (the root is at `eta = 0.70`, `beta eta`
+= 35, where the solution of the Dyson equation at `eta = 0` grows by
+`exp(27.7)` and is ill-conditioned: `-Tr G(beta)` comes out as -1e12 in
+both TRIQS/xca and nQIST), while started from the adiabatic continuation
+it converges in two iterations to the root 0.669804915534 that the
+reference reaches from the same start. The gapped dimer needs none of
+this: all six schemes converge there up to `beta = 8192`.
+
+The one-time correlator of the fundamental operators equals the
+single-particle Green's function bit for bit. The spin correlators
+`[S_z, S_+](tau) x [S_z, S_-](0)` of the Hubbard atom agree with the
+reference to 3.2e-14 (bare, every topology of the orders 1-3) and to
+6.3e-10 (self-consistent, relative), and `-C` approaches the exact
+`<T O O>` order by order: 9.1e-2, 4.0e-2, 9.8e-3 on the dense grid.
+
+`xca_dlr::analytic` (compiled for the tests only) evaluates every bare
+diagram as the exact ordered-time integral of the operator chain in the
+eigenbasis of `H_loc`: no DLR nodes, no coefficients, no convolutions. It
+reproduces the hand-derived closed forms of the analytic test of TRIQS/xca
+(`analytic_diagrams.py`, degenerate model `H_loc = 0`, constant
+hybridization) for `n = 1, 2, 3` flavours and orders 1-3, self-energy and
+Green's function, to 3.5e-16; the DLR evaluator deviates from those exact
+forms by at most 2.4e-10, the first direct measurement of its
+discretization error. Topology by topology against the DLR evaluator the
+closed form agrees to 2.6e-11 (self-energy) and 1.6e-10 (Green's
+function) up to order 5 (248 topologies, `n = 1, 2`) and order 4 on the
+dimer, where the closed form also agrees with the stored reference values
+of TRIQS/xca to 8.7e-11 while the evaluator agrees with them to 6.7e-16;
+on the triangle (a complex Hermitian `H_loc`, complex eigenvectors) to
+1.2e-10 up to order 3.
+
+The tests of the highest orders, the normalization schemes, the closed
+form at the highest orders and of the DMFT loops, with and without
 hybridization compression, are `#[ignore]` and run in release mode:
 `cargo test --release --lib xca_dlr -- --ignored --nocapture`, or one
 after another with timings through `scripts/xca_dlr_heavy_gates.sh`
 (`--list`, `--status`, `--background`, `--frozen`, `<filter>`). The
-script lists the seven gates with their run times. The two-band order-3
+script lists the ten gates with their run times. The two-band order-3
 loop with compression
 (`dmft_two_band_third_order_with_compression_matches_triqs_xca`, 11 poles
-instead of 30) takes hours, like the reference run it is compared with.
+instead of 30) passes in 7.2 h on a loaded machine (22 iterations,
+converged to 6.6e-8, worst relative deviation from the reference 2.3e-7),
+where the reference needed 10.4 h.
 
-Size: about 14 MB.
+Size: about 27 MB.

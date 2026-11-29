@@ -1,0 +1,11 @@
+normalization 'root'
+eta 4.3499979208887517e+260
+diff_G 0.0
+converged 1
+n_ppsc_iter 3
+maxiter 20
+tr_rho -2.945704894946843e-258
+partition_function_from_ppgf -2.945704894946843e-258
+obs_n0 -1.4728524474734216e-258
+obs_n1 -1.4728524474734216e-258
+obs_n0n1 -7.474700976021814e-260
