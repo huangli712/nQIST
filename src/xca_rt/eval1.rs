@@ -161,7 +161,19 @@ pub(crate) fn add_sigma_tstp_xca1_twotime(
     pp_sigma: &mut [PseudoGreen],
 ) {
     let line = TwoTimeLine::new_svd(d.delta, n.max(0) as usize, tol_rel, max_rank);
-    add_sigma_tstp_xca1_line(n, d, pp_g, &line, pp_sigma);
+    add_sigma_tstp_xca1_twotime_line(n, d, pp_g, &line, pp_sigma);
+}
+
+/// [`add_sigma_tstp_xca1_twotime`] over a line built once per channel
+/// (the solver shares one line between the diagrams of a delta).
+pub(crate) fn add_sigma_tstp_xca1_twotime_line(
+    n: i64,
+    d: &SigmaDiagram,
+    pp_g: &[PseudoGreen],
+    line: &TwoTimeLine<'_>,
+    pp_sigma: &mut [PseudoGreen],
+) {
+    add_sigma_tstp_xca1_line(n, d, pp_g, line, pp_sigma);
 }
 
 /// [`add_sigma_tstp_xca1`] over any line providing [`RtLine`]: the

@@ -250,12 +250,31 @@ pub(crate) fn add_sigma_tstp_xca2_twotime(
     let n1 = n.max(kt) as usize;
     let ls1 = TwoTimeLine::new_svd(d.lam1, n1, tol_rel, max_rank);
     let ls2 = TwoTimeLine::new_svd(d.lam2, n1, tol_rel, max_rank);
+    add_sigma_tstp_xca2_twotime_line(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma);
+}
+
+/// [`add_sigma_tstp_xca2_twotime`] over two lines built once per
+/// channel (the solver shares one line between the diagrams of a
+/// delta); same dispatch as [`add_sigma_tstp_xca2`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_sigma_tstp_xca2_twotime_line<'a>(
+    n: i64,
+    d: &OcaSigmaDiagram,
+    pp_g: &[PseudoGreen],
+    beta: f64,
+    h: f64,
+    kt: i64,
+    integ: &Integrator,
+    ls1: &TwoTimeLine<'a>,
+    ls2: &TwoTimeLine<'a>,
+    pp_sigma: &mut [PseudoGreen],
+) {
     if pp_g[d.sa].size1 * pp_g[d.sb].size1 * pp_g[d.sc].size1 > 1 {
         super::eval2m::add_sigma_tstp_xca2m_lines(
-            n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, !0u32,
+            n, d, pp_g, beta, h, kt, integ, ls1, ls2, pp_sigma, !0u32,
         );
     } else {
-        add_sigma_tstp_xca2_lines(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, !0u32);
+        add_sigma_tstp_xca2_lines(n, d, pp_g, beta, h, kt, integ, ls1, ls2, pp_sigma, !0u32);
     }
 }
 

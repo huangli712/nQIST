@@ -15497,3 +15497,428 @@ fn twotime_m2_matches_oca_realtime_twoband() {
     eprintln!("m=2 two-time line vs OCA (two-band): worst rel dev {worst:.3e}");
     assert!(worst < 1.0e-8, "m=2 two-time line vs OCA deviation {worst}");
 }
+
+// ------------------------------------------------------------------
+// the two-time separable lines inside the solver (`rt_xca_twotime`,
+// orders 1 and 2): the real-time self-energy reads the bath as it is
+// stored, so the route has to reproduce the native NCA/OCA kernels on
+// a bath that is not translation invariant and to carry a
+// self-consistent non-equilibrium DMFT (the Bethe quench) to the same
+// trajectory.
+// ------------------------------------------------------------------
+
+/// Two-site bath with a coupling quench: `Delta(t, t') = amp(t) amp(t')
+/// x the free correlator`, `V -> V/sqrt(2)` at `t > 0`, so the bath is
+/// not translation invariant. Returns `(d1, d1c)` with the backward
+/// partner filled like the fixtures above.
+fn twotime_quenched_bath(
+    nt: usize,
+    ntau: usize,
+    beta: f64,
+    h: f64,
+) -> (ContourGreen, ContourGreen) {
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+    let dtau = beta / ntau as f64;
+    let f_b = |eps: f64| 1.0 / (1.0 + (beta * eps).exp());
+    let amp = |t: i64| if t == 0 { 1.0 } else { 0.5f64.sqrt() };
+    let mut d1 = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let mut d1c = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for n in 0..=nt as i64 {
+        for j in 0..=n {
+            let dt = h * (n - j) as f64;
+            let a = amp(n) * amp(j);
+            let (mut g, mut l) = (Complex::ZERO, Complex::ZERO);
+            for &(v2, eps) in &BATH {
+                let e = (-Complex::I * eps * dt).exp();
+                g += Complex::new(0.0, -1.0) * v2 * a * (1.0 - f_b(eps)) * e;
+                l += Complex::new(0.0, 1.0) * v2 * a * f_b(eps) * e;
+            }
+            d1.ret.block_mut(d1.ret.idx(n, j))[0] = g;
+            d1.less.block_mut(d1.less.idx(j, n))[0] = l;
+            d1c.ret.block_mut(d1c.ret.idx(n, j))[0] = l;
+            d1c.less.block_mut(d1c.less.idx(j, n))[0] = g;
+        }
+        for m in 0..=(ntau as i64) {
+            let tau = dtau * m as f64;
+            let a = amp(n);
+            let mut tv = Complex::ZERO;
+            for &(v2, eps) in &BATH {
+                let e = (-Complex::I * eps * h * n as f64).exp();
+                tv += Complex::new(0.0, 1.0)
+                    * v2
+                    * a
+                    * (1.0 - f_b(eps))
+                    * e
+                    * Complex::new((-eps * tau).exp(), 0.0);
+            }
+            d1.lmix.raw_block_at_mut(n, m)[0] = tv;
+            d1c.lmix.raw_block_at_mut(n, m)[0] = tv.conj();
+        }
+    }
+    for i in 0..=ntau {
+        let t = dtau * i as f64;
+        let mut val = Complex::ZERO;
+        for &(v2, eps) in &BATH {
+            val += Complex::new(
+                -v2 * ((-(beta - t) * eps).exp() / (1.0 + (-beta * eps).exp())),
+                0.0,
+            );
+        }
+        d1.mat.block_mut(i)[0] = val;
+    }
+    // backward Matsubara: Delta_cc(tau) = -Delta(beta - tau)
+    for i in 0..=ntau {
+        let fwd = d1.mat.block((ntau - i) as usize)[0];
+        d1c.mat.block_mut(i)[0] = -fwd;
+    }
+    (d1, d1c)
+}
+
+/// Single-band solver at `order`; with `twotime` the real-time
+/// self-energy goes through `rt_xca_twotime` at the tolerance 1e-12.
+fn twotime_solver(
+    nt: usize,
+    ntau: usize,
+    beta: f64,
+    h: f64,
+    order: usize,
+    twotime: bool,
+) -> crate::solver::ImpuritySolver {
+    use crate::hamilton::LocalHamiltonian::SingleBand;
+    let mut s = crate::solver::ImpuritySolver::new(
+        nt,
+        ntau,
+        beta,
+        h,
+        5,
+        order,
+        build(1, SectorClass::SpinResolved),
+        SingleBand {
+            mu: 0.0,
+            u: vec![0.0; nt + 2],
+            eps_up: vec![-1.0; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        },
+    );
+    s.rt_xca_twotime = twotime;
+    if twotime {
+        s.rt_twotime_tol = 1.0e-12;
+    }
+    s
+}
+
+/// The four hybridization channels of the single-band fixtures over
+/// `(d1, d1c)`.
+fn twotime_pp_ints<'a>(
+    hs: &crate::hilbert::HilbertSpace,
+    d1: &'a ContourGreen,
+    d1c: &'a ContourGreen,
+) -> [Hybridization<'a>; 4] {
+    let cua = hs.flavor(0, 0, false);
+    let cuc = hs.flavor(0, 0, true);
+    let cda = hs.flavor(0, 1, false);
+    let cdc = hs.flavor(0, 1, true);
+    [
+        Hybridization {
+            delta: d1,
+            op_cre_fl: cuc,
+            op_ann_fl: cua,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: d1c,
+            op_cre_fl: cua,
+            op_ann_fl: cuc,
+            fermion: true,
+            backward: true,
+        },
+        Hybridization {
+            delta: d1,
+            op_cre_fl: cdc,
+            op_ann_fl: cda,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: d1c,
+            op_cre_fl: cda,
+            op_ann_fl: cdc,
+            fermion: true,
+            backward: true,
+        },
+    ]
+}
+
+/// One pass of the single-band Bethe driver (`run_equilibrium` ->
+/// `run_start_window` -> `run_realtime`, the path of
+/// `examples/hubbard_bethe.rs`) at `order`, through the native kernels
+/// or through `rt_xca_twotime`. Returns the local Green's function,
+/// the bath, the double occupancy per step and the seconds of the
+/// real-time stage.
+fn twotime_run_bethe(
+    case: &str,
+    order: usize,
+    twotime: bool,
+) -> (ContourGreen, ContourGreen, Vec<f64>, f64) {
+    use crate::dmft::{run_equilibrium, run_realtime, run_start_window};
+    use crate::hamilton::LocalHamiltonian::SingleBand;
+    use crate::io::CaseConfig;
+    let cfg = CaseConfig::from_str(case).unwrap();
+    let mut u = vec![cfg.u[0]; cfg.nt + 2];
+    u[0] = cfg.u0;
+    let eps_up = vec![cfg.eps[0]; cfg.nt + 2];
+    let eps_do = eps_up.clone();
+    let mut solver = crate::solver::ImpuritySolver::new(
+        cfg.nt,
+        cfg.ntau,
+        cfg.beta,
+        cfg.h,
+        cfg.kt,
+        order,
+        build(1, SectorClass::SpinResolved),
+        SingleBand {
+            mu: cfg.mu,
+            u,
+            eps_up,
+            eps_do,
+        },
+    );
+    solver.rt_xca_twotime = twotime;
+    let (_log, mut gloc, mut delta, mut delta_cc) =
+        run_equilibrium(&mut solver, cfg.linear_mixing, cfg.errmax, cfg.itermax);
+    let _start = run_start_window(
+        &mut solver,
+        &mut gloc,
+        &mut delta,
+        &mut delta_cc,
+        cfg.errmax,
+        cfg.itermax,
+    );
+    let mut docc = Vec::new();
+    let t0 = std::time::Instant::now();
+    run_realtime(
+        &mut solver,
+        &mut gloc,
+        &mut delta,
+        &mut delta_cc,
+        cfg.iter_rtime,
+        (cfg.kt + 1) as i64,
+        cfg.nt as i64,
+        |tstp, s, _, _| docc.push(crate::observable::update_exp_vals(s, tstp).docc),
+    );
+    (gloc, delta, docc, t0.elapsed().as_secs_f64())
+}
+
+/// Largest `|a - b|` over ret / less / lmix / mat relative to the
+/// largest `|a|` (1 x 1 blocks).
+fn twotime_green_dev(a: &ContourGreen, b: &ContourGreen) -> f64 {
+    fn acc(scale: &mut f64, worst: &mut f64, x: Complex, y: Complex) {
+        *scale = scale.max(x.abs());
+        *worst = worst.max((x - y).abs());
+    }
+    let (nt, ntau) = (a.nt as i64, a.ntau as i64);
+    let (mut scale, mut worst) = (0.0f64, 0.0f64);
+    for n in 0..=nt {
+        for j in 0..=n {
+            acc(
+                &mut scale,
+                &mut worst,
+                a.ret.raw_block_at(n, j)[0],
+                b.ret.raw_block_at(n, j)[0],
+            );
+            acc(
+                &mut scale,
+                &mut worst,
+                a.less.raw_block_at(j, n)[0],
+                b.less.raw_block_at(j, n)[0],
+            );
+        }
+        for m in 0..=ntau {
+            acc(
+                &mut scale,
+                &mut worst,
+                a.lmix.raw_block_at(n, m)[0],
+                b.lmix.raw_block_at(n, m)[0],
+            );
+        }
+    }
+    for m in 0..=ntau {
+        acc(
+            &mut scale,
+            &mut worst,
+            a.mat.block(m as usize)[0],
+            b.mat.block(m as usize)[0],
+        );
+    }
+    worst / scale
+}
+
+#[test]
+fn solver_twotime_matches_native_on_a_quenched_bath() {
+    // the solver's real-time self-energy through rt_xca_twotime
+    // against the native NCA / OCA kernels, orders 1 and 2, on a bath
+    // that is not translation invariant: the same sigma rows on the
+    // same states, up to the factorization tolerance
+    let (nt, ntau, beta, h) = (40usize, 64usize, 5.0f64, 0.05f64);
+    let (d1, d1c) = twotime_quenched_bath(nt, ntau, beta, h);
+    for order in [1usize, 2] {
+        let mut sa = twotime_solver(nt, ntau, beta, h, order, false);
+        let mut sb = twotime_solver(nt, ntau, beta, h, order, true);
+        sa.solve_atomic();
+        sb.solve_atomic();
+        let pp_ints = twotime_pp_ints(&sa.hs, &d1, &d1c);
+        for _ in 0..5 {
+            sa.pp_step(-1, &pp_ints);
+            sb.pp_step(-1, &pp_ints);
+        }
+        sa.set_t0();
+        sb.set_t0();
+        let mut scale = 0.0f64;
+        let mut worst = 0.0f64;
+        for tstp in 0..=8i64 {
+            sa.pp_step(tstp, &pp_ints);
+            sb.pp_step(tstp, &pp_ints);
+            for s in 0..4usize {
+                for j in 0..=tstp {
+                    for (x, y) in [
+                        (
+                            sa.pp_sigma[s].ret.raw_block_at(tstp, j)[0],
+                            sb.pp_sigma[s].ret.raw_block_at(tstp, j)[0],
+                        ),
+                        (
+                            sa.pp_sigma[s].less.raw_block_at(j, tstp)[0],
+                            sb.pp_sigma[s].less.raw_block_at(j, tstp)[0],
+                        ),
+                    ] {
+                        scale = scale.max(x.abs());
+                        worst = worst.max((x - y).abs());
+                    }
+                }
+                for m in 0..=ntau as i64 {
+                    let x = sa.pp_sigma[s].lmix.raw_block_at(tstp, m)[0];
+                    let y = sb.pp_sigma[s].lmix.raw_block_at(tstp, m)[0];
+                    scale = scale.max(x.abs());
+                    worst = worst.max((x - y).abs());
+                }
+            }
+        }
+        eprintln!(
+            "order {order}: rt_xca_twotime vs the native kernels on a quenched bath: sigma {worst:.3e} of {scale:.3e}"
+        );
+        assert!(
+            worst < 1.0e-13 * scale,
+            "order {order}: rt_xca_twotime vs the native kernels: sigma {worst:.3e} of {scale:.3e}"
+        );
+    }
+}
+
+/// `data/ppsc/quench_u35` on a small grid (the interaction quench
+/// U 3.0 -> 3.5, `t_max = 1.2`).
+const TWOTIME_QUENCH_CASE: &str = "nt = 24
+ntau = 64
+beta = 5.0
+h = 0.05
+itermax = 200
+errmax = 1e-8
+iter_rtime = 4
+kt = 5
+order = 1
+nomp = 1
+store_pp = false
+linear_mixing = 0.5
+read_eq_sym = false
+read_rt_sym = false
+read_state_from_file = false
+mu = 0.0
+U0 = 3.0
+U = 3.5
+eps = 0.0
+";
+
+#[test]
+fn rt_bethe_quench_dmft_twotime_matches_native() {
+    // self-consistent non-equilibrium DMFT: the Bethe bath of the
+    // U 3.0 -> 3.5 quench is not translation invariant, and the
+    // rt_xca_twotime trajectory has to be the native NCA / OCA one
+    for order in [1usize, 2] {
+        let (ga, _da, docc_a, secs_a) = twotime_run_bethe(TWOTIME_QUENCH_CASE, order, false);
+        let (gb, _db, docc_b, secs_b) = twotime_run_bethe(TWOTIME_QUENCH_CASE, order, true);
+        let dev_g = twotime_green_dev(&ga, &gb);
+        let dev_d = docc_a
+            .iter()
+            .zip(&docc_b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "order {order}: Bethe quench U 3.0 -> 3.5, two-time vs native: G {dev_g:.3e}, docc {dev_d:.3e} (docc {:.6} -> {:.6}); real-time stage {secs_b:.1} s vs {secs_a:.1} s",
+            docc_b[0],
+            docc_b[docc_b.len() - 1]
+        );
+        assert!(dev_g < 1.0e-10, "order {order}: G {dev_g:.3e}");
+        assert!(dev_d < 1.0e-9, "order {order}: docc {dev_d:.3e}");
+    }
+}
+
+#[test]
+fn rt_bethe_unquenched_dmft_twotime_is_stationary() {
+    // no quench (U stays 3.0): the two-time route keeps the state
+    // stationary and equal to the native trajectory
+    let case = TWOTIME_QUENCH_CASE.replace("U = 3.5", "U = 3.0");
+    for order in [1usize, 2] {
+        let (ga, _da, docc_a, _secs_a) = twotime_run_bethe(&case, order, false);
+        let (gb, _db, docc_b, _secs_b) = twotime_run_bethe(&case, order, true);
+        let dev_g = twotime_green_dev(&ga, &gb);
+        let dev_d = docc_a
+            .iter()
+            .zip(&docc_b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f64, f64::max);
+        let drift_a = docc_a
+            .iter()
+            .map(|d| (d - docc_a[0]).abs())
+            .fold(0.0f64, f64::max);
+        let drift_b = docc_b
+            .iter()
+            .map(|d| (d - docc_b[0]).abs())
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "order {order}: no quench, two-time vs native: G {dev_g:.3e}, docc {dev_d:.3e}; docc drift {drift_b:.3e} vs native {drift_a:.3e} (docc {:.6})",
+            docc_b[0]
+        );
+        assert!(dev_g < 1.0e-10, "order {order}: G {dev_g:.3e}");
+        assert!(dev_d < 1.0e-9, "order {order}: docc {dev_d:.3e}");
+        // the drift is the time discretization of the driver (h = 0.05),
+        // the same on both routes: the two-time route adds nothing
+        assert!(
+            drift_b <= drift_a + 1.0e-9,
+            "order {order}: docc drift {drift_b:.3e} vs native {drift_a:.3e}"
+        );
+        assert!(drift_b < 1.0e-4, "order {order}: docc drift {drift_b:.3e}");
+    }
+}
+
+#[test]
+#[ignore = "release: the full data/ppsc/quench_u35 case through both routes"]
+fn rt_bethe_quench_u35_twotime_vs_native() {
+    let case = include_str!("../../data/ppsc/quench_u35/case.toml");
+    let (ga, da, docc_a, secs_a) = twotime_run_bethe(case, 1, false);
+    let (gb, db, docc_b, secs_b) = twotime_run_bethe(case, 1, true);
+    let dev_g = twotime_green_dev(&ga, &gb);
+    let dev_d = twotime_green_dev(&da, &db);
+    let dev_occ = docc_a
+        .iter()
+        .zip(&docc_b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f64, f64::max);
+    eprintln!(
+        "quench_u35: two-time vs native: G {dev_g:.3e}, bath {dev_d:.3e}, docc {dev_occ:.3e} (docc {:.6} -> {:.6} vs {:.6} -> {:.6}); real-time stage {secs_b:.0} s vs {secs_a:.0} s",
+        docc_b[0],
+        docc_b[docc_b.len() - 1],
+        docc_a[0],
+        docc_a[docc_a.len() - 1]
+    );
+    assert!(dev_g < 1.0e-7, "G {dev_g:.3e}");
+    assert!(dev_d < 1.0e-7, "bath {dev_d:.3e}");
+    assert!(dev_occ < 1.0e-9, "docc {dev_occ:.3e}");
+}

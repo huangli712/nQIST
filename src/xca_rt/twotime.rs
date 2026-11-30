@@ -397,15 +397,31 @@ fn factorize(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
 }
 
 /// A pair of columns is rotated as long as the cosine of their angle
-/// exceeds this; the sweep cap of the Jacobi iteration.
-const SVD_TOL: f64 = 1e-15;
+/// exceeds this; the sweep cap of the Jacobi iteration. The cosines
+/// left after the rotations sit at the rounding level of the
+/// inner-product sums (the largest one over all pairs is 0.95 to 1.00
+/// times 1e-15 on each of sixty dumped bath matrices), so the threshold
+/// is kept well above it. On the dumped n = 300 bath the thresholds
+/// 1e-14 to 1e-12 give the same singular values, ranks and residuals
+/// as 1e-15.
+const SVD_TOL: f64 = 1e-13;
 const SVD_MAX_SWEEPS: usize = 100;
+
+/// A column below this fraction of the Frobenius norm of the matrix is
+/// at the rounding level of the data: it is a zero singular value and
+/// takes no part in the rotations. Without this rule an exactly
+/// dependent column is driven to rounding noise, whose cosines never
+/// settle: a square mixed component whose last row is still zero (the
+/// bath at the first inner iteration of the time step n = ntau) did not
+/// converge in any number of sweeps.
+const SVD_NEGLIGIBLE: f64 = 16.0 * f64::EPSILON;
 
 /// Thin singular value decomposition `A = U Sigma V^dag` of a complex
 /// matrix given by its columns, by the one-sided Jacobi method:
 /// singular values in descending order, the left singular vectors as
 /// columns of the length of the data, the right ones as columns of the
-/// column count.
+/// column count. Columns at the rounding level of the matrix ([
+/// `SVD_NEGLIGIBLE`]) come out with a zero singular value.
 fn svd_columns(
     mut cols: Vec<Vec<Complex>>,
 ) -> Result<(Vec<f64>, Vec<Vec<Complex>>, Vec<Vec<Complex>>), String> {
@@ -423,6 +439,12 @@ fn svd_columns(
                 .collect()
         })
         .collect();
+    let tiny: f64 = SVD_NEGLIGIBLE
+        * SVD_NEGLIGIBLE
+        * cols
+            .iter()
+            .map(|c| c.iter().map(|x| x.abs_sqr()).sum::<f64>())
+            .sum::<f64>();
     let mut converged = false;
     for _ in 0..SVD_MAX_SWEEPS {
         let mut rotated = false;
@@ -434,6 +456,9 @@ fn svd_columns(
                     alpha += x.abs_sqr();
                     beta += y.abs_sqr();
                     gamma += x.conj() * y;
+                }
+                if alpha <= tiny || beta <= tiny {
+                    continue;
                 }
                 if gamma.abs_sqr() <= SVD_TOL * SVD_TOL * alpha * beta {
                     continue;
@@ -470,7 +495,10 @@ fn svd_columns(
     }
     let norm: Vec<f64> = cols
         .iter()
-        .map(|c| c.iter().map(|x| x.abs_sqr()).sum::<f64>().sqrt())
+        .map(|c| {
+            let n2: f64 = c.iter().map(|x| x.abs_sqr()).sum();
+            if n2 <= tiny { 0.0 } else { n2.sqrt() }
+        })
         .collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| norm[b].partial_cmp(&norm[a]).unwrap());
@@ -490,13 +518,35 @@ fn svd_columns(
 }
 
 /// Report that the singular value decomposition did not converge and
-/// the cross approximation was used instead (once per process on
+/// the cross approximation was used instead, with the shape of the
+/// matrix and its number of non-finite entries (once per process on
 /// stderr unless `NQIST_FIT_DEBUG` is set, then on every occurrence):
 /// the same tolerance at a higher rank.
-fn report_svd_fallback() {
+fn report_svd_fallback(m: &Masked) {
     use std::sync::Once;
     static ONCE: Once = Once::new();
-    let msg = "nQIST: two-time line: the singular value decomposition did not converge; the cross approximation is used instead (the same tolerance at a higher rank).";
+    let non_finite = m.data.iter().filter(|x| !x.abs_sqr().is_finite()).count();
+    let msg = format!(
+        "nQIST: two-time line: the singular value decomposition did not converge for a {}x{} matrix ({} non-finite entries); the cross approximation is used instead (the same tolerance at a higher rank).",
+        m.rows, m.cols, non_finite
+    );
+    if std::env::var_os("NQIST_FIT_DEBUG").is_some() {
+        eprintln!("{msg}");
+    } else {
+        ONCE.call_once(|| eprintln!("{msg}"));
+    }
+}
+
+/// Report a line that did not reach its tolerance (the rank cap was
+/// hit first): once per process on stderr unless `NQIST_FIT_DEBUG` is
+/// set, then on every build. The best fit is used either way.
+fn report_unmet_twotime_tol(rel: [f64; 3], tol_rel: f64, ranks: [usize; 3]) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    let msg = format!(
+        "nQIST: two-time separable line did not reach its tolerance: max-entry errors gtr {:.3e}, les {:.3e}, tv {:.3e} > tol {:.3e} (ranks {}/{}/{}); using the best fit",
+        rel[0], rel[1], rel[2], tol_rel, ranks[0], ranks[1], ranks[2]
+    );
     if std::env::var_os("NQIST_FIT_DEBUG").is_some() {
         eprintln!("{msg}");
     } else {
@@ -547,7 +597,7 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
     let (sigma, u, v) = match svd_columns(columns) {
         Ok(svd) => svd,
         Err(_) => {
-            report_svd_fallback();
+            report_svd_fallback(m);
             return factorize(m, tol_abs, max_rank);
         }
     };
@@ -555,19 +605,20 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
     // V'^dag) the left factors come from V' and the right ones from U',
     // and the conjugation moves to the left
     let limit = sigma.len();
-    let mut best = LowRank {
-        a: Vec::new(),
-        b: Vec::new(),
-        max_abs: m.max_abs(),
-    };
+    // residual on the support, `data - sum_q a[q] b[q]^dag`, updated
+    // term by term: every new term costs one pass over the support (a
+    // fresh product of all terms at every rank would cost one pass per
+    // term, quadratic in the rank)
+    let mut res: Vec<Complex> = m.data.to_vec();
     let mut a_f: Vec<Vec<Complex>> = Vec::new();
     let mut b_f: Vec<Vec<Complex>> = Vec::new();
+    let mut err = m.max_abs();
     for k in 0..max_rank.min(limit) {
         if !(sigma[k] > 0.0) {
             break;
         }
         let root = sigma[k].sqrt();
-        let (a_k, b_k) = if transposed {
+        let (a_k, b_k): (Vec<Complex>, Vec<Complex>) = if transposed {
             (
                 v[k].iter().map(|x| x.conj() * root).collect(),
                 u[k].iter().map(|x| *x * root).collect(),
@@ -578,19 +629,31 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
                 v[k].iter().map(|x| x.conj() * root).collect(),
             )
         };
+        let mut worst = 0.0f64;
+        for i in 0..rows {
+            for j in m.row_cols(i) {
+                let r = &mut res[i * cols + j];
+                *r -= a_k[i] * b_k[j];
+                let v = r.abs_sqr();
+                // a non-finite residual stays non-finite (it is never
+                // within the tolerance, so the terms are not cut short)
+                if v > worst || v.is_nan() {
+                    worst = v;
+                }
+            }
+        }
         a_f.push(a_k);
         b_f.push(b_k);
-        let err = m.residual(&a_f, &b_f);
-        best = LowRank {
-            a: a_f.clone(),
-            b: b_f.clone(),
-            max_abs: err,
-        };
+        err = worst.sqrt();
         if err <= tol_abs {
             break;
         }
     }
-    best
+    LowRank {
+        a: a_f,
+        b: b_f,
+        max_abs: err,
+    }
 }
 
 /// Two-time separable line of a hybridization channel on the window
@@ -654,13 +717,21 @@ impl<'a> TwoTimeLine<'a> {
         let (gtr_fit, rel_gtr) = fit(&gtr, size, size, Support::Lower);
         let (les_fit, rel_les) = fit(&les, size, size, Support::Lower);
         let (tv_fit, rel_tv) = fit(&tv, size, ntau, Support::Full);
+        let rel = [rel_gtr, rel_les, rel_tv];
+        if rel.iter().any(|r| *r > tol_rel) {
+            report_unmet_twotime_tol(
+                rel,
+                tol_rel,
+                [gtr_fit.rank(), les_fit.rank(), tv_fit.rank()],
+            );
+        }
         let sign = lam.sign.as_i64() as f64;
         TwoTimeLine {
             lam,
             gtr: gtr_fit,
             les: les_fit,
             tv: tv_fit,
-            rel: [rel_gtr, rel_les, rel_tv],
+            rel,
             ntau: ntau - 1,
             sign,
         }
@@ -943,6 +1014,90 @@ mod tests {
         );
         assert!(svd.max_abs <= 1e-12, "residual {}", svd.max_abs);
         assert_eq!(svd.rank(), 3, "rank of an exact rank-3 kernel");
+    }
+
+    #[test]
+    fn svd_smooth_kernel_residual_is_that_of_the_returned_terms() {
+        // -i times a REAL symmetric kernel that is smooth but not a
+        // finite sum of separable terms, so the terms are cut at an
+        // intermediate rank: the residual reported for the cut has to
+        // be the residual of the returned terms themselves (recomputed
+        // from them) and to meet the tolerance
+        let n = 40usize;
+        let mut data = vec![Complex::ZERO; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let (ti, tj) = (0.1 * i as f64, 0.1 * j as f64);
+                data[i * n + j] = -Complex::I
+                    * (-(ti - tj).powi(2) / 0.3 - (ti + tj) / 4.0).exp()
+                    * (1.0 + ti * tj / 4.0);
+            }
+        }
+        let tol = 1e-10f64;
+        let scale = data.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        let f = fit_svd(&data, n, n, Support::Lower, tol);
+        assert!(
+            f.rank() > 2 && f.rank() < n,
+            "rank {} of a smooth kernel",
+            f.rank()
+        );
+        assert!(f.max_abs <= tol * scale, "residual {}", f.max_abs / scale);
+        let m = Masked::new(n, n, &data, Support::Lower);
+        let again = m.residual(&f.a, &f.b);
+        assert!(
+            (again - f.max_abs).abs() <= 1e-12 * scale,
+            "reported residual {} vs {} recomputed from the returned terms",
+            f.max_abs / scale,
+            again / scale
+        );
+        assert!(
+            again <= tol * scale,
+            "recomputed residual {}",
+            again / scale
+        );
+    }
+
+    #[test]
+    fn svd_converges_on_an_exactly_dependent_column() {
+        // a square mixed component at the time step n = ntau, seen at the
+        // first inner iteration of the step: its last row is still zero,
+        // so the columns are exactly dependent. Without the rule for
+        // negligible columns the Jacobi iteration never settles on it.
+        let n = 12usize;
+        let mut data = vec![Complex::ZERO; n * n];
+        for i in 0..n - 1 {
+            for j in 0..n {
+                let (ti, tj) = (0.1 * i as f64, 0.1 * j as f64);
+                data[i * n + j] = Complex::new(1.0, 0.1 * ti)
+                    * (-(ti - tj).powi(2) / 0.3 - (ti + tj) / 4.0).exp()
+                    * (1.0 + ti * tj / 4.0)
+                    + Complex::new(0.3, -0.2) * (-(ti - 2.0 * tj).powi(2) / 0.5).exp();
+            }
+        }
+        let columns: Vec<Vec<Complex>> = (0..n)
+            .map(|j| (0..n).map(|i| data[i * n + j]).collect())
+            .collect();
+        let (sigma, u, v) = svd_columns(columns).expect("the Jacobi iteration settles");
+        let live = sigma.iter().filter(|s| **s > 0.0).count();
+        assert_eq!(live, n - 1, "singular values above the rounding level");
+        // A = U Sigma V^dag reproduces the data to rounding
+        let mut err2 = 0.0f64;
+        let mut norm2 = 0.0f64;
+        for i in 0..n {
+            for j in 0..n {
+                let mut acc = Complex::ZERO;
+                for k in 0..n {
+                    acc += u[k][i] * sigma[k] * v[k][j].conj();
+                }
+                err2 += (acc - data[i * n + j]).abs_sqr();
+                norm2 += data[i * n + j].abs_sqr();
+            }
+        }
+        assert!(
+            err2 <= 1e-26 * norm2,
+            "reconstruction error {} (squared, relative)",
+            err2 / norm2
+        );
     }
 
     #[test]

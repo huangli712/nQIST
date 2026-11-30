@@ -10,6 +10,7 @@ use crate::nca::{self, GfVertex, Hybridization, adjoint_raw};
 use crate::oca;
 use crate::xca;
 use crate::xca_rt;
+use crate::xca_rt::twotime::TwoTimeLine;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::dyson::{pseudo_dyson_mat, pseudo_dyson_start, pseudo_dyson_timestep};
 use kadanoffbaym::linalg::{DenseMat, eigh};
@@ -137,6 +138,24 @@ pub struct ImpuritySolver {
     /// count grows until the tolerance is met, up to `xca_max_poles`
     /// inside the pole window `xca_w_max` (`xca_rt::fit::csoe_fit_tol`).
     pub rt_xca_fit_tol: f64,
+    /// Orders 1 and 2 of the real-time self-energy through the
+    /// two-time separable lines of the channels
+    /// (`xca_rt::twotime::TwoTimeLine::new_svd`: a truncated singular
+    /// value decomposition of the stored greater / lesser / mixed data
+    /// on the window of the step). Reads the bath as it is stored, so
+    /// it does not need time-translation invariance: the route for
+    /// self-consistent non-equilibrium DMFT, where `rt_xca_m1` /
+    /// `rt_xca_m2` (and the orders >= 3 fits) lose their premise.
+    /// Fermion baths and orders 1 and 2 only; default false.
+    pub rt_xca_twotime: bool,
+    /// Tolerance of those lines: largest entry-wise error of each
+    /// component relative to its largest magnitude; the rank grows
+    /// until it is met, up to `rt_twotime_max_rank`.
+    pub rt_twotime_tol: f64,
+    /// Rank cap of those lines (`usize::MAX`: uncapped). A line that
+    /// does not reach `rt_twotime_tol` within the cap is used at the
+    /// cap and reported on stderr.
+    pub rt_twotime_max_rank: usize,
     /// Equilibrium XCA hybridization fit (`Solver::Xca`, orders >= 2):
     /// root-mean-square error tolerance of each channel's SOE on the
     /// Matsubara grid, the pole-count upper bound, and the spectral
@@ -231,6 +250,9 @@ impl ImpuritySolver {
             rt_xca_m3: false,
             rt_xca_poles: crate::xca::MAX_POLES_DEFAULT,
             rt_xca_fit_tol: crate::xca::FIT_TOL_DEFAULT,
+            rt_xca_twotime: false,
+            rt_twotime_tol: crate::xca::FIT_TOL_DEFAULT,
+            rt_twotime_max_rank: usize::MAX,
             xca_fit_tol: crate::xca::FIT_TOL_DEFAULT,
             xca_max_poles: crate::xca::EQ_MAX_POLES_DEFAULT,
             xca_w_max: crate::xca::W_MAX_DEFAULT,
@@ -262,9 +284,10 @@ impl ImpuritySolver {
     ///   XCA(1)+XCA(2) (OCA equivalent), >= 3 = the full XCA series
     ///   truncated at `order`. Orders 1 and 2 take the native NCA/OCA
     ///   real-time kernels: the real-time XCA routes
-    ///   ([`Self::rt_xca_m1`], [`Self::rt_xca_m2`]) assume a
-    ///   time-translation invariant bath and are opt-in. Orders >= 3
-    ///   need the real-time XCA route
+    /// ([`Self::rt_xca_m1`], [`Self::rt_xca_m2`]) assume a
+    /// time-translation invariant bath and are opt-in; so is
+    /// [`Self::rt_xca_twotime`], which reads any stored bath. Orders
+    /// >= 3 need the real-time XCA route
     ///   ([`Self::rt_xca_m3`], enabled here) with the same premise.
     pub fn with_solver(
         nt: usize,
@@ -529,6 +552,94 @@ impl ImpuritySolver {
         }
     }
 
+    /// Orders 1 and 2 of the real-time self-energy through the
+    /// two-time separable lines ([`Self::rt_xca_twotime`]): one
+    /// [`TwoTimeLine`] per distinct channel delta on the window
+    /// `0..=max(tstp, kt)` (the order-2 families sample up to `kt`),
+    /// shared by all the diagrams of that delta.
+    fn set_sigma_tstp_twotime(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
+        // fresh timestep: zero the touched rows (the stock
+        // set_sigma_tstp semantics; the evaluators accumulate only)
+        for si in 0..self.hs.ns() {
+            for j in 0..=tstp {
+                for z in self.pp_sigma[si].ret.raw_block_at_mut(tstp, j) {
+                    *z = Complex::ZERO;
+                }
+                for z in self.pp_sigma[si].less.raw_block_at_mut(j, tstp) {
+                    *z = Complex::ZERO;
+                }
+            }
+            for m in 0..=(self.pp_sigma[si].ntau as i64) {
+                for z in self.pp_sigma[si].lmix.raw_block_at_mut(tstp, m) {
+                    *z = Complex::ZERO;
+                }
+            }
+        }
+        let n = tstp.max(self.kt as i64) as usize;
+        let mut lines: Vec<TwoTimeLine> = Vec::new();
+        let mut slots = Vec::with_capacity(pp_ints.len());
+        for (i, c) in pp_ints.iter().enumerate() {
+            let slot = match pp_ints[..i]
+                .iter()
+                .position(|p| std::ptr::eq(p.delta, c.delta))
+            {
+                Some(first) => slots[first],
+                None => {
+                    lines.push(TwoTimeLine::new_svd(
+                        c.delta,
+                        n,
+                        self.rt_twotime_tol,
+                        self.rt_twotime_max_rank,
+                    ));
+                    lines.len() - 1
+                }
+            };
+            slots.push(slot);
+        }
+        let pp_g = &self.pp_g;
+        let h = self.h;
+        for d in &nca::build_sigma_diagrams(&self.hs, pp_ints) {
+            let i1 = pp_ints
+                .iter()
+                .position(|c| std::ptr::eq(c.delta, d.delta))
+                .unwrap_or(0);
+            xca_rt::eval1::add_sigma_tstp_xca1_twotime_line(
+                tstp,
+                d,
+                pp_g,
+                &lines[slots[i1]],
+                &mut self.pp_sigma,
+            );
+        }
+        if self.order >= 2 {
+            let integ = Integrator::new(self.kt as i64);
+            let beta = self.beta;
+            let kt = self.kt as i64;
+            for d in &oca::build_sigma_diagrams_oca(&self.hs, pp_ints) {
+                let i1 = pp_ints
+                    .iter()
+                    .position(|c| std::ptr::eq(c.delta, d.lam1))
+                    .unwrap_or(0);
+                let i2 = pp_ints
+                    .iter()
+                    .position(|c| std::ptr::eq(c.delta, d.lam2))
+                    .unwrap_or(0);
+                xca_rt::eval2::add_sigma_tstp_xca2_twotime_line(
+                    tstp,
+                    d,
+                    pp_g,
+                    beta,
+                    h,
+                    kt,
+                    &integ,
+                    &lines[slots[i1]],
+                    &lines[slots[i2]],
+                    &mut self.pp_sigma,
+                );
+            }
+        }
+    }
+
     /// Refresh the pseudo-particle self-energies at `tstp` from the
     /// NCA diagrams (blueprint `update_sigma`): Matsubara axis or
     /// real-time kernels, dispatched on `tstp`.
@@ -590,7 +701,22 @@ impl ImpuritySolver {
                 "update_sigma: real-time steps support NCA/OCA only; \
                  XCA orders >= 3 need rt_xca_m3 (block-cut families)"
             );
-            if self.rt_xca_m1 {
+            if self.rt_xca_twotime {
+                // orders 1 and 2 through the two-time separable lines
+                // of the channels: the bath is read as stored (no fit,
+                // no time-translation invariance), see
+                // set_sigma_tstp_twotime
+                assert!(
+                    self.order <= 2,
+                    "rt_xca_twotime supports orders 1 and 2 (got {})",
+                    self.order
+                );
+                assert!(
+                    self.boson.is_none(),
+                    "rt_xca_twotime supports fermion baths only"
+                );
+                self.set_sigma_tstp_twotime(tstp, pp_ints);
+            } else if self.rt_xca_m1 {
                 // m=1 through the rt-XCA machinery: the fermion NCA
                 // diagrams and the Holstein boson diagrams BOTH
                 // through eval1 (fits per delta)
@@ -687,7 +813,7 @@ impl ImpuritySolver {
                     nca::add_boson_sigma_tstp(tstp, bath, &self.pp_g, &mut self.pp_sigma);
                 }
             }
-            if self.order >= 2 {
+            if self.order >= 2 && !self.rt_xca_twotime {
                 if self.rt_xca_m2 && self.order == 2 {
                     // NOTE: add-on-top semantics - the NCA base
                     // (set_sigma_tstp with its own zeroing) runs
