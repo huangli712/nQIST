@@ -15249,3 +15249,251 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
     }
 }
 
+// ------------------------------------------------------------------
+// two-time separable lines through the order-1 / order-2 kernels:
+// the general-bath route (`twotime::TwoTimeLine::new_svd`) must
+// reproduce the stock NCA/OCA kernels on the raw data, for the
+// translation-invariant fixture baths and for a bath that is not.
+// ------------------------------------------------------------------
+
+/// `src` with every real-time component multiplied by a smooth factor
+/// depending on BOTH times (order-one deviations from time
+/// translation invariance, not itself separable). The factors are
+/// symmetric in the two times, so the Hermitian mirror of the triangle
+/// stays the smooth continuation of the data, as for a physical bath.
+fn modulated_bath(src: &ContourGreen, nt: usize, ntau: usize, h: f64, beta: f64) -> ContourGreen {
+    let mut d = src.clone();
+    let dtau = beta / ntau as f64;
+    for n in 0..=nt as i64 {
+        for j in 0..=n {
+            let (tn, tj) = (h * n as f64, h * j as f64);
+            let f = 1.0 + 0.3 * (0.2 * tn * tj + 0.4).cos();
+            let idx = d.ret.idx(n, j);
+            let v = d.ret.raw_block_at(n, j)[0];
+            d.ret.block_mut(idx)[0] = v * f;
+            let idx = d.less.idx(j, n);
+            let v = d.less.raw_block_at(j, n)[0];
+            d.less.block_mut(idx)[0] = v * f;
+        }
+        for m in 0..=ntau as i64 {
+            let tau = dtau * m as f64;
+            let g = 1.0 + 0.2 * (0.17 * h * n as f64).sin() * (-0.05 * tau).exp();
+            let v = d.lmix.raw_block_at(n, m)[0];
+            d.lmix.raw_block_at_mut(n, m)[0] = v * g;
+        }
+    }
+    d
+}
+
+/// The single-band four channels of `dmft::get_pp_ints` on the bath `d`.
+fn ints_on<'a>(d: &'a ContourGreen, hs: &crate::hilbert::HilbertSpace) -> [Hybridization<'a>; 4] {
+    let cua = hs.flavor(0, 0, false);
+    let cuc = hs.flavor(0, 0, true);
+    let cda = hs.flavor(0, 1, false);
+    let cdc = hs.flavor(0, 1, true);
+    [
+        Hybridization {
+            delta: d,
+            op_cre_fl: cuc,
+            op_ann_fl: cua,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: d,
+            op_cre_fl: cua,
+            op_ann_fl: cuc,
+            fermion: true,
+            backward: true,
+        },
+        Hybridization {
+            delta: d,
+            op_cre_fl: cdc,
+            op_ann_fl: cda,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: d,
+            op_cre_fl: cda,
+            op_ann_fl: cdc,
+            fermion: true,
+            backward: true,
+        },
+    ]
+}
+
+/// Worst relative deviation of the ret / less / lmix entries of row
+/// `n` between two self-energy buffers, over every sector and block
+/// entry.
+fn worst_deviation(sig_ref: &[PseudoGreen], sig_x: &[PseudoGreen], n: i64, ntau: i64) -> f64 {
+    let mut worst = 0.0f64;
+    for s in 0..sig_ref.len() {
+        for j in 0..=n {
+            for (a, b) in sig_ref[s]
+                .ret
+                .raw_block_at(n, j)
+                .iter()
+                .zip(sig_x[s].ret.raw_block_at(n, j))
+            {
+                worst = worst.max((*a - *b).abs() / a.abs().max(1e-9));
+            }
+            for (a, b) in sig_ref[s]
+                .less
+                .raw_block_at(j, n)
+                .iter()
+                .zip(sig_x[s].less.raw_block_at(j, n))
+            {
+                worst = worst.max((*a - *b).abs() / a.abs().max(1e-9));
+            }
+        }
+        for m in 0..=ntau {
+            for (a, b) in sig_ref[s]
+                .lmix
+                .raw_block_at(n, m)
+                .iter()
+                .zip(sig_x[s].lmix.raw_block_at(n, m))
+            {
+                worst = worst.max((*a - *b).abs() / a.abs().max(1e-9));
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn twotime_m1_matches_nca_realtime() {
+    use super::eval1::add_sigma_tstp_xca1_twotime;
+    let fx = setup_at(0.1, 48);
+    let pp_ints = fx.pp_ints();
+    let n = 40i64;
+    let diagrams = crate::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    crate::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
+    for d in &diagrams {
+        add_sigma_tstp_xca1_twotime(n, d, &fx.pp_g, 1e-12, 48, &mut sig_x);
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, NTAU as i64);
+    eprintln!("m=1 two-time line vs NCA: worst rel dev {worst:.3e}");
+    assert!(worst < 1.0e-9, "m=1 two-time line vs NCA deviation {worst}");
+}
+
+#[test]
+fn twotime_m1_matches_nca_on_a_non_translation_invariant_bath() {
+    use super::eval1::add_sigma_tstp_xca1_twotime;
+    let fx = setup_at(0.1, 48);
+    let n = 40i64;
+    let d = modulated_bath(&fx.d1, fx.nt, NTAU, fx.h, BETA);
+    let pp_ints = ints_on(&d, &fx.hs);
+    let diagrams = crate::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    crate::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
+    let mut ranks = (0usize, 0usize, 0usize);
+    let mut residuals = [0.0f64; 3];
+    for c in &pp_ints {
+        let line = super::twotime::TwoTimeLine::new_svd(c.delta, n as usize, 1e-12, 48);
+        let r = line.ranks();
+        ranks = (ranks.0.max(r.0), ranks.1.max(r.1), ranks.2.max(r.2));
+        let res = line.relative_residuals();
+        for (a, b) in residuals.iter_mut().zip(res) {
+            *a = a.max(b);
+        }
+    }
+    for d in &diagrams {
+        add_sigma_tstp_xca1_twotime(n, d, &fx.pp_g, 1e-12, 48, &mut sig_x);
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, NTAU as i64);
+    eprintln!(
+        "m=1 two-time line vs NCA on a modulated bath: ranks {ranks:?}, residuals {residuals:?}, worst rel dev {worst:.3e}"
+    );
+    assert!(worst < 1.0e-9, "m=1 two-time line vs NCA deviation {worst}");
+}
+
+#[test]
+fn twotime_m2_matches_oca_realtime() {
+    use super::eval2::add_sigma_tstp_xca2_twotime;
+    let fx = setup_at(0.1, 48);
+    let pp_ints = fx.pp_ints();
+    let n = 40i64;
+    let integ = Integrator::new(KT);
+    let diagrams = crate::oca::build_sigma_diagrams_oca(&fx.hs, &pp_ints);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    for d in &diagrams {
+        crate::oca::add_sigma_tstp_oca(n, d, &fx.pp_g, BETA, fx.h, KT, &integ, &mut sig_ref);
+        add_sigma_tstp_xca2_twotime(
+            n, d, &fx.pp_g, BETA, fx.h, KT, &integ, 1e-12, 48, &mut sig_x,
+        );
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, NTAU as i64);
+    eprintln!("m=2 two-time line vs OCA: worst rel dev {worst:.3e}");
+    assert!(worst < 1.0e-8, "m=2 two-time line vs OCA deviation {worst}");
+}
+
+#[test]
+fn twotime_m2_matches_oca_on_a_non_translation_invariant_bath() {
+    use super::eval2::add_sigma_tstp_xca2_twotime;
+    let fx = setup_at(0.1, 48);
+    let n = 40i64;
+    let d = modulated_bath(&fx.d1, fx.nt, NTAU, fx.h, BETA);
+    let pp_ints = ints_on(&d, &fx.hs);
+    let integ = Integrator::new(KT);
+    let diagrams = crate::oca::build_sigma_diagrams_oca(&fx.hs, &pp_ints);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    for d in &diagrams {
+        crate::oca::add_sigma_tstp_oca(n, d, &fx.pp_g, BETA, fx.h, KT, &integ, &mut sig_ref);
+        add_sigma_tstp_xca2_twotime(
+            n, d, &fx.pp_g, BETA, fx.h, KT, &integ, 1e-12, 48, &mut sig_x,
+        );
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, NTAU as i64);
+    eprintln!("m=2 two-time line vs OCA on a modulated bath: worst rel dev {worst:.3e}");
+    assert!(worst < 1.0e-8, "m=2 two-time line vs OCA deviation {worst}");
+}
+
+#[test]
+fn twotime_m1_matches_nca_realtime_twoband() {
+    // the MATRIX path of the order-1 kernel through the two-time
+    // lines of the two-band fixture
+    use super::eval1::add_sigma_tstp_xca1_twotime;
+    let fx = setup_2b();
+    let pp_ints = fx.pp_ints();
+    let n = 20i64;
+    let diagrams = crate::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    crate::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
+    for d in &diagrams {
+        add_sigma_tstp_xca1_twotime(n, d, &fx.pp_g, 1e-12, NT2, &mut sig_x);
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, fx.ntau as i64);
+    eprintln!("m=1 two-time line vs NCA (two-band): worst rel dev {worst:.3e}");
+    assert!(worst < 1.0e-9, "m=1 two-time line vs NCA deviation {worst}");
+}
+
+#[test]
+fn twotime_m2_matches_oca_realtime_twoband() {
+    // the MATRIX path of the order-2 kernel (eval2m) through the
+    // two-time lines of the two-band fixture
+    use super::eval2::add_sigma_tstp_xca2_twotime;
+    let fx = setup_2b();
+    let pp_ints = fx.pp_ints();
+    let n = 20i64;
+    let integ = Integrator::new(KT2);
+    let channels = crate::oca::channels_with_bath(&pp_ints, None);
+    let diagrams = crate::oca::build_sigma_diagrams_oca_channels(&fx.hs, &channels);
+    let mut sig_ref = fx.sigma_buffers();
+    let mut sig_x = fx.sigma_buffers();
+    for d in &diagrams {
+        crate::oca::add_sigma_tstp_oca(n, d, &fx.pp_g, BETA2, fx.h, KT2, &integ, &mut sig_ref);
+        add_sigma_tstp_xca2_twotime(
+            n, d, &fx.pp_g, BETA2, fx.h, KT2, &integ, 1e-12, NT2, &mut sig_x,
+        );
+    }
+    let worst = worst_deviation(&sig_ref, &sig_x, n, fx.ntau as i64);
+    eprintln!("m=2 two-time line vs OCA (two-band): worst rel dev {worst:.3e}");
+    assert!(worst < 1.0e-8, "m=2 two-time line vs OCA deviation {worst}");
+}

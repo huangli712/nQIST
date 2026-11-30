@@ -18,6 +18,7 @@
 use super::eval1::reflected_poles;
 use super::fit::{CsoeFit, CsoeSolver};
 use super::quad::{conv2b_scalar, gregory_scalar, lowside_scalar, poly_integral_scalar};
+use super::twotime::TwoTimeLine;
 use super::{gtr, les_c, les_pp, tv_c, tv_pp, vt_c, vt_pp};
 use crate::oca::OcaSigmaDiagram;
 use kadanoffbaym::complex::Complex;
@@ -154,6 +155,54 @@ impl<'a> LineSep<'a> {
     }
 }
 
+/// Point reads of one hybridization line in the shape the order-2
+/// families use (window `0..=nsamp`); provided by the exponential-sum
+/// line [`LineSep`] and by the two-time separable line
+/// (`twotime::TwoTimeLine`).
+pub(crate) trait LineRead {
+    /// Greater `sgtr(a, b)`.
+    fn gtr(&self, a: i64, b: i64, nsamp: usize) -> Complex;
+    /// Conjugated mixed `svt(m, t)`.
+    fn vt(&self, m: i64, t: i64, nsamp: usize) -> Complex;
+    /// Lesser `sles(j, t)`.
+    fn les(&self, j: i64, t: i64, nsamp: usize) -> Complex;
+    /// Number of separable terms of the conjugated mixed component.
+    fn vt_nterms(&self) -> usize;
+    /// Matsubara profile `m = 0..=mmax` of term `q`.
+    fn vt_profile(&self, q: usize, mmax: usize, nsamp: usize) -> Vec<Complex>;
+    /// Time factor of term `q` at `t`, i.e.
+    /// `svt(m, t) = sum_q vt_factor(q, t) vt_profile(q, m)`.
+    fn vt_factor(&self, q: usize, t: i64) -> Complex;
+}
+
+impl LineRead for LineSep<'_> {
+    fn gtr(&self, a: i64, b: i64, nsamp: usize) -> Complex {
+        LineSep::gtr(self, a, b, nsamp)
+    }
+
+    fn vt(&self, m: i64, t: i64, nsamp: usize) -> Complex {
+        LineSep::vt(self, m, t, nsamp)
+    }
+
+    fn les(&self, j: i64, t: i64, nsamp: usize) -> Complex {
+        LineSep::les(self, j, t, nsamp)
+    }
+
+    fn vt_nterms(&self) -> usize {
+        self.fit.poles.len()
+    }
+
+    fn vt_profile(&self, q: usize, mmax: usize, nsamp: usize) -> Vec<Complex> {
+        (0..=mmax)
+            .map(|tau| self.vt_coef_at(tau as i64, q, nsamp))
+            .collect()
+    }
+
+    fn vt_factor(&self, q: usize, t: i64) -> Complex {
+        phase(self.fit.poles[q], 0, t, self.h)
+    }
+}
+
 /// Order-2 real-time self-energy through the pole-separated five
 /// families; signature mirrors `oca::add_sigma_tstp_oca` plus the two
 /// line separations. Adds ret / lmix / less blocks of `pp_sigma`.
@@ -181,6 +230,35 @@ pub(crate) fn add_sigma_tstp_xca2(
     add_sigma_tstp_xca2_fam(n, d, pp_g, beta, h, kt, integ, fit1, fit2, pp_sigma, !0u32)
 }
 
+/// Order-2 self-energy through the two-time separable lines of both
+/// channels (`twotime::TwoTimeLine::new_svd` on the window of the
+/// step), valid for any bath; same dispatch as [`add_sigma_tstp_xca2`].
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_sigma_tstp_xca2_twotime(
+    n: i64,
+    d: &OcaSigmaDiagram,
+    pp_g: &[PseudoGreen],
+    beta: f64,
+    h: f64,
+    kt: i64,
+    integ: &Integrator,
+    tol_rel: f64,
+    max_rank: usize,
+    pp_sigma: &mut [PseudoGreen],
+) {
+    let n1 = n.max(kt) as usize;
+    let ls1 = TwoTimeLine::new_svd(d.lam1, n1, tol_rel, max_rank);
+    let ls2 = TwoTimeLine::new_svd(d.lam2, n1, tol_rel, max_rank);
+    if pp_g[d.sa].size1 * pp_g[d.sb].size1 * pp_g[d.sc].size1 > 1 {
+        super::eval2m::add_sigma_tstp_xca2m_lines(
+            n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, !0u32,
+        );
+    } else {
+        add_sigma_tstp_xca2_lines(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, !0u32);
+    }
+}
+
 /// Family bitmask bits (stage oracle surface).
 pub(crate) const FAM_RET1: u32 = 1 << 0;
 pub(crate) const FAM_VT1: u32 = 1 << 1;
@@ -206,6 +284,27 @@ pub(crate) fn add_sigma_tstp_xca2_fam(
     pp_sigma: &mut [PseudoGreen],
     fam: u32,
 ) {
+    let ls1 = LineSep::new(d.lam1, fit1, h);
+    let ls2 = LineSep::new(d.lam2, fit2, h);
+    add_sigma_tstp_xca2_lines(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, fam);
+}
+
+/// [`add_sigma_tstp_xca2_fam`] over any pair of lines providing
+/// [`LineRead`].
+#[allow(clippy::too_many_arguments)]
+fn add_sigma_tstp_xca2_lines<L: LineRead>(
+    n: i64,
+    d: &OcaSigmaDiagram,
+    pp_g: &[PseudoGreen],
+    beta: f64,
+    h: f64,
+    kt: i64,
+    integ: &Integrator,
+    ls1: &L,
+    ls2: &L,
+    pp_sigma: &mut [PseudoGreen],
+    fam: u32,
+) {
     debug_assert_eq!(pp_sigma[d.out].size1 * pp_sigma[d.out].size2, 1);
     let mmax = pp_sigma[d.out].ntau as i64;
     let dtau = beta / mmax as f64;
@@ -224,8 +323,6 @@ pub(crate) fn add_sigma_tstp_xca2_fam(
     let sig = d.sig;
     let hh = Complex::new(h * h, 0.0);
     let out = &mut pp_sigma[d.out];
-    let ls1 = LineSep::new(d.lam1, fit1, h);
-    let ls2 = LineSep::new(d.lam2, fit2, h);
 
     let mut f_ac = vec![Complex::ZERO; n11];
     let mut data_ac = vec![Complex::ZERO; n11 * n11];
@@ -476,12 +573,9 @@ pub(crate) fn add_sigma_tstp_xca2_fam(
             let gc_vt: Vec<Complex> = (0..=mmax).map(|tau| vt_pp(gc, tau, n)).collect();
             for m in 0..=mmax {
                 let mut acc = Complex::ZERO;
-                for l in 0..fit2.poles.len() {
-                    // per-tau vt coefficients of line 2 at this pole
-                    let mut prof = vec![Complex::ZERO; (mmax + 1) as usize];
-                    for tau in 0..=mmax {
-                        prof[tau as usize] = ls2.vt_coef_at(tau, l, n1 as usize);
-                    }
+                for l in 0..ls2.vt_nterms() {
+                    // per-tau vt coefficients of line 2 at this term
+                    let prof = ls2.vt_profile(l, mmax as usize, n1 as usize);
                     let core = crate::oca::sigma_mat_core(
                         m as usize,
                         ga.mat.raw(),
@@ -493,7 +587,7 @@ pub(crate) fn add_sigma_tstp_xca2_fam(
                         integ,
                         op1 * op2 * op3 * op4,
                     );
-                    acc += phase(fit2.poles[l], 0, n, h) * core;
+                    acc += ls2.vt_factor(l, n) * core;
                 }
                 let val = pref * Complex::new(0.0, -sig * dtau * dtau) * acc.conj();
                 out.lmix.block_mut(out.lmix.idx(n, mmax - m))[0] += val;

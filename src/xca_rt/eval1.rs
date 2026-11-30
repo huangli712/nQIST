@@ -10,6 +10,8 @@
 //           point reads (separation is irrelevant at a point).
 
 use super::fit::{CsoeFit, CsoeSolver};
+use super::line::{RtLine, SepLine1};
+use super::twotime::TwoTimeLine;
 use super::{gtr, les_pp, tv_pp};
 use crate::nca::{Hybridization, SigmaDiagram};
 use kadanoffbaym::complex::Complex;
@@ -140,6 +142,39 @@ pub(crate) fn add_sigma_tstp_xca1(
     fit: &CsoeFit,
     pp_sigma: &mut [PseudoGreen],
 ) {
+    let line = Line1::new(d.delta, fit, h);
+    // the order-1 kernel never reads `vt`, the only use of the sign
+    let sep = SepLine1::new(&line, n.max(0) as usize, pp_g[d.sa].ntau as i64, 1.0);
+    add_sigma_tstp_xca1_line(n, d, pp_g, &sep, pp_sigma);
+}
+
+/// Order-1 self-energy through the two-time separable line of the
+/// channel (`twotime::TwoTimeLine::new_svd` on the window of the
+/// step), valid for any bath.
+#[allow(dead_code)]
+pub(crate) fn add_sigma_tstp_xca1_twotime(
+    n: i64,
+    d: &SigmaDiagram,
+    pp_g: &[PseudoGreen],
+    tol_rel: f64,
+    max_rank: usize,
+    pp_sigma: &mut [PseudoGreen],
+) {
+    let line = TwoTimeLine::new_svd(d.delta, n.max(0) as usize, tol_rel, max_rank);
+    add_sigma_tstp_xca1_line(n, d, pp_g, &line, pp_sigma);
+}
+
+/// [`add_sigma_tstp_xca1`] over any line providing [`RtLine`]: the
+/// volume reads (greater, lesser, tv) come from the line, the
+/// equal-time contacts keep raw point reads (separation is irrelevant
+/// at a point).
+fn add_sigma_tstp_xca1_line<L: RtLine + ?Sized>(
+    n: i64,
+    d: &SigmaDiagram,
+    pp_g: &[PseudoGreen],
+    line: &L,
+    pp_sigma: &mut [PseudoGreen],
+) {
     // multi-band sectors take the matrix path (the same dispatch
     // rule as the stock oca kernel: ANY involved block > 1x1 - a
     // dim-1 OUTPUT sector with dim-2 intermediates still needs the
@@ -147,23 +182,21 @@ pub(crate) fn add_sigma_tstp_xca1(
     // it); the scalar fast path below is the all-1x1 single-band
     // production route, kept bit-identical
     if pp_g[d.sa].size1 > 1 || pp_sigma[d.out].size1 > 1 {
-        add_sigma_tstp_xca1_matrix(n, d, pp_g, h, fit, pp_sigma);
+        add_sigma_tstp_xca1_matrix(n, d, pp_g, line, pp_sigma);
         return;
     }
     let dim_out = pp_sigma[d.out].size1;
     let ntau = pp_g[d.sa].ntau as i64;
     let ga = &pp_g[d.sa];
-    let line = Line1::new(d.delta, fit, h);
     let (op1, op2) = (d.op1.get(0, 0), d.op2.get(0, 0));
     // non-equal-time ret (greater) and lesser
-    let les_coefs = line.les_coefs(n);
     for j in 0..n {
         let l = line.gtr(n, j);
         let prod = op1 * gtr(ga, n, j) * op2;
         let add = d.prefactor * l * prod;
         let idx = pp_sigma[d.out].ret.idx(n, j);
         pp_sigma[d.out].ret.block_mut(idx)[0] += add;
-        let l = line.les(&les_coefs, j, n);
+        let l = line.les(j, n);
         let prod = op1 * les_pp(ga, j, n) * op2;
         let add = d.prefactor * l * prod;
         pp_sigma[d.out]
@@ -172,7 +205,7 @@ pub(crate) fn add_sigma_tstp_xca1(
     }
     // mixed component
     for m in 0..=ntau {
-        let l = line.tv(n, m, n as usize);
+        let l = line.tv(n, m);
         let prod = op1 * tv_pp(ga, n, m) * op2;
         let add = d.prefactor * l * prod;
         pp_sigma[d.out].lmix.raw_block_at_mut(n, m)[0] += add;
@@ -204,27 +237,23 @@ pub(crate) fn _channels(_pp_ints: &[Hybridization]) -> usize {
 
 /// Multi-band (matrix-block) order-1 path: the SAME kernel
 /// structure as `nca::accumulate_sigma_tstp` (op1 · G^sa · op2
-/// sandwiches into every output entry) with every hybridization
-/// read replaced by the pole-basis reconstruction of [`Line1`] -
+/// sandwiches into every output entry) with every volume
+/// hybridization read taken from the line -
 /// the independent-implementation cross-check axis of the rt-XCA
 /// campaign, now band-generic (anchored by
 /// `xca1_matches_nca_realtime_twoband`).
-#[allow(clippy::too_many_arguments)]
-fn add_sigma_tstp_xca1_matrix(
+fn add_sigma_tstp_xca1_matrix<L: RtLine + ?Sized>(
     n: i64,
     d: &SigmaDiagram,
     pp_g: &[PseudoGreen],
-    h: f64,
-    fit: &CsoeFit,
+    line: &L,
     pp_sigma: &mut [PseudoGreen],
 ) {
     use crate::nca::{pp_greater, pp_les, pp_tv};
     let dim_out = pp_sigma[d.out].size1;
     let ntau = pp_g[d.sa].ntau as i64;
     let ga = &pp_g[d.sa];
-    let line = Line1::new(d.delta, fit, h);
     // non-equal-time ret (greater) and lesser
-    let les_coefs = line.les_coefs(n);
     for j in 0..n {
         let l = line.gtr(n, j);
         let prod = d.op1.mat_mul(&pp_greater(ga, n, j)).mat_mul(&d.op2);
@@ -235,7 +264,7 @@ fn add_sigma_tstp_xca1_matrix(
                     d.prefactor * l * prod.get(i, k);
             }
         }
-        let l = line.les(&les_coefs, j, n);
+        let l = line.les(j, n);
         let prod = d.op1.mat_mul(&pp_les(ga, j, n)).mat_mul(&d.op2);
         let idx = pp_sigma[d.out].less.idx(j, n);
         for i in 0..dim_out {
@@ -247,7 +276,7 @@ fn add_sigma_tstp_xca1_matrix(
     }
     // mixed component
     for m in 0..=ntau {
-        let l = line.tv(n, m, n as usize);
+        let l = line.tv(n, m);
         let prod = d.op1.mat_mul(&pp_tv(ga, n, m)).mat_mul(&d.op2);
         for i in 0..dim_out {
             for k in 0..dim_out {

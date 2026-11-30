@@ -5,11 +5,12 @@
 //           diagonalization, order by order
 //
 // Mirrors the benchmark of Kaye/Huang/Strand/Golez, SciPost Phys.
-// 19, 121 (2025), Sec. V.1: only the spin-up channels hybridize, so
-// the single-band solver reduces to a spinless two-level impurity,
-// and the bath Green's function is compared with the exact
-// diagonalization of the full dimer Hamiltonian. The bold expansion
-// must converge order by order toward the exact result.
+// 19, 121 (2025), Sec. V.1. `get_pp_ints` gives the same Delta to
+// both spins; with U = 0 the spin sectors decouple, so the spin-up
+// Green's function is that of a spinless two-level impurity (level
+// EPS_D hybridizing with the bath level EPS_B), which `dimer_exact`
+// diagonalizes. The bold expansion must converge order by order
+// toward the exact result.
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
@@ -43,11 +44,10 @@ fn dimer_exact(tau: f64) -> f64 {
     for (i, &ei) in e.iter().enumerate() {
         h.set(i, i, Complex::new(ei, 0.0));
     }
-    // |d> <-> |b> (states 1, 2), |0> <-> |db> (states 0, 3)
+    // the one-body hopping couples |d> <-> |b> only (states 1, 2):
+    // |0> and |db> differ by two particles and stay decoupled
     h.set(1, 2, Complex::new(V_HOP, 0.0));
     h.set(2, 1, Complex::new(V_HOP, 0.0));
-    h.set(0, 3, Complex::new(V_HOP, 0.0));
-    h.set(3, 0, Complex::new(V_HOP, 0.0));
     let (w, v) = eigh(&h);
 
     // <i|c_d|j>: c_d annihilates the d-particle
@@ -74,8 +74,8 @@ fn dimer_exact(tau: f64) -> f64 {
 }
 
 /// Run the impurity solve to pseudo-particle self-consistency at the
-/// given expansion order and return the Matsubara bath Green's
-/// function samples.
+/// given expansion order and return the Matsubara samples of the
+/// local spin-up Green's function.
 #[allow(clippy::needless_range_loop)]
 fn solve_dimer_sel(kind: Solver, order: usize, pp_iters: usize) -> Vec<f64> {
     let hs = build(1, SectorClass::SpinResolved);
@@ -199,15 +199,21 @@ fn xca_dimer_converges_to_exact_order_by_order() {
         }
         errors.push(err);
     }
-    // the bold expansion converges monotonically toward ED at these
-    // parameters (moderate coupling), with order 3 clearly below
-    // order 1 and 2
-    assert!(errors[1] < errors[0], "order2 {errors:?}");
-    // order 3 improves further, but at these parameters the bold
-    // series converges slowly (the residual pseudo-particle iteration
-    // also stiffens at higher orders: the eta-Newton stabilization of
-    // SciPost Phys. 19, 121 App. C-E is future work), so only require
-    // a non-degrading, absolutely bounded error
-    assert!(errors[2] <= errors[1], "order3 {errors:?}");
-    assert!(errors[2] < 6.0e-2, "absolute convergence {errors:?}");
+    // the bold expansion converges order by order toward the exact
+    // solution (measured maxima: 5.83e-2, 4.39e-3, 4.74e-4, 1.29e-4)
+    let budgets = [6.5e-2, 5.0e-3, 5.5e-4, 1.5e-4];
+    for order in 1..errors.len() {
+        assert!(
+            errors[order] < errors[order - 1],
+            "the error does not fall at order {}: {errors:?}",
+            order + 1
+        );
+    }
+    for (order, (&err, &budget)) in errors.iter().zip(&budgets).enumerate() {
+        assert!(
+            err < budget,
+            "order {}: max |G_xca - G_exact| = {err:.3e} exceeds {budget:.1e}",
+            order + 1
+        );
+    }
 }

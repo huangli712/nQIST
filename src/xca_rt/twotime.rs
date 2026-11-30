@@ -23,6 +23,11 @@
 //           built from `p` exact exponentials is fitted exactly at
 //           rank `p`; for a smooth bath the rank grows until the
 //           maximum residual on the support is within the tolerance.
+//
+//           The factors come from two variants: the cross
+//           approximation ([`factorize`]) and the truncated singular
+//           value decomposition ([`factorize_svd`]), which reaches the
+//           optimal rank of the data ([`TwoTimeLine::new_svd`]).
 
 use super::line::RtLine;
 use super::{gtr_c, les_c, tv_c};
@@ -391,6 +396,203 @@ fn factorize(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
     best.expect("at least one rank is tried")
 }
 
+/// A pair of columns is rotated as long as the cosine of their angle
+/// exceeds this; the sweep cap of the Jacobi iteration.
+const SVD_TOL: f64 = 1e-15;
+const SVD_MAX_SWEEPS: usize = 100;
+
+/// Thin singular value decomposition `A = U Sigma V^dag` of a complex
+/// matrix given by its columns, by the one-sided Jacobi method:
+/// singular values in descending order, the left singular vectors as
+/// columns of the length of the data, the right ones as columns of the
+/// column count.
+fn svd_columns(
+    mut cols: Vec<Vec<Complex>>,
+) -> Result<(Vec<f64>, Vec<Vec<Complex>>, Vec<Vec<Complex>>), String> {
+    let n = cols.len();
+    let m = cols.first().map_or(0, |c| c.len());
+    if n == 0 || m == 0 || cols.iter().any(|c| c.len() != m) {
+        return Err(format!(
+            "svd_columns: expected {n} columns of one nonzero length, got {m} rows"
+        ));
+    }
+    let mut v: Vec<Vec<Complex>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| if i == j { Complex::ONE } else { Complex::ZERO })
+                .collect()
+        })
+        .collect();
+    let mut converged = false;
+    for _ in 0..SVD_MAX_SWEEPS {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in p + 1..n {
+                let (mut alpha, mut beta, mut gamma) = (0.0f64, 0.0f64, Complex::ZERO);
+                for i in 0..m {
+                    let (x, y) = (cols[p][i], cols[q][i]);
+                    alpha += x.abs_sqr();
+                    beta += y.abs_sqr();
+                    gamma += x.conj() * y;
+                }
+                if gamma.abs_sqr() <= SVD_TOL * SVD_TOL * alpha * beta {
+                    continue;
+                }
+                rotated = true;
+                // the phase of <a, b> is removed from b, the real
+                // rotation orthogonalizes the pair, the phase is restored
+                let e = gamma / gamma.abs();
+                let zeta = (beta - alpha) / (2.0 * gamma.abs());
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                for i in 0..m {
+                    let x = cols[p][i];
+                    let y = cols[q][i] / e;
+                    cols[p][i] = x * c - y * s;
+                    cols[q][i] = (x * s + y * c) * e;
+                }
+                for i in 0..n {
+                    let x = v[p][i];
+                    let y = v[q][i] / e;
+                    v[p][i] = x * c - y * s;
+                    v[q][i] = (x * s + y * c) * e;
+                }
+            }
+        }
+        if !rotated {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err("svd_columns: the Jacobi iteration did not converge".to_string());
+    }
+    let norm: Vec<f64> = cols
+        .iter()
+        .map(|c| c.iter().map(|x| x.abs_sqr()).sum::<f64>().sqrt())
+        .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| norm[b].partial_cmp(&norm[a]).unwrap());
+    let sigma: Vec<f64> = order.iter().map(|&i| norm[i]).collect();
+    let u = order
+        .iter()
+        .map(|&i| {
+            if norm[i] > 0.0 {
+                cols[i].iter().map(|x| *x / norm[i]).collect()
+            } else {
+                vec![Complex::ZERO; m]
+            }
+        })
+        .collect();
+    let v = order.iter().map(|&i| v[i].clone()).collect();
+    Ok((sigma, u, v))
+}
+
+/// Report that the singular value decomposition did not converge and
+/// the cross approximation was used instead (once per process on
+/// stderr unless `NQIST_FIT_DEBUG` is set, then on every occurrence):
+/// the same tolerance at a higher rank.
+fn report_svd_fallback() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    let msg = "nQIST: two-time line: the singular value decomposition did not converge; the cross approximation is used instead (the same tolerance at a higher rank).";
+    if std::env::var_os("NQIST_FIT_DEBUG").is_some() {
+        eprintln!("{msg}");
+    } else {
+        ONCE.call_once(|| eprintln!("{msg}"));
+    }
+}
+
+/// The same separable form from a truncated singular value
+/// decomposition: a triangle is completed by its Hermitian mirror
+/// (`K(j, i) = -K(i, j)^*`, the continuation the line reads use out of
+/// the triangle), the full matrix is decomposed, and the terms are
+/// taken in descending order of the singular values until the
+/// residual on the support is within `tol_abs` (at most `max_rank`).
+/// Unlike the cross approximation this reaches the optimal rank of the
+/// data: a kernel of `p` exact exponentials is recovered at rank `p`,
+/// a smooth kernel at a rank far below the grid size. The completion
+/// is the smooth continuation of the data for the greater and lesser
+/// components of a physical bath (a purely imaginary equal-time value);
+/// data without that symmetry carries a kink along the diagonal and
+/// needs a higher rank.
+fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
+    let (rows, cols) = (m.rows, m.cols);
+    let mut a = vec![Complex::ZERO; rows * cols];
+    for i in 0..rows {
+        for j in m.row_cols(i) {
+            a[i * cols + j] = m.data[i * cols + j];
+        }
+    }
+    if matches!(m.support, Support::Lower) && rows == cols {
+        for i in 0..rows {
+            for j in i + 1..cols {
+                a[i * cols + j] = -m.data[j * cols + i].conj();
+            }
+        }
+    }
+    // one-sided Jacobi needs at least as many rows as columns: a wide
+    // matrix is decomposed through its transpose, where U and V swap
+    let transposed = cols > rows;
+    let columns: Vec<Vec<Complex>> = if transposed {
+        (0..rows)
+            .map(|i| a[i * cols..(i + 1) * cols].to_vec())
+            .collect()
+    } else {
+        (0..cols)
+            .map(|j| (0..rows).map(|i| a[i * cols + j]).collect())
+            .collect()
+    };
+    let (sigma, u, v) = match svd_columns(columns) {
+        Ok(svd) => svd,
+        Err(_) => {
+            report_svd_fallback();
+            return factorize(m, tol_abs, max_rank);
+        }
+    };
+    // A = U Sigma V^dag; for the transposed input (A^dag = U' Sigma
+    // V'^dag) the left factors come from V' and the right ones from U',
+    // and the conjugation moves to the left
+    let limit = sigma.len();
+    let mut best = LowRank {
+        a: Vec::new(),
+        b: Vec::new(),
+        max_abs: m.max_abs(),
+    };
+    let mut a_f: Vec<Vec<Complex>> = Vec::new();
+    let mut b_f: Vec<Vec<Complex>> = Vec::new();
+    for k in 0..max_rank.min(limit) {
+        if !(sigma[k] > 0.0) {
+            break;
+        }
+        let root = sigma[k].sqrt();
+        let (a_k, b_k) = if transposed {
+            (
+                v[k].iter().map(|x| x.conj() * root).collect(),
+                u[k].iter().map(|x| *x * root).collect(),
+            )
+        } else {
+            (
+                u[k].iter().map(|x| *x * root).collect(),
+                v[k].iter().map(|x| x.conj() * root).collect(),
+            )
+        };
+        a_f.push(a_k);
+        b_f.push(b_k);
+        let err = m.residual(&a_f, &b_f);
+        best = LowRank {
+            a: a_f.clone(),
+            b: b_f.clone(),
+            max_abs: err,
+        };
+        if err <= tol_abs {
+            break;
+        }
+    }
+    best
+}
+
 /// Two-time separable line of a hybridization channel on the window
 /// `0..=n` of a real-time step.
 pub(crate) struct TwoTimeLine<'a> {
@@ -407,8 +609,25 @@ pub(crate) struct TwoTimeLine<'a> {
 impl<'a> TwoTimeLine<'a> {
     /// Factorize the three components of `lam` on `0..=n` to the
     /// relative tolerance `tol_rel` (of the largest magnitude on each
-    /// support), up to the rank `max_rank`.
+    /// support), up to the rank `max_rank`, by the cross approximation.
     pub fn new(lam: &'a ContourGreen, n: usize, tol_rel: f64, max_rank: usize) -> Self {
+        Self::build(lam, n, tol_rel, max_rank, factorize)
+    }
+
+    /// [`Self::new`] with the factors from the truncated singular value
+    /// decomposition ([`factorize_svd`]): the optimal rank of the data,
+    /// for any bath.
+    pub fn new_svd(lam: &'a ContourGreen, n: usize, tol_rel: f64, max_rank: usize) -> Self {
+        Self::build(lam, n, tol_rel, max_rank, factorize_svd)
+    }
+
+    fn build(
+        lam: &'a ContourGreen,
+        n: usize,
+        tol_rel: f64,
+        max_rank: usize,
+        fitter: fn(&Masked, f64, usize) -> LowRank,
+    ) -> Self {
         let size = n + 1;
         let ntau = lam.ntau as usize + 1;
         let mut gtr = vec![Complex::ZERO; size * size];
@@ -428,7 +647,7 @@ impl<'a> TwoTimeLine<'a> {
         let fit = |data: &Vec<Complex>, rows: usize, cols: usize, support: Support| {
             let m = Masked::new(rows, cols, data, support);
             let scale = m.max_abs();
-            let f = factorize(&m, tol_rel * scale, max_rank);
+            let f = fitter(&m, tol_rel * scale, max_rank);
             let rel = if scale > 0.0 { f.max_abs / scale } else { 0.0 };
             (f, rel)
         };
@@ -498,6 +717,34 @@ impl RtLine for TwoTimeLine<'_> {
             .collect();
         let factor = self.tv.a[q].iter().map(|x| x.conj()).collect();
         (profile, factor)
+    }
+}
+
+/// The order-2 families' line reads through the two-time line (its
+/// window is fixed by the construction of the line).
+impl super::eval2::LineRead for TwoTimeLine<'_> {
+    fn gtr(&self, a: i64, b: i64, _nsamp: usize) -> Complex {
+        RtLine::gtr(self, a, b)
+    }
+
+    fn vt(&self, m: i64, t: i64, _nsamp: usize) -> Complex {
+        RtLine::vt(self, m, t)
+    }
+
+    fn les(&self, j: i64, t: i64, _nsamp: usize) -> Complex {
+        RtLine::les(self, j, t)
+    }
+
+    fn vt_nterms(&self) -> usize {
+        RtLine::vt_nterms(self)
+    }
+
+    fn vt_profile(&self, q: usize, mmax: usize, _nsamp: usize) -> Vec<Complex> {
+        RtLine::vt_term(self, q).0[..=mmax].to_vec()
+    }
+
+    fn vt_factor(&self, q: usize, t: i64) -> Complex {
+        RtLine::vt_term(self, q).1[t as usize]
     }
 }
 
@@ -641,6 +888,128 @@ mod tests {
                     acc += factor[t] * profile[m as usize];
                 }
                 assert!((acc - line.vt(m, t as i64)).abs() < 1e-12, "vt term {t} {m}");
+            }
+        }
+    }
+
+    fn fit_svd(data: &[Complex], rows: usize, cols: usize, support: Support, tol: f64) -> LowRank {
+        let m = Masked::new(rows, cols, data, support);
+        factorize_svd(&m, tol * m.max_abs(), rows.max(cols))
+    }
+
+    #[test]
+    fn svd_exact_low_rank_is_recovered() {
+        // two real-frequency exponentials with purely imaginary
+        // coefficients: the Hermitian mirror of the triangle is the same
+        // two exponentials (the structure of a bath greater function)
+        let n = 12usize;
+        let mut data = vec![Complex::ZERO; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let d = 0.1 * (i - j) as f64;
+                data[i * n + j] = Complex::new(0.0, -1.0)
+                    * (Complex::new(0.7, 0.0) * (-Complex::I * 2.0 * d).exp()
+                        + Complex::new(0.3, 0.0) * (-Complex::I * 3.0 * d).exp());
+            }
+        }
+        let f = fit_svd(&data, n, n, Support::Lower, 1e-12);
+        assert_eq!(f.rank(), 2, "rank of an exact rank-2 kernel");
+        assert!(f.max_abs < 1e-12, "residual {}", f.max_abs);
+    }
+
+    #[test]
+    fn svd_reaches_the_optimal_rank_of_a_general_separable_kernel() {
+        // -i times a REAL kernel symmetric in the two times, an exact
+        // rank-3 sum of separable terms that is NOT a sum of
+        // exponentials in the time difference: not translation
+        // invariant, and its Hermitian mirror is itself
+        let n = 40usize;
+        let mut data = vec![Complex::ZERO; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let (ti, tj) = (0.1 * i as f64, 0.1 * j as f64);
+                data[i * n + j] = Complex::new(
+                    0.0,
+                    -(ti.cos() * tj.cos() + 0.5 * (-0.3 * (ti + tj)).exp() * (1.0 + ti * tj / 4.0)),
+                );
+            }
+        }
+        let svd = fit_svd(&data, n, n, Support::Lower, 1e-12);
+        let cross = fit(&data, n, n, Support::Lower, 1e-12);
+        eprintln!(
+            "general separable kernel at 1e-12: rank {} (SVD) vs {} (cross approximation)",
+            svd.rank(),
+            cross.rank()
+        );
+        assert!(svd.max_abs <= 1e-12, "residual {}", svd.max_abs);
+        assert_eq!(svd.rank(), 3, "rank of an exact rank-3 kernel");
+    }
+
+    #[test]
+    fn svd_wide_matrix_is_decomposed_through_its_transpose() {
+        // more columns than rows (the shape of a mixed component on a
+        // long Matsubara axis), an exact rank-2 kernel of complex
+        // non-exponential factors
+        let (rows, cols) = (5usize, 9usize);
+        let mut data = vec![Complex::ZERO; rows * cols];
+        for i in 0..rows {
+            for j in 0..cols {
+                let (ti, tj) = (0.3 * i as f64, 0.2 * j as f64);
+                data[i * cols + j] = Complex::new(0.7, -0.2) * (ti + 1.0) * (Complex::I * tj).exp()
+                    + Complex::new(-0.4, 0.5) * ti.cos() * (-tj * tj / 4.0).exp();
+            }
+        }
+        let f = fit_svd(&data, rows, cols, Support::Full, 1e-12);
+        assert_eq!(f.rank(), 2, "rank of an exact rank-2 kernel");
+        assert!(f.max_abs < 1e-12, "residual {}", f.max_abs);
+        // and the square case through the same factors
+        let mut square = vec![Complex::ZERO; cols * cols];
+        for i in 0..cols {
+            for j in 0..cols {
+                let (ti, tj) = (0.1 * i as f64, 0.2 * j as f64);
+                square[i * cols + j] =
+                    Complex::new(0.7, -0.2) * (ti + 1.0) * (Complex::I * tj).exp()
+                        + Complex::new(-0.4, 0.5) * ti.cos() * (-tj * tj / 4.0).exp();
+            }
+        }
+        let g = fit_svd(&square, cols, cols, Support::Full, 1e-12);
+        assert_eq!(g.rank(), 2, "rank of an exact rank-2 kernel (square)");
+        assert!(g.max_abs < 1e-12, "residual {}", g.max_abs);
+    }
+
+    #[test]
+    fn svd_line_reads_match_the_raw_points() {
+        let b = Bath::new(20, 40);
+        let n = b.nt;
+        let line = TwoTimeLine::new_svd(&b.lam, n, 1e-12, 32);
+        assert_eq!(line.ranks(), (2, 2, 2), "ranks of a two-pole bath");
+        assert!(line.relative_residuals().iter().all(|r| *r <= 1e-12));
+        let mut worst = 0.0f64;
+        for i in 0..=n as i64 {
+            for j in 0..=i {
+                worst = worst.max((line.gtr(i, j) - gtr_c(&b.lam, i, j)).abs());
+                worst = worst.max((line.les(j, i) - les_c(&b.lam, j, i)).abs());
+                worst = worst.max((line.les(i, j) - les_c(&b.lam, i, j)).abs());
+            }
+            for m in 0..=40 {
+                worst = worst.max((line.tv(i, m) - tv_c(&b.lam, i, m)).abs());
+                worst = worst.max((line.vt(m, i) - super::super::vt_c(&b.lam, m, i)).abs());
+            }
+        }
+        assert!(worst < 1e-11, "line read deviation {worst}");
+        // separable form of the conjugated mixed component
+        let terms = line.vt_nterms();
+        for t in 0..=n {
+            for m in 0..=40i64 {
+                let mut acc = Complex::ZERO;
+                for q in 0..terms {
+                    let (profile, factor) = line.vt_term(q);
+                    acc += factor[t] * profile[m as usize];
+                }
+                assert!(
+                    (acc - line.vt(m, t as i64)).abs() < 1e-12,
+                    "vt term {t} {m}"
+                );
             }
         }
     }

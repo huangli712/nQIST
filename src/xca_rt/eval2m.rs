@@ -20,7 +20,7 @@
 
 use super::eval2::{
     FAM_LES1, FAM_LES2, FAM_LES3, FAM_LES4, FAM_LES5, FAM_LES6, FAM_RET1, FAM_VT1, FAM_VT2,
-    FAM_VT3, LineSep,
+    FAM_VT3, LineRead, LineSep,
 };
 
 /// Full-family entry (all ten families; see `_fam` for the bitmask).
@@ -49,11 +49,6 @@ use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;
 
-#[inline]
-fn phase(w: f64, a: i64, b: i64, h: f64) -> Complex {
-    (-Complex::I * w * h * (a - b) as f64).exp()
-}
-
 /// Order-2 separated evaluator, matrix path. Adds the ret / lmix /
 /// less blocks of `pp_sigma` for one diagram at timestep `n`.
 #[allow(clippy::too_many_arguments)]
@@ -70,6 +65,27 @@ pub(crate) fn add_sigma_tstp_xca2m_fam(
     pp_sigma: &mut [PseudoGreen],
     fam: u32,
 ) {
+    let ls1 = LineSep::new(d.lam1, fit1, h);
+    let ls2 = LineSep::new(d.lam2, fit2, h);
+    add_sigma_tstp_xca2m_lines(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, fam);
+}
+
+/// [`add_sigma_tstp_xca2m_fam`] over any pair of lines providing
+/// [`LineRead`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
+    n: i64,
+    d: &OcaSigmaDiagram,
+    pp_g: &[PseudoGreen],
+    beta: f64,
+    h: f64,
+    kt: i64,
+    integ: &Integrator,
+    ls1: &L,
+    ls2: &L,
+    pp_sigma: &mut [PseudoGreen],
+    fam: u32,
+) {
     let mmax = pp_sigma[d.out].ntau as i64;
     let dtau = beta / mmax as f64;
     let n1 = n.max(kt);
@@ -78,7 +94,6 @@ pub(crate) fn add_sigma_tstp_xca2m_fam(
     let gb = &pp_g[d.sb];
     let gc = &pp_g[d.sc];
     let lam1 = d.lam1;
-    let lam2 = d.lam2;
     let (adim, bdim, cdim) = (ga.size1 as usize, gb.size1 as usize, gc.size1 as usize);
     let (na, nb, nc) = (adim * adim, bdim * bdim, cdim * cdim);
     let nbc = bdim * cdim;
@@ -101,8 +116,6 @@ pub(crate) fn add_sigma_tstp_xca2m_fam(
     let mut t_bc = vec![Complex::ZERO; nbc];
     let mut t_ac = vec![Complex::ZERO; nac];
     let mut op1_conv = vec![Complex::ZERO; nss];
-    let ls1 = LineSep::new(lam1, fit1, h);
-    let ls2 = LineSep::new(lam2, fit2, h);
 
     // conj-transpose scatter of the final sandwich into lmix
     // (the vt-family convention, identical to the stock matrix
@@ -459,12 +472,9 @@ pub(crate) fn add_sigma_tstp_xca2m_fam(
             }
             for m in 0..=mmax {
                 let mut acc = vec![Complex::ZERO; nss];
-                for l in 0..fit2.poles.len() {
-                    // per-tau vt coefficients of line 2 at this pole
-                    let mut prof = vec![Complex::ZERO; mnp];
-                    for tau in 0..=mmax {
-                        prof[tau as usize] = ls2.vt_coef_at(tau, l, nsamp);
-                    }
+                for l in 0..ls2.vt_nterms() {
+                    // per-tau vt coefficients of line 2 at this term
+                    let prof = ls2.vt_profile(l, mmax as usize, nsamp);
                     let core = sigma_mat_core_blk(
                         m as usize,
                         kt as usize,
@@ -482,7 +492,7 @@ pub(crate) fn add_sigma_tstp_xca2m_fam(
                         integ,
                         &mut scratch,
                     );
-                    let ph = phase(fit2.poles[l], 0, n, h);
+                    let ph = ls2.vt_factor(l, n);
                     for q in 0..nss {
                         acc[q] += ph * core[q];
                     }
