@@ -337,6 +337,16 @@ fn check_threeband_atomic_limit(sel: Solver, order: usize) {
         "atomic crosscheck [three-band]: worst |G_solver - G_ed| = {coarse:.3e} (ntau {NTAU}), {fine:.3e} (ntau {})",
         2 * NTAU
     );
+    if sel == Solver::Xca {
+        // the DLR engine is grid-converged: the residual is the DLR
+        // truncation (eps = 1e-10), the same on both grids (measured
+        // 9.1e-11), so there is no grid refinement to check
+        assert!(
+            coarse < 1.0e-9 && fine < 1.0e-9,
+            "atomic: DLR accuracy expected, got {coarse:.3e} / {fine:.3e}"
+        );
+        return;
+    }
     assert!(
         coarse < 5.0e-6,
         "atomic: quadrature-level expected, got {coarse:.3e}"

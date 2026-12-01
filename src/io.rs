@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use crate::solver::{Solver, XcaSettings};
+
 // ------------------------------------------------------------------
 // parse error
 // ------------------------------------------------------------------
@@ -114,6 +116,20 @@ impl TomlTable {
         match self.get(key) {
             Some(Value::Bool(v)) => Ok(*v),
             _ => Err(self.want(key, "a bool")),
+        }
+    }
+
+    /// Read the solver family of a case: `solver = "ppsc"` or
+    /// `solver = "xca"`; an absent key is `"ppsc"`.
+    pub fn get_solver(&self, key: &str) -> Result<Solver, String> {
+        match self.get(key) {
+            None => Ok(Solver::Ppsc),
+            Some(Value::Str(s)) if s == "ppsc" => Ok(Solver::Ppsc),
+            Some(Value::Str(s)) if s == "xca" => Ok(Solver::Xca),
+            Some(Value::Str(s)) => Err(format!(
+                "key '{key}': expected \"ppsc\" or \"xca\", got \"{s}\""
+            )),
+            Some(_) => Err(self.want(key, "a string")),
         }
     }
 
@@ -340,7 +356,13 @@ pub struct CaseConfig {
     pub errmax: f64,
     pub iter_rtime: usize,
     pub kt: usize,
-    /// 1 = NCA, 2 = OCA.
+    /// Solver family of the case (`solver = "ppsc"`, the default, or
+    /// `solver = "xca"`) with its settings (`xca_*`, see
+    /// [`XcaSettings::from_doc`]).
+    pub solver: Solver,
+    pub xca: XcaSettings,
+    /// Expansion order of the solver family: `Ppsc` 1 = NCA, 2 = OCA;
+    /// `Xca` any order >= 1.
     pub order: usize,
     /// OpenMP thread count of the C++ code; kept for input fidelity,
     /// the Rust solver is sequential.
@@ -378,6 +400,8 @@ impl CaseConfig {
             errmax: t.get_f64("errmax")?,
             iter_rtime: t.get_usize("iter_rtime")?,
             kt: t.get_usize("kt")?,
+            solver: t.get_solver("solver")?,
+            xca: XcaSettings::from_doc(t)?,
             order: t.get_usize("order")?,
             nomp: t.get_usize("nomp").unwrap_or(1),
             store_pp: t.get_bool("store_pp").unwrap_or(false),
@@ -389,6 +413,23 @@ impl CaseConfig {
             u0: t.get_f64("U0")?,
             u: t.get_f64_vec("U")?,
             eps: t.get_f64_vec("eps")?,
+        })
+    }
+}
+
+impl XcaSettings {
+    /// Read the `xca_*` keys of a case (`xca_w_max`, `xca_eps`,
+    /// `xca_compress`, `xca_hyb_tol`, `xca_tol`, `xca_maxiter`); an
+    /// absent key keeps its value of [`Self::DEFAULT`].
+    pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
+        let d = Self::DEFAULT;
+        Ok(Self {
+            w_max: t.get_f64("xca_w_max").unwrap_or(d.w_max),
+            eps: t.get_f64("xca_eps").unwrap_or(d.eps),
+            compress: t.get_bool("xca_compress").unwrap_or(d.compress),
+            hyb_tol: t.get_f64("xca_hyb_tol").unwrap_or(d.hyb_tol),
+            tol: t.get_f64("xca_tol").unwrap_or(d.tol),
+            maxiter: t.get_usize("xca_maxiter").unwrap_or(d.maxiter),
         })
     }
 }
@@ -633,6 +674,8 @@ eps = 0.0
         assert_eq!(cfg.errmax, 1e-8);
         assert_eq!(cfg.iter_rtime, 4);
         assert_eq!(cfg.kt, 5);
+        assert_eq!(cfg.solver, Solver::Ppsc);
+        assert_eq!(cfg.xca, XcaSettings::DEFAULT);
         assert_eq!(cfg.order, 1);
         assert_eq!(cfg.nomp, 1);
         assert!(!cfg.store_pp);
@@ -664,6 +707,35 @@ eps = 0.0
         // integer literals coerce into float fields
         assert_eq!(cfg.beta, 5.0);
         assert_eq!(cfg.mu, 0.0);
+    }
+
+    #[test]
+    fn case_config_solver_and_xca_settings() {
+        let base = BENCH_CASE.replace("order = 1", "order = 3");
+        let cfg = CaseConfig::from_str(&format!(
+            "{base}solver = \"xca\"\n\
+             xca_w_max = 8\nxca_eps = 1e-12\nxca_compress = false\n\
+             xca_hyb_tol = 1e-9\nxca_tol = 1e-11\nxca_maxiter = 50\n"
+        ))
+        .expect("config");
+        assert_eq!(cfg.solver, Solver::Xca);
+        assert_eq!(cfg.order, 3);
+        assert_eq!(
+            cfg.xca,
+            XcaSettings {
+                w_max: 8.0,
+                eps: 1e-12,
+                compress: false,
+                hyb_tol: 1e-9,
+                tol: 1e-11,
+                maxiter: 50,
+            }
+        );
+        // strict: an unknown solver or a non-string is an error
+        let e = CaseConfig::from_str(&format!("{BENCH_CASE}solver = \"ipt\"\n")).unwrap_err();
+        assert!(e.contains("ppsc") && e.contains("ipt"), "{e}");
+        let e = CaseConfig::from_str(&format!("{BENCH_CASE}solver = 1\n")).unwrap_err();
+        assert!(e.contains("solver"), "{e}");
     }
 
     #[test]

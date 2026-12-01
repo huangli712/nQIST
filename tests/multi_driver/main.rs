@@ -14,7 +14,7 @@ use kadanoffbaym::complex::Complex;
 use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_multi};
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{build, SectorClass};
-use nqist::solver::{ImpuritySolver, Solver};
+use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
 
 const BETA: f64 = 5.0;
 const NT: usize = 8;
@@ -35,6 +35,13 @@ fn ham() -> nqist::hamilton::LocalHamiltonian {
 fn new_solver(sel: Solver) -> ImpuritySolver {
     let hs = build(1, SectorClass::SpinResolved);
     let mut s = ImpuritySolver::with_solver(NT, NTAU, BETA, H, KT, sel, 1, hs, ham());
+    if sel == Solver::Xca {
+        // the grid of NTAU points resolves the DLR basis up to Lambda = beta w_max = NTAU
+        s.set_xca_settings(XcaSettings {
+            w_max: NTAU as f64 / BETA,
+            ..XcaSettings::DEFAULT
+        });
+    }
     s.solve_atomic();
     s
 }

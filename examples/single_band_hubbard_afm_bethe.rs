@@ -12,7 +12,7 @@ use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_mu
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6};
-use nqist::solver::ImpuritySolver;
+use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
 
 struct AfmConfig {
     nt: usize,
@@ -23,6 +23,9 @@ struct AfmConfig {
     errmax: f64,
     iter_rtime: usize,
     kt: usize,
+    /// Solver family (`solver = "ppsc"`, the default, or `"xca"`) and its settings.
+    solver: Solver,
+    xca: XcaSettings,
     order: usize,
     linear_mixing: f64,
     mu: f64,
@@ -44,6 +47,8 @@ impl AfmConfig {
             errmax: f("errmax")?,
             iter_rtime: r.get_usize("iter_rtime")?,
             kt: r.get_usize("kt")?,
+            solver: r.get_solver("solver")?,
+            xca: XcaSettings::from_doc(r)?,
             order: r.get_usize("order")?,
             linear_mixing: f("linear_mixing")?,
             mu: f("mu")?,
@@ -74,12 +79,13 @@ fn main() {
     let bath_map = [1usize, 0]; // AFM cross Bethe
 
     let hs = build(1, SectorClass::SpinResolved);
-    let mut solver = ImpuritySolver::new(
+    let mut solver = ImpuritySolver::with_solver(
         cfg.nt,
         cfg.ntau,
         cfg.beta,
         cfg.h,
         cfg.kt,
+        cfg.solver,
         cfg.order,
         hs,
         SingleBand {
@@ -89,6 +95,7 @@ fn main() {
             eps_do,
         },
     );
+    solver.set_xca_settings(cfg.xca);
 
     // -- equilibrium (seeded AFM Matsubara state)
     let (log, mut gloc, mut delta, mut delta_cc) = run_equilibrium_multi(

@@ -3,24 +3,27 @@
 // Purpose : Bethe-lattice DMFT driver, equilibrium (Matsubara) stage
 //           (blueprint ppsc_programs/single_band_hubbard_bethe.cpp)
 
-use crate::io::{iter_line, obs_line, start_iter_line, tstp_line};
+use crate::io::{dens_pp_mu_line, iter_line, obs_line, start_iter_line, tstp_line};
 use crate::ipt::IptSolver;
 use crate::nca::{GfVertex, Hybridization, adjoint_raw};
 use crate::observable::update_exp_vals;
 use crate::solver::{ImpuritySolver, Solver};
+use crate::xca_dlr::compress::{self, SumOfPoles};
+use crate::xca_dlr::grid;
+use crate::xca_dlr::solver::Solver as DlrSolver;
 use kadanoffbaym::storage::{set_timestep_at, timestep_at};
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::{Contour, ContourGreen, GreenTimeStep, MATSUBARA, Sign};
 use kadanoffbaym::weights::Integrator;
 
-/// Tie the XCA hybridization-fit tolerance to the convergence
-/// criterion (blueprint: TRIQS/xca `hyb_tol = 0.1 * tol`): the fit error
-/// must stay well below the tolerance the self-consistency is judged
-/// against, otherwise it acts as noise on the iteration. Order 1 (NCA)
-/// does not use the pole representation.
-fn set_xca_fit_tolerance(solver: &mut ImpuritySolver, errmax: f64) {
+/// Tie the tolerance of the XCA hybridization compression to the
+/// convergence criterion (TRIQS/xca `hyb_tol = 0.1 * tol`): the
+/// compression error must stay well below the tolerance the
+/// self-consistency is judged against, otherwise it acts as noise on
+/// the iteration. Order 1 (NCA) does not compress the hybridization.
+fn set_xca_hyb_tolerance(solver: &mut ImpuritySolver, errmax: f64) {
     if solver.solver == Solver::Xca && solver.order >= 2 {
-        solver.xca_fit_tol = 0.1 * errmax;
+        solver.xca_hyb_tol = 0.1 * errmax;
     }
 }
 
@@ -146,7 +149,7 @@ where
         solver.hs.norb, 1,
         "run_equilibrium*: single-band driver; use run_*_multi for norb > 1"
     );
-    set_xca_fit_tolerance(solver, errmax);
+    set_xca_hyb_tolerance(solver, errmax);
     let nt = solver.nt;
     let ntau = solver.ntau;
     let beta = solver.beta;
@@ -362,7 +365,7 @@ where
         solver.hs.norb, 1,
         "run_start_window*: single-band driver; use run_*_multi for norb > 1"
     );
-    set_xca_fit_tolerance(solver, errmax);
+    set_xca_hyb_tolerance(solver, errmax);
     solver.set_t0();
     let kt = solver.kt as i64;
     let verts = get_gf_verts(solver);
@@ -650,7 +653,7 @@ pub fn run_equilibrium_multi(
     Vec<ContourGreen>,
     Vec<ContourGreen>,
 ) {
-    set_xca_fit_tolerance(solver, errmax);
+    set_xca_hyb_tolerance(solver, errmax);
     let nt = solver.nt;
     let ntau = solver.ntau;
     let contour = Contour::new(
@@ -716,6 +719,190 @@ pub fn run_equilibrium_multi(
     (log, gloc, delta, delta_cc)
 }
 
+/// DLR-native equilibrium DMFT for `Solver::Xca` (single band): the
+/// loop of [`run_equilibrium_multi`] with the lattice Dyson step
+/// `Delta_c = t^2 Gloc[bath_map[c]]` and the linear mixing done on the DLR
+/// coefficients of the Green's functions, which need no imaginary-time
+/// grid and no fit of the bath (the coefficients of
+/// `G(tau) = sum_k g_k K(tau, om_k)` are those of
+/// `G(i nu) = sum_k g_k / (i nu - om_k)`); the bath is compressed as in
+/// [`crate::solver::ImpuritySolver::pp_step`]. The impurity is solved on
+/// the DLR basis of the engine; its last solution is written back into the
+/// solver (propagator, self-energy, `pp_mu`, density matrix) and the
+/// channel Green's functions `Gloc`, `Delta`, `Delta_cc` are returned on
+/// the solver's imaginary-time grid, as [`run_equilibrium_multi`] returns
+/// them, for [`run_start_window_multi`]. The grid must resolve the basis
+/// of the engine, `ntau >= beta xca_w_max`.
+pub fn run_equilibrium_xca_native(
+    solver: &mut ImpuritySolver,
+    tvec: &[f64],
+    bath_map: &[usize],
+    linear_mixing: f64,
+    errmax: f64,
+    itermax: usize,
+) -> (
+    EquilibriumLog,
+    Vec<ContourGreen>,
+    Vec<ContourGreen>,
+    Vec<ContourGreen>,
+) {
+    assert_eq!(
+        solver.solver,
+        Solver::Xca,
+        "run_equilibrium_xca_native: Solver::Xca"
+    );
+    assert_eq!(
+        solver.hs.norb, 1,
+        "run_equilibrium_xca_native: single-band driver"
+    );
+    assert!(
+        solver.boson.is_none(),
+        "run_equilibrium_xca_native: bosonic baths go through run_equilibrium_multi"
+    );
+    assert!(itermax >= 1, "itermax must be >= 1");
+    let nchan = 2;
+    check_bath_map(solver, bath_map, nchan);
+    set_xca_hyb_tolerance(solver, errmax);
+    let (nt, ntau, beta, h) = (solver.nt, solver.ntau, solver.beta, solver.h);
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mk = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let mut gloc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta_cc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+
+    let mut log = EquilibriumLog::default();
+    log.atomic_line = solver.solve_atomic();
+    let tsq = tvec[0] * tvec[0];
+
+    let engine = solver.xca.as_mut().expect("Solver::Xca without its engine");
+    let (ntau_engine, lambda) = (engine.ntau, engine.itops.lambda);
+    if (ntau_engine as f64) < lambda {
+        panic!(
+            "run_equilibrium_xca_native: {ntau_engine} imaginary-time points do not resolve the DLR basis of Lambda = beta w_max = {lambda}: raise ntau to at least {} or lower xca_w_max",
+            lambda.ceil() as usize
+        );
+    }
+    let (r, n) = (engine.itops.r, engine.model.fock.n);
+    let dlr_poles: Vec<f64> = engine.itops.rf.iter().map(|&w| w / beta).collect();
+    let compression = engine
+        .hyb_tol
+        .filter(|_| engine.order > 1)
+        .map(|tol| (tol, 4));
+    let sample_points = compression.as_ref().map(|_| {
+        compress::sample_points(&grid::dlr_if(engine.itops.lambda, &engine.itops.rf), beta)
+    });
+    // the bath starts empty (like `run_equilibrium_multi`): one `n x n`
+    // matrix of coefficients per DLR pole, diagonal in the channels
+    let mut coeffs: Vec<Vec<Complex>> = vec![vec![Complex::ZERO; n * n]; r];
+    // mixed local Green's functions, coefficients `r x nchan`
+    let mut g_coefs = vec![Complex::ZERO; r * nchan];
+    let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
+    let mut previous: Vec<Complex> = vec![Complex::ZERO; ntau + 1];
+    let mut converged = false;
+    let prog = crate::progress::Progress::new("dmft eq (DLR)", itermax);
+    for iter in 1..=itermax {
+        let full = SumOfPoles::new(dlr_poles.clone(), coeffs.clone(), n);
+        let (bath_poles, bath) = match compression {
+            Some((tol, steps)) => {
+                match compress::compress(
+                    &full,
+                    &sample_points.as_ref().expect("sample points"),
+                    beta,
+                    tol,
+                    steps,
+                ) {
+                    Ok(compressed) => (compressed.sop.poles, compressed.sop.residues),
+                    Err(_) => (full.poles, full.residues),
+                }
+            }
+            None => (full.poles, full.residues),
+        };
+        let mut dlr = DlrSolver::new(
+            &engine.itops,
+            &engine.model.fock,
+            &engine.model.h_loc,
+            &bath_poles,
+            &bath,
+            engine.order,
+        )
+        .unwrap_or_else(|e| panic!("run_equilibrium_xca_native: {e}"));
+        dlr.tol = engine.tol;
+        dlr.maxiter = engine.maxiter;
+        let sc = dlr
+            .solve()
+            .unwrap_or_else(|e| panic!("run_equilibrium_xca_native: {e}"));
+        let g_tau = dlr
+            .green_function(&sc)
+            .unwrap_or_else(|e| panic!("run_equilibrium_xca_native: {e}"));
+        engine.solution = sc;
+        engine.bath = (bath_poles.clone(), bath);
+        log.dens_lines
+            .push(dens_pp_mu_line(engine.dens(), engine.pp_mu()));
+        // the channels' Green's functions `G_cc` on the nodes, then their
+        // coefficients, mixed with the previous iteration
+        let mut nodes = vec![Complex::ZERO; r * nchan];
+        for c in 0..nchan {
+            for t in 0..r {
+                nodes[t * nchan + c] = g_tau[(t * n + c) * n + c];
+            }
+        }
+        let mut new_coefs = vec![Complex::ZERO; r * nchan];
+        engine
+            .itops
+            .vals2coefs_columns_into(&nodes, nchan, &mut new_coefs);
+        for (g, &x) in g_coefs.iter_mut().zip(&new_coefs) {
+            *g = Complex::new(linear_mixing, 0.0) * *g + Complex::new(1.0 - linear_mixing, 0.0) * x;
+        }
+        // on the grid: Gloc, and the convergence of channel 0
+        let mut row = vec![Complex::ZERO; nchan];
+        let mut err = 0.0f64;
+        for (m, &tau) in taus.iter().enumerate() {
+            engine
+                .itops
+                .coefs2eval_columns_into(&g_coefs, nchan, tau, &mut row);
+            for c in 0..nchan {
+                gloc[c].mat.block_mut(m)[0] = row[c];
+            }
+            if iter > 1 {
+                err = err.max((row[0] - previous[m]).abs());
+            }
+            previous[m] = row[0];
+        }
+        // Bethe self-consistency in coefficient space: Delta_c = t^2 Gloc[bath_map[c]]
+        let tsq = Complex::new(tsq, 0.0);
+        for k in 0..r {
+            for c in 0..nchan {
+                coeffs[k][c * n + c] = tsq * g_coefs[k * nchan + bath_map[c]];
+            }
+        }
+        for c in 0..nchan {
+            for m in 0..=ntau {
+                delta[c].mat.block_mut(m)[0] = tsq * gloc[bath_map[c]].mat.block(m)[0];
+            }
+            set_bwd_from_fwd_mat(&mut delta_cc[c], &delta[c]);
+        }
+        prog.step(
+            iter,
+            &format!(
+                "err={err:.3e} nchan={nchan} (DLR, {} poles)",
+                bath_poles.len()
+            ),
+        );
+        log.iter_lines.push(iter_line(iter, err));
+        // the first iteration has nothing to compare with
+        if iter > 1 && err < errmax {
+            converged = true;
+            break;
+        }
+    }
+    let engine = solver.xca.as_mut().expect("Solver::Xca without its engine");
+    engine.write_back(&mut solver.pp_g, &mut solver.pp_sigma);
+    solver.pp_mu = engine.pp_mu();
+    solver.update_density_matrix(MATSUBARA);
+    log.converged = converged;
+    (log, gloc, delta, delta_cc)
+}
+
 /// Two-band START window: `set_t0`, then iterate {pp_step(kt) ->
 /// per-channel spgf(0..=kt) -> Gloc/Delta rows -> Delta_cc} until the
 /// channel-0 Gloc distance at `kt` drops below `errmax`.
@@ -732,7 +919,7 @@ pub fn run_start_window_multi(
     errmax: f64,
     itermax: usize,
 ) -> StartLog {
-    set_xca_fit_tolerance(solver, errmax);
+    set_xca_hyb_tolerance(solver, errmax);
     solver.set_t0();
     let kt = solver.kt as i64;
     let verts = get_gf_verts_multi(solver);
@@ -875,4 +1062,179 @@ where
         prog.step((tstp - from + 1) as usize, "");
     }
     (tstp_lines, obs_lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hamilton::LocalHamiltonian::SingleBand;
+    use crate::hilbert::{SectorClass, build};
+    use crate::solver::XcaSettings;
+    use crate::xca_dlr::imtime::ImTimeOps;
+    use crate::xca_dlr::sectors::FockSpace;
+    use crate::xca_dlr::{dmft::BetheDmft, testdata};
+
+    /// `Solver::Xca` of `order` for the half-filled single-band Hubbard
+    /// atom (`U`; half filling is `mu = 0` in nQIST's convention, the
+    /// level sits at `eps - mu - U / 2`) on the Bethe lattice (`t = 1`) at `beta`
+    /// with the DLR cutoff `w_max`, on `ntau` imaginary-time points, with
+    /// a staggered seed of `seed` on the Matsubara step: `(solver, hopping
+    /// per time index)`.
+    fn bethe_case(
+        order: usize,
+        beta: f64,
+        w_max: f64,
+        u: f64,
+        ntau: usize,
+        seed: f64,
+    ) -> (ImpuritySolver, Vec<f64>) {
+        let nt = 4;
+        let hs = build(1, SectorClass::SpinResolved);
+        let mut eps_up = vec![0.0; nt + 2];
+        let mut eps_do = vec![0.0; nt + 2];
+        eps_up[0] = seed;
+        eps_do[0] = -seed;
+        let ham = SingleBand {
+            mu: 0.0,
+            u: vec![u; nt + 2],
+            eps_up,
+            eps_do,
+        };
+        let mut solver =
+            ImpuritySolver::with_solver(nt, ntau, beta, 0.02, 5, Solver::Xca, order, hs, ham);
+        solver.set_xca_settings(XcaSettings {
+            w_max,
+            ..XcaSettings::DEFAULT
+        });
+        (solver, vec![1.0; nt + 2])
+    }
+
+    /// Largest entry-wise difference of two lists of scalar contour
+    /// functions on their Matsubara components.
+    fn matsubara_difference(a: &[ContourGreen], b: &[ContourGreen]) -> f64 {
+        let ntau = a[0].ntau;
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                (0..=ntau)
+                    .map(|m| (x.mat.block(m)[0] - y.mat.block(m)[0]).abs())
+                    .fold(0.0f64, f64::max)
+            })
+            .fold(0.0f64, f64::max)
+    }
+
+    fn density_difference(a: &ImpuritySolver, b: &ImpuritySolver) -> f64 {
+        a.rho[0]
+            .iter()
+            .zip(&b.rho[0])
+            .map(|(x, y)| {
+                x.raw()
+                    .iter()
+                    .zip(y.raw())
+                    .map(|(p, q)| (*p - *q).abs())
+                    .fold(0.0f64, f64::max)
+            })
+            .fold(0.0f64, f64::max)
+    }
+
+    /// The DLR-native driver and the adapter ([`run_equilibrium_multi`]
+    /// through the Matsubara step of the solver) converge to the same
+    /// DMFT solution: bath Green's functions, density matrix, and `pp_mu`.
+    #[test]
+    fn native_dmft_matches_the_adapter() {
+        for (order, bath_map, seed) in [(1, [0, 1], 0.0), (2, [0, 1], 0.0), (1, [1, 0], 0.1)] {
+            let case = bethe_case(order, 5.0, 10.0, 5.0, 250, seed);
+            let (mut native, _) = bethe_case(order, 5.0, 10.0, 5.0, 250, seed);
+            let (mut adapter, tvec) = case;
+            let (log_a, gloc_a, delta_a, delta_cc_a) =
+                run_equilibrium_multi(&mut adapter, &tvec, &bath_map, 0.5, 1e-10, 100);
+            let (log_n, gloc_n, delta_n, delta_cc_n) =
+                run_equilibrium_xca_native(&mut native, &tvec, &bath_map, 0.5, 1e-10, 100);
+            assert!(
+                log_a.converged && log_n.converged,
+                "order {order}: DMFT did not converge (adapter {}, native {})",
+                log_a.converged,
+                log_n.converged
+            );
+            let dev = matsubara_difference(&gloc_a, &gloc_n)
+                .max(matsubara_difference(&delta_a, &delta_n))
+                .max(matsubara_difference(&delta_cc_a, &delta_cc_n));
+            let (dev_mu, dev_rho) = (
+                (adapter.pp_mu - native.pp_mu).abs(),
+                density_difference(&adapter, &native),
+            );
+            eprintln!(
+                "order {order}, bath map {bath_map:?}: adapter {} iterations, native {}; max |Gloc, Delta difference| = {dev:e}, max |rho difference| = {dev_rho:e}, |pp_mu difference| = {dev_mu:e}",
+                log_a.iter_lines.len(),
+                log_n.iter_lines.len()
+            );
+            assert!(dev <= 1e-8, "order {order}: bath {dev:e}");
+            assert!(dev_rho <= 1e-8, "order {order}: rho {dev_rho:e}");
+            assert!(dev_mu <= 1e-8, "order {order}: pp_mu {dev_mu:e}");
+            if seed != 0.0 {
+                // the seeded AFM solution is ordered (the paramagnetic one is not)
+                let obs = update_exp_vals(&mut native, MATSUBARA);
+                let m = 0.5 * (obs.n_up - obs.n_dn);
+                eprintln!("AFM cross Bethe: magnetization {m:.6}");
+                assert!(m.abs() > 1e-3, "magnetization {m:e}");
+            }
+        }
+    }
+
+    /// The DLR-native driver against the DMFT driver of `xca_dlr`
+    /// (validated against TRIQS/xca on this case) on the reference inputs
+    /// of `dmft_single/beta10` (`U = 6`, `mu = 3`, `w_max = 20`) at order
+    /// 1: the converged local Green's function of channel 0 on the
+    /// imaginary-time grid.
+    #[test]
+    #[ignore = "heavy: the DLR basis of Lambda = 200"]
+    fn native_dmft_matches_the_xca_dlr_driver() {
+        let dir = testdata::dir("dmft_single", "beta10");
+        let h_loc: Vec<Complex> = testdata::read_complex(&dir, "H_loc.txt")
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let c_mats: Vec<Vec<Complex>> = (0..2)
+            .map(|a| {
+                testdata::read_real(&dir, &format!("fundamental_{a}.txt"))
+                    .iter()
+                    .flatten()
+                    .map(|&x| Complex::new(x, 0.0))
+                    .collect()
+            })
+            .collect();
+        let fock = FockSpace::new(&h_loc, &c_mats, &[0, 1]).unwrap();
+        let itops = ImTimeOps::new(10.0, 200.0, 1e-10);
+        let mut dmft = BetheDmft::new(1.0);
+        dmft.tol = 1e-10;
+        let initial = dmft.free_bath(&itops, 2);
+        let poles: Vec<f64> = itops.rf.iter().map(|&w| w / 10.0).collect();
+        let mut solver = DlrSolver::new(&itops, &fock, &h_loc, &poles, &initial, 1).unwrap();
+        let sol = dmft.run(&mut solver, 1, &initial, &mut |_| {}).unwrap();
+        // the reference driver's channel 0 on the grid of the native driver
+        let (mut native, tvec) = bethe_case(1, 10.0, 20.0, 6.0, 400, 0.0);
+        let (log, gloc, _, _) =
+            run_equilibrium_xca_native(&mut native, &tvec, &[0, 1], 0.5, 1e-10, 100);
+        assert!(log.converged);
+        let (n, r) = (2, itops.r);
+        let mut nodes = vec![Complex::ZERO; r];
+        for t in 0..r {
+            nodes[t] = sol.g_tau[(t * n + 0) * n + 0];
+        }
+        let mut coefs = vec![Complex::ZERO; r];
+        itops.vals2coefs_columns_into(&nodes, 1, &mut coefs);
+        let mut dev = 0.0f64;
+        let mut value = vec![Complex::ZERO; 1];
+        for m in 0..=400 {
+            let tau = 10.0 * m as f64 / 400.0;
+            itops.coefs2eval_columns_into(&coefs, 1, tau, &mut value);
+            dev = dev.max((value[0] - gloc[0].mat.block(m)[0]).abs());
+        }
+        eprintln!(
+            "native driver vs the xca_dlr driver ({} DMFT iterations): max |G difference| = {dev:e}",
+            sol.iterations
+        );
+        assert!(dev <= 1e-9, "{dev:e}");
+    }
 }

@@ -23,6 +23,7 @@
 use kadanoffbaym::complex::Complex;
 
 use super::backbone::Backbone;
+use super::boson::{BosonBath, vertex_block};
 use super::hyb::{COUPLING_TOL, Hybridization, flavour_classes};
 use super::imtime::ImTimeOps;
 use super::sectors::{BlockOp, FockSpace, OpBlock, Ppgf};
@@ -100,6 +101,10 @@ pub struct Evaluator<'a> {
     /// Barred annihilation operators
     /// `f_bars_refl[nu][l] = -sum_lam c_l[nu][lam] c_lam`.
     f_bars_refl: Vec<Vec<BlockOp>>,
+    /// The bosonic bath (a Holstein bath): its lines are the flavours
+    /// `n..n + lines`, one coupling class each, attached to the vertex
+    /// operator; they run forward only (every line is a channel).
+    boson: Option<BosonBath>,
     /// Largest block dimension, the row and column stride of the buffers.
     nmax: usize,
     /// Chain buffer of the right half and of the self-energy, entries
@@ -180,6 +185,7 @@ impl<'a> Evaluator<'a> {
             members,
             f_dag_bars,
             f_bars_refl,
+            boson: None,
             nmax,
             buf_t: vec![Complex::ZERO; size],
             buf_u: vec![Complex::ZERO; size],
@@ -201,11 +207,133 @@ impl<'a> Evaluator<'a> {
         self.fock
     }
 
+    /// Attach the bosonic bath: every line becomes a flavour of its own
+    /// (a coupling class of its own) attached to the vertex. The vertex
+    /// must map every block onto itself.
+    pub fn set_boson_bath(&mut self, bath: BosonBath) -> Result<(), String> {
+        let nb = self.fock.n_blocks();
+        if bath.vertex.blocks.len() != nb
+            || bath
+                .vertex
+                .blocks
+                .iter()
+                .enumerate()
+                .any(|(b, blk)| blk.as_ref().is_some_and(|blk| blk.dst != b))
+        {
+            return Err("the bosonic vertex must be block-diagonal on the Fock space".to_string());
+        }
+        let n = self.fock.n;
+        for j in 0..bath.lines.len() {
+            self.members.push(vec![n + j]);
+        }
+        self.boson = Some(bath);
+        Ok(())
+    }
+
+    /// The bosonic bath.
+    pub fn boson_bath(&self) -> Option<&BosonBath> {
+        self.boson.as_ref()
+    }
+
+    /// The bosonic line of the flavour `a`, if it is one.
+    fn boson_line(&self, a: usize) -> Option<usize> {
+        let bath = self.boson.as_ref()?;
+        (a >= self.fock.n && a < self.fock.n + bath.lines.len()).then(|| a - self.fock.n)
+    }
+
+    /// The bosonic line of the coupling class `class`, if it is one.
+    fn boson_class(&self, class: usize) -> Option<usize> {
+        let lines = self.boson.as_ref().map_or(0, |b| b.lines.len());
+        let first = self.members.len().checked_sub(lines)?;
+        (class >= first).then(|| class - first)
+    }
+
+    /// `(line, pole)` of the pole `l` of the concatenated pole list when it
+    /// is bosonic.
+    fn boson_pole(&self, l: usize) -> Option<(usize, usize)> {
+        let nf = self.hyb.poles.len();
+        l.checked_sub(nf)
+            .and_then(|l| self.boson.as_ref().map(|b| b.pole(l)))
+    }
+
+    /// The number of flavours with the bosonic lines.
+    fn n_flavours(&self) -> usize {
+        self.fock.n + self.boson.as_ref().map_or(0, |b| b.lines.len())
+    }
+
+    /// The poles of the hybridization followed by those of the bosonic lines.
+    fn all_poles(&self) -> Vec<f64> {
+        let mut poles = self.hyb.poles.clone();
+        if let Some(bath) = &self.boson {
+            poles.extend(bath.poles());
+        }
+        poles
+    }
+
+    /// Whether the interior line `i` of the backbone is consistent: a
+    /// fermionic line carries a fermionic pole, a bosonic line a pole of
+    /// its own and the forward direction (every bosonic line is a channel
+    /// of its own, there is no backward partner).
+    fn line_consistent(&self, bb: &Backbone, i: usize) -> bool {
+        let Some(orb) = bb.orb[bb.topology[i].0] else {
+            return false;
+        };
+        let l = bb.pole_inds[i - 1];
+        match (self.boson_line(orb), self.boson_pole(l)) {
+            (None, None) => true,
+            (Some(j), Some((jl, _))) => j == jl && bb.fb[i] == 1,
+            _ => false,
+        }
+    }
+
+    /// Whether the backbone has a bosonic line: the special line of the
+    /// coupling class `class` or an interior line.
+    fn has_boson(&self, bb: &Backbone, class: usize) -> bool {
+        self.boson_class(class).is_some()
+            || (1..bb.m)
+                .any(|i| bb.orb[bb.topology[i].0].is_some_and(|orb| self.boson_line(orb).is_some()))
+    }
+
+    /// `K(tau_t, sign om_l)` on the nodes of the fermionic or bosonic pole `l`.
+    fn kernel_nodes(&self, sign: i32, l: usize) -> &[f64] {
+        match self.boson_pole(l) {
+            Some((j, jl)) => {
+                self.boson.as_ref().expect("bosonic bath").lines[j].kernel_nodes(sign, jl)
+            }
+            None => self.hyb.kernel_nodes(sign, l),
+        }
+    }
+
+    /// `K(0, sign om_l)` of the fermionic or bosonic pole `l`.
+    fn kernel_zero(&self, sign: i32, l: usize) -> f64 {
+        match self.boson_pole(l) {
+            Some(_) => 1.0,
+            None => self.hyb.kernel_zero(sign, l),
+        }
+    }
+
     /// The operator at vertex `v` acting on the source block `src`. The
     /// barred operators on the upper vertices of the interior lines carry
     /// the pole index of their line.
     fn vertex_op(&self, bb: &Backbone, v: usize, src: usize) -> Result<OpBlock, String> {
         let orb = bb.orb[v].ok_or_else(|| format!("vertex {v} carries no flavour index"))?;
+        if let Some(j) = self.boson_line(orb) {
+            let bath = self.boson.as_ref().expect("bosonic flavour without a bath");
+            return if bb.bar[v] {
+                if !bb.dag[v] {
+                    return Err("a bosonic line runs forward only".to_string());
+                }
+                // the barred operator carries the pole's coefficient
+                let (_, l) = bath.pole(bb.pole_inds[bb.hyb_ind[v]] - self.hyb.poles.len());
+                vertex_block(bath, j, l, src)
+                    .ok_or_else(|| format!("the bosonic vertex has no block acting on block {src}"))
+            } else {
+                bath.vertex
+                    .block(src)
+                    .cloned()
+                    .ok_or_else(|| format!("the bosonic vertex has no block acting on block {src}"))
+            };
+        }
         let block = match (bb.bar[v], bb.dag[v]) {
             (true, true) => self.f_dag_bars[orb][bb.pole_inds[bb.hyb_ind[v]]].block(src),
             (true, false) => self.f_bars_refl[orb][bb.pole_inds[bb.hyb_ind[v]]].block(src),
@@ -218,10 +346,29 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The destination block of the operator at vertex `v` acting on the
-    /// block `src`; the barred operators share the block structure of the
-    /// unbarred ones.
+    /// block `src`. The barred operators keep the block structure of the
+    /// fundamental ones, except that they vanish where the hybridization
+    /// gives them no weight (a flavour that does not hybridize): a path
+    /// through such a block contributes nothing and is skipped.
     fn vertex_dst(&self, bb: &Backbone, v: usize, src: usize) -> Option<usize> {
         let orb = bb.orb[v]?;
+        if let Some(j) = self.boson_line(orb) {
+            let bath = self.boson.as_ref().expect("bosonic flavour without a bath");
+            return if bb.bar[v] {
+                let (_, l) = bath.pole(bb.pole_inds[bb.hyb_ind[v]] - self.hyb.poles.len());
+                vertex_block(bath, j, l, src).map(|blk| blk.dst)
+            } else {
+                bath.vertex.dst(src)
+            };
+        }
+        if bb.bar[v] {
+            let l = bb.pole_inds[bb.hyb_ind[v]];
+            return if bb.dag[v] {
+                self.f_dag_bars[orb][l].dst(src)
+            } else {
+                self.f_bars_refl[orb][l].dst(src)
+            };
+        }
         if bb.dag[v] {
             self.fock.cdag[orb].dst(src)
         } else {
@@ -232,6 +379,14 @@ impl<'a> Evaluator<'a> {
     /// The destination block of the `c^dag_a` (`dag`) or `c_a` operator
     /// of flavour `a` acting on the block `src`.
     fn flavour_dst(&self, dag: bool, a: usize, src: usize) -> Option<usize> {
+        if self.boson_line(a).is_some() {
+            return self
+                .boson
+                .as_ref()
+                .expect("bosonic flavour without a bath")
+                .vertex
+                .dst(src);
+        }
         if dag {
             self.fock.cdag[a].dst(src)
         } else {
@@ -246,8 +401,7 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         Some(
-            self.hyb
-                .kernel_nodes(sign * bb.ksign[v], bb.pole_inds[bb.hyb_ind[v]])
+            self.kernel_nodes(sign * bb.ksign[v], bb.pole_inds[bb.hyb_ind[v]])
                 .to_vec(),
         )
     }
@@ -336,7 +490,7 @@ impl<'a> Evaluator<'a> {
         for x in 0..bb.m - 1 {
             let ksign = bb.edges[e * (bb.m - 1) + x];
             if ksign != 0 {
-                let k = self.hyb.kernel_nodes(ksign, bb.pole_inds[x]).to_vec();
+                let k = self.kernel_nodes(ksign, bb.pole_inds[x]).to_vec();
                 for t in 0..r {
                     for ij in 0..d * d {
                         self.gk[t * d * d + ij] = self.gk[t * d * d + ij] * k[t];
@@ -414,6 +568,36 @@ impl<'a> Evaluator<'a> {
     /// flavours of one class: `T <- sum_{mu, kap} F^dag_mu Delta(., mu, kap) T F_kap`
     /// for a forward line and `T <- -sum_{mu, kap} F_mu Delta(beta - ., kap, mu) T F^dag_kap`
     /// for a backward one.
+    /// The operator the special line meets at its lower end (`forward`:
+    /// the annihilation `c_kap` on the block, else the creation
+    /// `c^dag_kap`): the bosonic vertex for a bosonic line.
+    fn lower_end_operator(
+        &self,
+        boson: Option<usize>,
+        forward: bool,
+        flavour: usize,
+        block: usize,
+    ) -> Result<OpBlock, String> {
+        let missing = || format!("the special line meets an empty operator block");
+        if boson.is_some() {
+            return self
+                .boson
+                .as_ref()
+                .expect("bosonic class without a bath")
+                .vertex
+                .block(block)
+                .cloned()
+                .ok_or_else(|| missing());
+        }
+        let fock = self.fock;
+        let op = if forward {
+            fock.c[flavour].block(block)
+        } else {
+            fock.cdag[flavour].block(block)
+        };
+        op.cloned().ok_or_else(|| missing())
+    }
+
     fn close_special_line(
         &mut self,
         bb: &Backbone,
@@ -429,18 +613,20 @@ impl<'a> Evaluator<'a> {
         let v = bb.topology[0].1;
         let b_mu = path[v - 1];
         let (rows_v, n1, n0, rows_out) = (dims[v], dims[1], dims[0], dims[v + 1]);
+        let boson = self.boson_class(class);
+        // D(tau_t) for a bosonic line
+        let boson_values: Option<Vec<f64>> = boson.map(|j| {
+            self.boson.as_ref().expect("bosonic bath").lines[j]
+                .values
+                .clone()
+        });
         let members: Vec<usize> = self.members[class].clone();
         // Tkaps(kap)[t, i, b] = sum_k T[t, i, k] F_kap[k, b]
         self.tkaps.clear();
         self.tkaps
             .resize(members.len() * r * rows_v * n0, Complex::ZERO);
         for (kap_i, &kap) in members.iter().enumerate() {
-            let f_kap = if forward {
-                fock.c[kap].block(b_ix)
-            } else {
-                fock.cdag[kap].block(b_ix)
-            }
-            .ok_or_else(|| format!("the special line meets an empty operator block"))?;
+            let f_kap = self.lower_end_operator(boson, forward, kap, b_ix)?;
             if f_kap.rows != n1 || f_kap.cols != n0 {
                 return Err(format!(
                     "the operator of flavour {kap} on block {b_ix} is {} x {}, expected {n1} x {n0}",
@@ -468,18 +654,25 @@ impl<'a> Evaluator<'a> {
         }
         self.tmu.resize(r * rows_v * n0, Complex::ZERO);
         let sign = if forward { 1.0 } else { -1.0 };
-        let hyb_values = if forward {
-            &self.hyb.values
-        } else {
-            &self.hyb.values_reflect
-        };
         for &mu in &members {
             self.tmu.fill(Complex::ZERO);
             for (kap_i, &kap) in members.iter().enumerate() {
-                // the backward line transposes the coefficient indices
-                let (a, b) = if forward { (mu, kap) } else { (kap, mu) };
                 for t in 0..r {
-                    let weight = sign * hyb_values[(t * n + a) * n + b];
+                    // the bosonic line: its propagator on the nodes; a
+                    // fermionic one: the coefficient (transposed for a
+                    // backward line) times Delta or Delta(beta - tau)
+                    let weight = match &boson_values {
+                        Some(values) => Complex::new(values[t], 0.0),
+                        None => {
+                            let (a, b) = if forward { (mu, kap) } else { (kap, mu) };
+                            let hyb_values = if forward {
+                                &self.hyb.values
+                            } else {
+                                &self.hyb.values_reflect
+                            };
+                            sign * hyb_values[(t * n + a) * n + b]
+                        }
+                    };
                     let (dst, src) = (t * rows_v * n0, (kap_i * r + t) * rows_v * n0);
                     for x in 0..rows_v * n0 {
                         self.tmu[dst + x] += weight * self.tkaps[src + x];
@@ -487,11 +680,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
             let f_mu = if forward {
-                fock.cdag[mu].block(b_mu)
+                self.lower_end_operator(boson, false, mu, b_mu)?
             } else {
-                fock.c[mu].block(b_mu)
-            }
-            .ok_or_else(|| format!("the special line meets an empty operator block"))?;
+                self.lower_end_operator(boson, true, mu, b_mu)?
+            };
             if f_mu.rows != rows_out || f_mu.cols != rows_v {
                 return Err(format!(
                     "the operator of flavour {mu} on block {b_mu} is {} x {}, expected {rows_out} x {rows_v}",
@@ -520,7 +712,6 @@ impl<'a> Evaluator<'a> {
             let exp = bb.prefactor_kexp[x];
             if exp != 0 {
                 prefactor *= self
-                    .hyb
                     .kernel_zero(bb.prefactor_ksign[x], bb.pole_inds[x])
                     .powi(-(exp as i32));
             }
@@ -575,6 +766,12 @@ impl<'a> Evaluator<'a> {
         if bb.fb[0] == 0 {
             sign = -sign;
         }
+        // the sign of the second order is the fermion crossing: a diagram
+        // with a bosonic line has none (the native two-line prefactor
+        // i^2 (-1) against i^2 (-1) (-1) for two fermionic lines)
+        if m == 2 && self.has_boson(bb, class) {
+            sign = -sign;
+        }
         let factor = sign * bb.prefactor_sign as f64 * self.prefactor(bb);
         let (rows, cols) = (dims[2 * m], dims[0]);
         let out = &mut sigma.blocks[b_ix];
@@ -604,12 +801,18 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), String> {
         let (m, nb) = (bb.m, self.fock.n_blocks());
         let vct0 = bb.topology[0].1;
-        let n = self.fock.n;
-        let poles = self.hyb.poles.clone();
-        for f_ix in 0..bb.n_backbones(n, poles.len()) {
-            bb.set_flat_index(f_ix, n, &poles);
+        let (n_flavours, poles) = (self.n_flavours(), self.all_poles());
+        for f_ix in 0..bb.n_backbones(n_flavours, poles.len()) {
+            bb.set_flat_index(f_ix, n_flavours, &poles);
+            if !(1..m).all(|i| self.line_consistent(bb, i)) {
+                continue;
+            }
             for b_ix in 0..nb {
                 for class in 0..self.members.len() {
+                    // a bosonic line is a channel of its own: forward only
+                    if self.boson_class(class).is_some() && bb.fb[0] != 1 {
+                        continue;
+                    }
                     // a representative flavour: all flavours of a class share one block structure
                     let rep = self.members[class][0];
                     let mut path = vec![NONE; 2 * m];
@@ -697,6 +900,9 @@ impl<'a> Evaluator<'a> {
 
     /// The self-energy of the orders `1..=max_order` accumulated.
     pub fn self_energy(&mut self, g: &Ppgf, max_order: usize) -> Result<Ppgf, String> {
+        if self.boson.is_some() && max_order > 2 {
+            return Err("bosonic lines are implemented to order 2".to_string());
+        }
         let mut sigma = Ppgf::zeros(self.fock, self.itops.r);
         for order in 1..=max_order {
             let increment = self.self_energy_order(g, order)?;
@@ -795,15 +1001,18 @@ impl<'a> Evaluator<'a> {
         ops_0: &[&BlockOp],
     ) -> Result<Vec<Complex>, String> {
         let mut bb = Backbone::new(topo, true)?;
-        let (r, n, nmax) = (self.itops.r, self.fock.n, self.nmax);
+        let (r, nmax) = (self.itops.r, self.nmax);
         let fock = self.fock;
         let nb = fock.n_blocks();
         let m = bb.m;
         let (n_tau, n_0) = (ops_tau.len(), ops_0.len());
         let mut correlator = vec![Complex::ZERO; r * n_tau * n_0];
-        let poles = self.hyb.poles.clone();
-        for f_ix in 0..bb.n_backbones(n, poles.len()) {
-            bb.set_flat_index(f_ix, n, &poles);
+        let (n_flavours, poles) = (self.n_flavours(), self.all_poles());
+        for f_ix in 0..bb.n_backbones(n_flavours, poles.len()) {
+            bb.set_flat_index(f_ix, n_flavours, &poles);
+            if !(1..m).all(|i| self.line_consistent(&bb, i)) {
+                continue;
+            }
             let vct0 = bb.topology[0].1;
             let mut right: Vec<Option<Vec<Complex>>> = vec![None; nb];
             let mut left: Vec<Option<Vec<Complex>>> = vec![None; nb];
@@ -1021,6 +1230,9 @@ impl<'a> Evaluator<'a> {
         ops_tau: &[&BlockOp],
         ops_0: &[&BlockOp],
     ) -> Result<Vec<Complex>, String> {
+        if self.boson.is_some() && max_order > 2 {
+            return Err("bosonic lines are implemented to order 2".to_string());
+        }
         let mut out = vec![Complex::ZERO; self.itops.r * ops_tau.len() * ops_0.len()];
         for order in 1..=max_order {
             let increment = self.correlator_order(g, order, ops_tau, ops_0)?;

@@ -22,7 +22,7 @@ use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6, parse_toml};
 use nqist::nca::BosonBath;
-use nqist::solver::ImpuritySolver;
+use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
 
 struct HolsteinConfig {
     nt: usize,
@@ -30,6 +30,9 @@ struct HolsteinConfig {
     beta: f64,
     h: f64,
     itermax: usize,
+    /// Solver family (`solver = "ppsc"`, the default, or `"xca"`) and its settings.
+    solver: Solver,
+    xca: XcaSettings,
     order: usize,
     errmax: f64,
     iter_rtime: usize,
@@ -52,6 +55,8 @@ impl HolsteinConfig {
             beta: f("beta")?,
             h: f("h")?,
             itermax: r.get_usize("itermax")?,
+            solver: r.get_solver("solver")?,
+            xca: XcaSettings::from_doc(r)?,
             order: r.get_usize("order")?,
             errmax: f("errmax")?,
             iter_rtime: r.get_usize("iter_rtime")?,
@@ -99,12 +104,13 @@ fn main() {
     u[0] = cfg.u0;
     let eps_up = vec![cfg.eps; cfg.nt + 2];
     let eps_do = vec![cfg.eps; cfg.nt + 2];
-    let mut solver = ImpuritySolver::new(
+    let mut solver = ImpuritySolver::with_solver(
         cfg.nt,
         cfg.ntau,
         cfg.beta,
         cfg.h,
         cfg.kt,
+        cfg.solver,
         cfg.order,
         hs,
         SingleBand {
@@ -114,6 +120,7 @@ fn main() {
             eps_do,
         },
     );
+    solver.set_xca_settings(cfg.xca);
 
     // boson bath: free phonon propagator, coupling-scaled, with the
     // bosonic backward channel (the solver counts the vertex once, so

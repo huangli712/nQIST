@@ -52,6 +52,11 @@ pub struct ImTimeOps {
     x: Vec<f64>,
 }
 
+/// Relative singular-value cutoff of the sample matrix of `ImTimeOps::fit_coefs`:
+/// directions of the basis that the samples resolve this poorly are
+/// left out of the fit.
+const FIT_RCOND: f64 = 1e-13;
+
 impl ImTimeOps {
     /// The basis for the inverse temperature `beta`, the cutoff
     /// `lambda = beta w_max` and the accuracy `eps`.
@@ -216,6 +221,30 @@ impl ImTimeOps {
         assert_eq!(vals.len(), self.r * k, "wrong number of node values");
         assert_eq!(coefs.len(), self.r * k, "wrong number of coefficients");
         self.lu.solve_columns_into(vals, coefs, k);
+    }
+
+    /// The DLR coefficients `g` with `f(tau_i) = sum_k g_k phi_k(tau_i)`
+    /// in the least-squares sense for the samples `vals[i] = f(tau_i)`:
+    /// the minimum-norm solution through the singular value
+    /// decomposition of the sample matrix `phi_k(tau_i)`
+    /// (`vals2coefs` is the special case of the node values).
+    pub fn fit_coefs(&self, taus: &[f64], vals: &[Complex]) -> Result<Vec<Complex>, String> {
+        let r = self.r;
+        if taus.len() != vals.len() {
+            return Err(format!(
+                "{} sample times for {} sample values",
+                taus.len(),
+                vals.len()
+            ));
+        }
+        if taus.len() < r {
+            return Err(format!("{} samples for {r} basis functions", taus.len()));
+        }
+        let rows: Vec<Vec<f64>> = taus.iter().map(|&t| self.basis(t)).collect();
+        let columns: Vec<Vec<f64>> = (0..r)
+            .map(|k| rows.iter().map(|row| row[k]).collect())
+            .collect();
+        Ok(super::spectral::JacobiSvd::new(columns)?.solve(vals, 1, FIT_RCOND))
     }
 
     /// The matrix-valued time-ordered convolution of two functions given
@@ -480,7 +509,9 @@ impl Lu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xca_dlr::grid::kernel;
     use crate::xca_dlr::testdata;
+    use std::f64::consts::PI;
     use std::path::Path;
 
     /// `-ln(1 + exp(-w))` without overflow.
@@ -974,6 +1005,100 @@ mod tests {
                 d_conv <= 1e-13,
                 "{case}: the time-ordered convolution differs from cppdlr by {d_conv:e}"
             );
+        }
+    }
+
+    /// `Delta(tau)` of the half-filled Bethe lattice of half-width 2,
+    /// `rho(omega) = sqrt(4 - omega^2) / (2 pi)`: Simpson's rule on
+    /// `omega = 2 cos(theta)`.
+    fn bethe_delta(beta: f64, tau: f64) -> f64 {
+        let n = 20000;
+        let h = PI / n as f64;
+        let mut s = 0.0;
+        for i in 0..=n {
+            let th = i as f64 * h;
+            let w = match i {
+                0 | 20000 => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            s += w * th.sin().powi(2) * kernel(tau / beta, 2.0 * th.cos() * beta);
+        }
+        (2.0 / PI) * s * h / 3.0
+    }
+
+    /// A bath of two levels, `Delta(tau) = 0.16 K(tau, 1.3) + 0.09 K(tau, -0.7)`.
+    fn discrete_bath(beta: f64, tau: f64) -> f64 {
+        0.16 * kernel(tau / beta, 1.3 * beta) + 0.09 * kernel(tau / beta, -0.7 * beta)
+    }
+
+    fn taus_of_grid(beta: f64, ntau: usize) -> Vec<f64> {
+        (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect()
+    }
+
+    /// Largest deviation of the fit from `exact` on a fine grid of
+    /// `2001` times, and the largest magnitude of `exact` there.
+    fn fit_error(itops: &ImTimeOps, ntau: usize, exact: impl Fn(f64) -> f64) -> (f64, f64) {
+        let taus = taus_of_grid(itops.beta, ntau);
+        let vals: Vec<Complex> = taus.iter().map(|&t| Complex::new(exact(t), 0.0)).collect();
+        let g = itops.fit_coefs(&taus, &vals).unwrap();
+        let (mut worst, mut scale) = (0.0f64, 0.0f64);
+        for i in 0..=2000 {
+            let t = itops.beta * i as f64 / 2000.0;
+            let fit = itops
+                .basis(t)
+                .iter()
+                .zip(&g)
+                .fold(Complex::ZERO, |s, (&k, &c)| s + k * c);
+            worst = worst.max((fit.re - exact(t)).abs());
+            scale = scale.max(exact(t).abs());
+        }
+        (worst, scale)
+    }
+
+    #[test]
+    fn fit_reproduces_a_function_of_the_span() {
+        let (beta, ntau) = (5.0, 128);
+        let itops = ImTimeOps::new(beta, beta * 10.0, 1e-10);
+        let mut seed = 12345u64;
+        let g: Vec<f64> = (0..itops.r)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+            })
+            .collect();
+        let exact = |t: f64| {
+            itops
+                .basis(t)
+                .iter()
+                .zip(&g)
+                .map(|(&k, &c)| k * c)
+                .sum::<f64>()
+        };
+        let (worst, scale) = fit_error(&itops, ntau, exact);
+        eprintln!("span: r = {}, worst = {worst:e} (scale {scale:e})", itops.r);
+        assert!(worst <= 1e-13, "{worst:e}");
+    }
+
+    #[test]
+    fn fit_of_sampled_hybridizations() {
+        for (beta, ntau) in [
+            (5.0, 128),
+            (5.0, 250),
+            (16.0, 250),
+            (16.0, 512),
+            (40.0, 400),
+            (40.0, 1000),
+        ] {
+            let itops = ImTimeOps::new(beta, beta * 10.0, 1e-10);
+            let (a, sa) = fit_error(&itops, ntau, |t| discrete_bath(beta, t));
+            let (b, sb) = fit_error(&itops, ntau, |t| bethe_delta(beta, t));
+            eprintln!(
+                "beta = {beta}, ntau = {ntau}: r = {}, discrete {a:e} (scale {sa:e}), Bethe {b:e} (scale {sb:e})",
+                itops.r
+            );
+            assert!(a <= 1e-9, "beta = {beta}, ntau = {ntau}: discrete {a:e}");
+            assert!(b <= 1e-9, "beta = {beta}, ntau = {ntau}: Bethe {b:e}");
         }
     }
 }

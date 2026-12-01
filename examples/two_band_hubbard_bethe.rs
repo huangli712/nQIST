@@ -2,7 +2,7 @@ use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_mu
 use nqist::hamilton::LocalHamiltonian::TwoBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6};
-use nqist::solver::ImpuritySolver;
+use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
 
 /// Two-band case configuration (mirrors the fields of the C++
 /// `two_band_hubbard_bethe.cpp` input file).
@@ -26,6 +26,9 @@ struct TwoBandConfig {
     bz0: f64,
     bz: f64,
     t_hop: f64,
+    /// Solver family (`solver = "ppsc"`, the default, or `"xca"`) and its settings.
+    solver: Solver,
+    xca: XcaSettings,
     order: usize,
 }
 
@@ -53,6 +56,8 @@ impl TwoBandConfig {
             bz0: f("bz0")?,
             bz: f("bz")?,
             t_hop: f("t")?,
+            solver: r.get_solver("solver")?,
+            xca: XcaSettings::from_doc(r)?,
             order: r.get_usize("order").unwrap_or(1),
         })
     }
@@ -77,13 +82,14 @@ fn main() {
     bz[0] = cfg.bz0;
 
     let hs = build(2, SectorClass::SpinResolved);
-    let mut solver = ImpuritySolver::new(
+    let mut solver = ImpuritySolver::with_solver(
         cfg.nt,
         cfg.ntau,
         cfg.beta,
         cfg.h,
         cfg.kt,
-        cfg.order, // 1 = NCA (the reference case), 2 = OCA
+        cfg.solver,
+        cfg.order,
         hs,
         TwoBand {
             mu: cfg.mu,
@@ -93,6 +99,7 @@ fn main() {
             bz,
         },
     );
+    solver.set_xca_settings(cfg.xca);
 
     // hopping series (constant here; the prb96 pulse example uses a
     // time-dependent one)

@@ -22,6 +22,7 @@
 
 use kadanoffbaym::complex::Complex;
 
+use super::boson::BosonBath;
 use super::evaluator::Evaluator;
 use super::imtime::ImTimeOps;
 use super::linalg::lu_solve;
@@ -255,6 +256,10 @@ pub struct Solver<'a> {
     atom: AtomicLimit,
     g0: Ppgf,
     ev: Evaluator<'a>,
+    /// The hybridization and the bosonic bath the evaluator was built with.
+    hyb_poles: Vec<f64>,
+    hyb_coeffs: Vec<Vec<Complex>>,
+    boson: Option<BosonBath>,
     /// Highest order of the skeleton expansion.
     pub max_order: usize,
     /// Convergence criterion on `max |G_new - G|`.
@@ -286,6 +291,9 @@ impl<'a> Solver<'a> {
             atom,
             g0,
             ev,
+            hyb_poles: poles.to_vec(),
+            hyb_coeffs: coeffs.to_vec(),
+            boson: None,
             max_order,
             tol: 1e-9,
             maxiter: 200,
@@ -320,8 +328,28 @@ impl<'a> Solver<'a> {
         poles: &[f64],
         coeffs: &[Vec<Complex>],
     ) -> Result<(), String> {
-        self.ev = Evaluator::new(self.itops, self.fock, poles, coeffs)?;
+        self.rebuild_evaluator(poles, coeffs)?;
         Ok(())
+    }
+
+    /// Rebuild the evaluator for the hybridization and the bosonic bath.
+    fn rebuild_evaluator(&mut self, poles: &[f64], coeffs: &[Vec<Complex>]) -> Result<(), String> {
+        let mut ev = Evaluator::new(self.itops, self.fock, poles, coeffs)?;
+        if let Some(bath) = &self.boson {
+            ev.set_boson_bath(bath.clone())?;
+        }
+        self.ev = ev;
+        self.hyb_poles = poles.to_vec();
+        self.hyb_coeffs = coeffs.to_vec();
+        Ok(())
+    }
+
+    /// Attach (or detach) the bosonic bath: its lines enter the
+    /// self-energy and the correlators up to the second order.
+    pub fn set_boson_bath(&mut self, bath: Option<BosonBath>) -> Result<(), String> {
+        self.boson = bath;
+        let (poles, coeffs) = (self.hyb_poles.clone(), self.hyb_coeffs.clone());
+        self.rebuild_evaluator(&poles, &coeffs)
     }
 
     /// Iterates the pseudo-particle self-consistency.
@@ -394,9 +422,16 @@ impl<'a> Solver<'a> {
             }
         }
         if !converged {
+            let tail: Vec<String> = history
+                .iter()
+                .rev()
+                .take(5)
+                .map(|(d, e)| format!("{d:e} (eta {e:+.9})"))
+                .collect();
             return Err(format!(
-                "the pseudo-particle self-consistency did not converge in {} iterations (max |G_new - G| = {diff:e})",
-                self.maxiter
+                "the pseudo-particle self-consistency did not converge in {} iterations (max |G_new - G| = {diff:e}; the last five: {})",
+                self.maxiter,
+                tail.join(", ")
             ));
         }
         Ok(SelfConsistent {
@@ -1001,6 +1036,80 @@ mod tests {
 
     /// The value of `key` in the `summary.txt` of a self-consistent
     /// reference.
+    /// Largest entry-wise difference of two objects on the nodes.
+    fn ppgf_difference(a: &Ppgf, b: &Ppgf) -> f64 {
+        a.blocks
+            .iter()
+            .zip(&b.blocks)
+            .map(|(x, y)| {
+                x.iter()
+                    .zip(y)
+                    .map(|(p, q)| (*p - *q).abs())
+                    .fold(0.0f64, f64::max)
+            })
+            .fold(0.0f64, f64::max)
+    }
+
+    /// A hybridization that leaves a flavour untouched (a zero row and
+    /// column of its coefficient matrices): the barred operators of that
+    /// flavour vanish, the diagrams through them contribute nothing. The
+    /// Hubbard atom with only its first flavour hybridizing is the limit
+    /// of the atom whose second flavour hybridizes by `eps` times its bath.
+    #[test]
+    fn a_flavour_without_hybridization_is_the_limit_of_a_weak_one() -> Result<(), String> {
+        let dir: PathBuf = testdata::dir("hubbard", "beta50");
+        let inp = load_inputs(&dir);
+        let fock = FockSpace::new(&inp.h_loc, &inp.c_mats, &[0, 1]).unwrap();
+        let itops = ImTimeOps::new(50.0, 1000.0, 1e-10);
+        let run = |eps: f64| {
+            let coeffs: Vec<Vec<Complex>> = inp
+                .coeffs
+                .iter()
+                .map(|c| vec![c[0], eps * c[1], eps * c[2], eps * c[3]])
+                .collect();
+            let mut solver = Solver::new(&itops, &fock, &inp.h_loc, &inp.poles, &coeffs, 2)?;
+            solver.solve()
+        };
+        let (none, weak) = (run(0.0)?, run(1e-7)?);
+        let (dev_g, dev_s) = (
+            ppgf_difference(&none.ppgf, &weak.ppgf),
+            ppgf_difference(&none.sigma, &weak.sigma),
+        );
+        eprintln!(
+            "flavour 2 hybridizing by eps = 1e-7: max |G(eps) - G(0)| = {dev_g:e}, max |Sigma(eps) - Sigma(0)| = {dev_s:e}"
+        );
+        assert!(dev_g <= 1e-6, "{dev_g:e}");
+        assert!(dev_s <= 1e-6, "{dev_s:e}");
+        Ok(())
+    }
+
+    /// Without any hybridization the self-consistent solution is the
+    /// atomic propagator: zero self-energy, no shift of the level.
+    #[test]
+    fn zero_hybridization_leaves_the_atomic_propagator() -> Result<(), String> {
+        let dir: PathBuf = testdata::dir("hubbard", "beta50");
+        let inp = load_inputs(&dir);
+        let fock = FockSpace::new(&inp.h_loc, &inp.c_mats, &[0, 1]).unwrap();
+        let itops = ImTimeOps::new(50.0, 1000.0, 1e-10);
+        let (g0, _) = atomic_ppgf(&fock, &inp.h_loc, &itops);
+        let coeffs = vec![vec![Complex::ZERO; 4]; inp.poles.len()];
+        let mut solver = Solver::new(&itops, &fock, &inp.h_loc, &inp.poles, &coeffs, 2)?;
+        let sc = solver.solve()?;
+        let zero = Ppgf::zeros(&fock, itops.r);
+        let (dev_g, dev_s) = (
+            ppgf_difference(&sc.ppgf, &g0),
+            ppgf_difference(&sc.sigma, &zero),
+        );
+        eprintln!(
+            "zero hybridization: eta = {:e}, max |G - G0| = {dev_g:e}, max |Sigma| = {dev_s:e}",
+            sc.eta
+        );
+        assert!(sc.eta.abs() <= 1e-12, "{}", sc.eta);
+        assert!(dev_g <= 1e-12, "{dev_g:e}");
+        assert!(dev_s == 0.0, "{dev_s:e}");
+        Ok(())
+    }
+
     fn summary_value(dir: &Path, key: &str) -> f64 {
         std::fs::read_to_string(dir.join("summary.txt"))
             .unwrap()

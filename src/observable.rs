@@ -84,7 +84,10 @@ pub fn update_exp_vals(solver: &ImpuritySolver, tstp: i64) -> LocalObservables {
         trace: 0.0,
     };
     assert!(
-        matches!(solver.ham, LocalHamiltonian::SingleBand { .. }) && hs.norb == 1,
+        matches!(
+            solver.ham,
+            LocalHamiltonian::SingleBand { .. } | LocalHamiltonian::Terms(_)
+        ) && hs.norb == 1,
         "update_exp_vals: only the single-band case is implemented"
     );
     for s in 0..hs.ns() {
@@ -117,7 +120,9 @@ pub fn update_exp_vals_two_band(solver: &ImpuritySolver, tstp: i64) -> TwoBandOb
     assert!(
         matches!(
             solver.ham,
-            LocalHamiltonian::TwoBand { .. } | LocalHamiltonian::TwoBandKanamori { .. }
+            LocalHamiltonian::TwoBand { .. }
+                | LocalHamiltonian::TwoBandKanamori { .. }
+                | LocalHamiltonian::Terms(_)
         ) && hs.norb == 2,
         "update_exp_vals_two_band: only the two-band case is implemented"
     );
@@ -210,7 +215,9 @@ pub fn update_exp_vals_three_band(solver: &ImpuritySolver, tstp: i64) -> ThreeBa
     assert!(
         matches!(
             solver.ham,
-            LocalHamiltonian::ThreeBand { .. } | LocalHamiltonian::ThreeBandKanamori { .. }
+            LocalHamiltonian::ThreeBand { .. }
+                | LocalHamiltonian::ThreeBandKanamori { .. }
+                | LocalHamiltonian::Terms(_)
         ) && hs.norb == 3,
         "update_exp_vals_three_band: only the three-band case is implemented"
     );
@@ -271,7 +278,7 @@ pub fn update_exp_vals_three_band(solver: &ImpuritySolver, tstp: i64) -> ThreeBa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hamilton::LocalHamiltonian::SingleBand;
+    use crate::hamilton::LocalHamiltonian::{SingleBand, TwoBand, TwoBandKanamori};
     use crate::hilbert::{SectorClass, build};
     use crate::solver::ImpuritySolver;
     use kadanoffbaym::types::MATSUBARA;
@@ -370,5 +377,105 @@ mod tests {
             assert!((a - b).abs() < 1e-10, "{got:?} vs {want:?}");
         }
         assert!((obs.q - 1.0).abs() < 1e-12);
+    }
+
+    /// A local Hamiltonian given as terms (the Fock matrix of a fixed
+    /// model through `LocalHamiltonian::from_fock_matrix`) has the
+    /// observables of the fixed model: they read the occupation bits
+    /// and the sector blocks, not the variant of the Hamiltonian.
+    #[test]
+    fn terms_models_have_the_fixed_models_observables() {
+        let s = |z: f64| vec![z; 6];
+        let models = [
+            (
+                "single band",
+                LocalHamiltonian::SingleBand {
+                    mu: 0.1,
+                    u: s(3.0),
+                    eps_up: s(0.25),
+                    eps_do: s(-0.15),
+                },
+            ),
+            (
+                "two band",
+                LocalHamiltonian::TwoBand {
+                    mu: 0.2,
+                    u: s(2.0),
+                    j: s(0.4),
+                    delta: s(0.8),
+                    bz: s(0.3),
+                },
+            ),
+            (
+                "two band Kanamori",
+                LocalHamiltonian::TwoBandKanamori {
+                    mu: 0.2,
+                    u: s(2.0),
+                    j: s(0.4),
+                    delta: s(0.8),
+                    bz: s(0.3),
+                },
+            ),
+            (
+                "three band",
+                LocalHamiltonian::ThreeBand {
+                    mu: 0.0,
+                    u: s(4.0),
+                    j: s(0.6),
+                    delta: s(1.0),
+                    bz: s(-0.2),
+                },
+            ),
+            (
+                "three band Kanamori",
+                LocalHamiltonian::ThreeBandKanamori {
+                    mu: 0.0,
+                    u: s(4.0),
+                    j: s(0.6),
+                    delta: s(1.0),
+                    bz: s(-0.2),
+                },
+            ),
+        ];
+        for (name, ham) in models {
+            let norb = match ham {
+                SingleBand { .. } => 1,
+                TwoBand { .. } | TwoBandKanamori { .. } => 2,
+                _ => 3,
+            };
+            let hs = build(norb, SectorClass::ParticleNumber);
+            let matrix = crate::ed::hamiltonian_at(&ham, &hs, &[], &[], -1);
+            let terms = LocalHamiltonian::from_fock_matrix(&hs, matrix.raw(), 4).unwrap();
+            let observables = |ham: &LocalHamiltonian| {
+                let mut solver =
+                    ImpuritySolver::new(4, 64, 5.0, 0.02, 3, 1, hs.clone(), ham.clone());
+                solver.solve_atomic();
+                solver.pp_step(MATSUBARA, &[]);
+                match norb {
+                    1 => {
+                        let o = update_exp_vals(&solver, MATSUBARA);
+                        vec![o.n_up, o.n_dn, o.docc, o.e_int, o.trace]
+                    }
+                    2 => {
+                        let o = update_exp_vals_two_band(&solver, MATSUBARA);
+                        vec![
+                            o.q, o.e_int, o.n1, o.n2, o.m, o.p13, o.puu, o.pud, o.pdd, o.p04,
+                        ]
+                    }
+                    _ => {
+                        let o = update_exp_vals_three_band(&solver, MATSUBARA);
+                        vec![o.q, o.e_int, o.n1, o.n2, o.n3, o.m, o.d1, o.d2, o.d3]
+                    }
+                }
+            };
+            let (fixed, general) = (observables(&ham), observables(&terms));
+            let dev = fixed
+                .iter()
+                .zip(&general)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            eprintln!("{name}: max deviation {dev:e}");
+            assert!(dev <= 1e-13, "{name}: {dev:e}");
+        }
     }
 }

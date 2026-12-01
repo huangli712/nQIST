@@ -22,9 +22,24 @@ pub struct OpTerm {
     pub ops: Vec<(usize, bool)>,
 }
 
-/// Local impurity Hamiltonian, diagonal in the Fock basis except
-/// the full-Kanamori variant (off-diagonal spin-flip / pair-hopping
-/// terms). The time-dependent parameter arrays follow the PPSC
+/// One term of a general local Hamiltonian
+/// ([`LocalHamiltonian::Terms`]): `coeff[tstp + 1]` times the ordered
+/// operator product `ops`, applied right-to-left, with the mode
+/// convention of [`OpTerm`] (`(mode, true)` is a creation operator,
+/// `mode = spin * norb + orb`). The coefficients follow the PPSC time
+/// convention of the fixed models (index `tstp + 1`, length
+/// `nt + 2`) and may be complex; Hermitian conjugates must be
+/// supplied explicitly.
+#[derive(Clone, Debug)]
+pub struct Term {
+    pub coeff: Vec<Complex>,
+    pub ops: Vec<(usize, bool)>,
+}
+
+/// Local impurity Hamiltonian: the density-density models are diagonal
+/// in the Fock basis, the full-Kanamori variants add off-diagonal
+/// spin-flip / pair-hopping terms, and [`LocalHamiltonian::Terms`] is
+/// the general operator-string form. The time-dependent parameter arrays follow the PPSC
 /// convention: index `tstp + 1` (so index 0 is the
 /// equilibrium/Matsubara value, `U[0]` is `U0`), each of length
 /// `nt + 2`.
@@ -126,13 +141,165 @@ pub enum LocalHamiltonian {
         /// Magnetic field `Bz(tstp + 1)`.
         bz: Vec<f64>,
     },
+    /// General local Hamiltonian `H(t) = sum_k coeff_k(t) O_k` as a
+    /// list of operator-string terms ([`Term`]), for any `norb`, read
+    /// by every solver through [`Self::sector_block`]. A term whose
+    /// operator chain leaves a sector is an error there (the
+    /// Hamiltonian must conserve the sector quantum numbers); a term
+    /// that merely vanishes on a sector contributes nothing.
+    Terms(Vec<Term>),
 }
 
 impl LocalHamiltonian {
-    /// Dense block `H_s(tstp)` of the Hamiltonian in the Fock basis of
-    /// sector `s` (diagonal for these density-density Hamiltonians).
-    pub fn sector_block(&self, hs: &HilbertSpace, s: usize, tstp: i64) -> DenseMat {
-        assert!(s < hs.ns(), "sector_block: sector out of range");
+    /// The general operator-string form of the local Hamiltonian
+    /// ([`Self::Terms`]), checked against `hs`: all coefficient arrays
+    /// must have one length, every mode must exist, every term must
+    /// keep every sector, and the compiled Hamiltonian must be
+    /// Hermitian on every sector at every time index (within the
+    /// tolerance of the Hermitian eigensolvers, `1e-12`).
+    pub fn from_terms(hs: &HilbertSpace, terms: Vec<Term>) -> Result<LocalHamiltonian, String> {
+        let nmode = 2 * hs.norb;
+        let len = terms.first().map_or(0, |term| term.coeff.len());
+        for (k, term) in terms.iter().enumerate() {
+            if term.coeff.len() != len {
+                return Err(format!(
+                    "LocalHamiltonian::from_terms: term {k} has {} coefficients, term 0 has {len}",
+                    term.coeff.len()
+                ));
+            }
+            if let Some(mode) = term.ops.iter().map(|&(mode, _)| mode).find(|&m| m >= nmode) {
+                return Err(format!(
+                    "LocalHamiltonian::from_terms: term {k} uses mode {mode}, the Hilbert space has {nmode} modes"
+                ));
+            }
+        }
+        for s in 0..hs.ns() {
+            let dim = hs.sectors[s].dim;
+            // every term is compiled once with a unit coefficient
+            let mut compiled = Vec::with_capacity(terms.len());
+            for (k, term) in terms.iter().enumerate() {
+                let mut m = DenseMat::zeros(dim);
+                if !add_term_via_cop(&mut m, hs, s, Complex::new(1.0, 0.0), &term.ops) {
+                    return Err(format!(
+                        "LocalHamiltonian::from_terms: term {k} leaves sector {s} (the Hamiltonian must conserve the sector quantum numbers)"
+                    ));
+                }
+                compiled.push(m);
+            }
+            for i in 0..len {
+                let mut h = DenseMat::zeros(dim);
+                for (term, m) in terms.iter().zip(&compiled) {
+                    for p in 0..dim {
+                        for q in 0..dim {
+                            let v = h.get(p, q) + term.coeff[i] * m.get(p, q);
+                            h.set(p, q, v);
+                        }
+                    }
+                }
+                if !is_hermitian(&h, 1e-12) {
+                    return Err(format!(
+                        "LocalHamiltonian::from_terms: the Hamiltonian is not Hermitian on sector {s} at time index {i}"
+                    ));
+                }
+            }
+        }
+        Ok(LocalHamiltonian::Terms(terms))
+    }
+
+    /// The general operator-string form of a local Hamiltonian given
+    /// as a Hermitian Fock-basis matrix (`hs.nh() x hs.nh()`,
+    /// row-major, rows and columns indexed by the Fock states, i.e.
+    /// the occupation bit masks `bit = spin * norb + orb` of
+    /// [`crate::hilbert`]), constant in time with coefficient arrays
+    /// of length `nt + 2`. The matrix must conserve the sectors of
+    /// `hs`. Every non-zero entry `z` at `(row, col)` becomes the
+    /// terms of `z |row><col|`; the result is checked by
+    /// [`Self::from_terms`].
+    pub fn from_fock_matrix(
+        hs: &HilbertSpace,
+        h: &[Complex],
+        nt: usize,
+    ) -> Result<LocalHamiltonian, String> {
+        let dim = hs.nh();
+        if h.len() != dim * dim {
+            return Err(format!(
+                "LocalHamiltonian::from_fock_matrix: {} entries for a {dim} x {dim} matrix",
+                h.len()
+            ));
+        }
+        let nmode = 2 * hs.norb;
+        let occupied = |state: usize, b: usize| (state >> b) & 1 == 1;
+        let mut terms = Vec::new();
+        for col in 0..dim {
+            // |row><col| = (creators of row) (annihilators of col)
+            //   prod_{b not in col} (1 - n_b): the last factor makes the
+            // string vanish on every state other than col
+            let spectators: Vec<usize> = (0..nmode).filter(|&b| !occupied(col, b)).collect();
+            for row in 0..dim {
+                let z = h[row * dim + col];
+                if z == Complex::ZERO {
+                    continue;
+                }
+                // the creators are listed from the lowest bit up and the
+                // annihilators from the highest bit down: applied
+                // right-to-left, no Jordan-Wigner sign appears
+                let mut ops: Vec<(usize, bool)> = (0..nmode)
+                    .filter(|&b| occupied(row, b))
+                    .map(|b| (b, true))
+                    .collect();
+                ops.extend(
+                    (0..nmode)
+                        .rev()
+                        .filter(|&b| occupied(col, b))
+                        .map(|b| (b, false)),
+                );
+                for mask in 0..(1usize << spectators.len()) {
+                    let mut term_ops = ops.clone();
+                    for (u, &b) in spectators.iter().enumerate() {
+                        if (mask >> u) & 1 == 1 {
+                            term_ops.extend([(b, true), (b, false)]);
+                        }
+                    }
+                    let coeff = if mask.count_ones() % 2 == 0 {
+                        z
+                    } else {
+                        Complex::new(-z.re, -z.im)
+                    };
+                    terms.push(Term {
+                        coeff: vec![coeff; nt + 2],
+                        ops: term_ops,
+                    });
+                }
+            }
+        }
+        Self::from_terms(hs, terms)
+    }
+
+    /// The operator-string terms of the Hamiltonian at `tstp` as
+    /// `(coefficient, operator string)` pairs in the mode convention of
+    /// [`OpTerm`]. The five fixed models give one term per monomial of
+    /// their documented energy expressions, in the order of those
+    /// expressions; [`LocalHamiltonian::Terms`] gives its own terms. The
+    /// parameter arrays are indexed and checked as the time convention
+    /// requires (`tstp + 1`).
+    fn terms_at(&self, tstp: i64) -> Vec<(Complex, Vec<(usize, bool)>)> {
+        fn numbers(bits: &[usize]) -> Vec<(usize, bool)> {
+            bits.iter().flat_map(|&b| [(b, true), (b, false)]).collect()
+        }
+        let c = |z: f64| Complex::new(z, 0.0);
+        let one_body = |entries: &[(f64, usize)]| -> Vec<(Complex, Vec<(usize, bool)>)> {
+            entries
+                .iter()
+                .map(|&(z, b)| (c(z), numbers(&[b])))
+                .collect()
+        };
+        let pair = |z: f64, a: usize, b: usize| (c(z), numbers(&[a, b]));
+        let kanamori = |norb: usize, jt: f64| -> Vec<(Complex, Vec<(usize, bool)>)> {
+            kanamori_offdiag_terms_norb(norb, jt)
+                .into_iter()
+                .map(|term| (term.coeff, term.ops))
+                .collect()
+        };
         match self {
             LocalHamiltonian::SingleBand {
                 mu,
@@ -140,21 +307,14 @@ impl LocalHamiltonian {
                 eps_up,
                 eps_do,
             } => {
-                assert_eq!(hs.norb, 1, "SingleBand Hamiltonian needs norb = 1");
                 let i = time_index(tstp, u.len(), "U");
                 let iu = time_index(tstp, eps_up.len(), "eps_up");
                 let id = time_index(tstp, eps_do.len(), "eps_do");
-                let dim = hs.sectors[s].dim;
-                let mut h = DenseMat::zeros(dim);
-                for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
-                    let n_up = occ(psi, 0); // bit = spin*norb + orb
-                    let n_dn = occ(psi, 1);
-                    let e = u[i] * n_up * n_dn
-                        + (eps_up[iu] - mu - u[i] * 0.5) * n_up
-                        + (eps_do[id] - mu - u[i] * 0.5) * n_dn;
-                    h.set(col, col, Complex::new(e, 0.0));
-                }
-                h
+                vec![
+                    (c(u[i]), numbers(&[0, 1])),
+                    (c(eps_up[iu] - mu - u[i] * 0.5), numbers(&[0])),
+                    (c(eps_do[id] - mu - u[i] * 0.5), numbers(&[1])),
+                ]
             }
             LocalHamiltonian::TwoBand {
                 mu,
@@ -162,31 +322,54 @@ impl LocalHamiltonian {
                 j,
                 delta,
                 bz,
-            } => {
-                assert_eq!(hs.norb, 2, "TwoBand Hamiltonian needs norb = 2");
-                let iu = time_index(tstp, u.len(), "U");
-                let ij = time_index(tstp, j.len(), "J");
-                let idl = time_index(tstp, delta.len(), "delta");
-                let ib = time_index(tstp, bz.len(), "Bz");
-                twoband_diagonal_block(hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib])
             }
-            LocalHamiltonian::TwoBandKanamori {
+            | LocalHamiltonian::TwoBandKanamori {
                 mu,
                 u,
                 j,
                 delta,
                 bz,
             } => {
-                assert_eq!(hs.norb, 2, "TwoBandKanamori Hamiltonian needs norb = 2");
                 let iu = time_index(tstp, u.len(), "U");
                 let ij = time_index(tstp, j.len(), "J");
                 let idl = time_index(tstp, delta.len(), "delta");
                 let ib = time_index(tstp, bz.len(), "Bz");
-                let mut h = twoband_diagonal_block(hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib]);
-                for term in kanamori_offdiag_terms(j[ij]) {
-                    add_term_via_cop(&mut h, hs, s, &term);
+                let (ut, jt, del, bzt) = (u[iu], j[ij], delta[idl], bz[ib]);
+                let half = 0.5 * (3.0 * ut - 5.0 * jt);
+                // bits: A = 0, B = 1 per spin, up block low, dn block high
+                let mut terms = one_body(&[
+                    (bzt, 0),
+                    (-bzt, 2),
+                    (bzt, 1),
+                    (-bzt, 3),
+                    (0.5 * del, 0),
+                    (-0.5 * del, 1),
+                    (0.5 * del, 2),
+                    (-0.5 * del, 3),
+                    (-mu, 0),
+                    (-mu, 1),
+                    (-mu, 2),
+                    (-mu, 3),
+                    (-half, 0),
+                    (-half, 1),
+                    (-half, 2),
+                    (-half, 3),
+                ]);
+                let inter = ut - 2.0 * jt;
+                terms.extend([
+                    pair(ut, 0, 2),
+                    pair(ut, 1, 3),
+                    pair(inter, 0, 1),
+                    pair(inter, 0, 3),
+                    pair(inter, 2, 1),
+                    pair(inter, 2, 3),
+                    pair(-jt, 0, 1),
+                    pair(-jt, 2, 3),
+                ]);
+                if matches!(self, LocalHamiltonian::TwoBandKanamori { .. }) {
+                    terms.extend(kanamori(2, jt));
                 }
-                h
+                terms
             }
             LocalHamiltonian::ThreeBand {
                 mu,
@@ -194,36 +377,110 @@ impl LocalHamiltonian {
                 j,
                 delta,
                 bz,
-            } => {
-                assert_eq!(hs.norb, 3, "ThreeBand Hamiltonian needs norb = 3");
-                let iu = time_index(tstp, u.len(), "U");
-                let ij = time_index(tstp, j.len(), "J");
-                let idl = time_index(tstp, delta.len(), "delta");
-                let ib = time_index(tstp, bz.len(), "Bz");
-                threeband_diagonal_block(hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib])
             }
-            LocalHamiltonian::ThreeBandKanamori {
+            | LocalHamiltonian::ThreeBandKanamori {
                 mu,
                 u,
                 j,
                 delta,
                 bz,
             } => {
-                assert_eq!(
-                    hs.norb, 3,
-                    "ThreeBandKanamori Hamiltonian needs norb = 3"
-                );
                 let iu = time_index(tstp, u.len(), "U");
                 let ij = time_index(tstp, j.len(), "J");
                 let idl = time_index(tstp, delta.len(), "delta");
                 let ib = time_index(tstp, bz.len(), "Bz");
-                let mut h = threeband_diagonal_block(hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib]);
-                for term in kanamori_offdiag_terms_norb(3, j[ij]) {
-                    add_term_via_cop(&mut h, hs, s, &term);
+                let (ut, jt, del, bzt) = (u[iu], j[ij], delta[idl], bz[ib]);
+                let half = 0.5 * (5.0 * ut - 10.0 * jt);
+                // bits: up block 0..2, dn block 3..5
+                let mut terms = one_body(&[
+                    (bzt, 0),
+                    (bzt, 1),
+                    (bzt, 2),
+                    (-bzt, 3),
+                    (-bzt, 4),
+                    (-bzt, 5),
+                    (0.5 * del, 0),
+                    (0.5 * del, 3),
+                    (-0.5 * del, 1),
+                    (-0.5 * del, 4),
+                    (-0.5 * del, 2),
+                    (-0.5 * del, 5),
+                    (-mu, 0),
+                    (-mu, 1),
+                    (-mu, 2),
+                    (-mu, 3),
+                    (-mu, 4),
+                    (-mu, 5),
+                    (-half, 0),
+                    (-half, 1),
+                    (-half, 2),
+                    (-half, 3),
+                    (-half, 4),
+                    (-half, 5),
+                ]);
+                terms.extend([pair(ut, 0, 3), pair(ut, 1, 4), pair(ut, 2, 5)]);
+                let inter = ut - 2.0 * jt;
+                for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                    terms.extend([
+                        pair(inter, a, b),
+                        pair(inter, a, b + 3),
+                        pair(inter, a + 3, b),
+                        pair(inter, a + 3, b + 3),
+                    ]);
                 }
-                h
+                terms.extend([
+                    pair(-jt, 0, 1),
+                    pair(-jt, 3, 4),
+                    pair(-jt, 0, 2),
+                    pair(-jt, 3, 5),
+                    pair(-jt, 1, 2),
+                    pair(-jt, 4, 5),
+                ]);
+                if matches!(self, LocalHamiltonian::ThreeBandKanamori { .. }) {
+                    terms.extend(kanamori(3, jt));
+                }
+                terms
             }
+            LocalHamiltonian::Terms(terms) => terms
+                .iter()
+                .map(|term| {
+                    let i = time_index(tstp, term.coeff.len(), "Terms");
+                    (term.coeff[i], term.ops.clone())
+                })
+                .collect(),
         }
+    }
+
+    /// [`Self::sector_block`] through the operator-string terms
+    /// ([`Self::terms_at`]): the one evaluation path of every variant.
+    fn sector_block_via_terms(&self, hs: &HilbertSpace, s: usize, tstp: i64) -> DenseMat {
+        let dim = hs.sectors[s].dim;
+        let mut h = DenseMat::zeros(dim);
+        for (k, (coeff, ops)) in self.terms_at(tstp).into_iter().enumerate() {
+            assert!(
+                add_term_via_cop(&mut h, hs, s, coeff, &ops),
+                "sector_block: term {k} leaves sector {s} (the Hamiltonian must conserve the sector quantum numbers)"
+            );
+        }
+        h
+    }
+
+    /// Dense block `H_s(tstp)` of the Hamiltonian in the Fock basis of
+    /// sector `s`. Every variant is evaluated through its
+    /// operator-string terms ([`Self::terms_at`]): the one path of
+    /// [`LocalHamiltonian`].
+    pub fn sector_block(&self, hs: &HilbertSpace, s: usize, tstp: i64) -> DenseMat {
+        assert!(s < hs.ns(), "sector_block: sector out of range");
+        let (norb, name) = match self {
+            LocalHamiltonian::SingleBand { .. } => (1, "SingleBand"),
+            LocalHamiltonian::TwoBand { .. } => (2, "TwoBand"),
+            LocalHamiltonian::TwoBandKanamori { .. } => (2, "TwoBandKanamori"),
+            LocalHamiltonian::ThreeBand { .. } => (3, "ThreeBand"),
+            LocalHamiltonian::ThreeBandKanamori { .. } => (3, "ThreeBandKanamori"),
+            LocalHamiltonian::Terms(_) => (hs.norb, "Terms"),
+        };
+        assert_eq!(hs.norb, norb, "{name} Hamiltonian needs norb = {norb}");
+        self.sector_block_via_terms(hs, s, tstp)
     }
 }
 
@@ -236,110 +493,63 @@ fn time_index(tstp: i64, len: usize, name: &str) -> usize {
     i
 }
 
-/// Occupation bit of `psi` at position `b`.
-fn occ(psi: u64, b: usize) -> f64 {
-    ((psi >> b) & 1) as f64
-}
-
-/// Density-diagonal block shared by the two-band Hamiltonian
-/// variants (verbatim fill of the former `TwoBand` branch).
-fn twoband_diagonal_block(
+/// Compile one operator-string term, `coeff` times the ordered
+/// operator product `ops` (applied right-to-left), into the
+/// sector-`s` block as a chain product of the sector c/cdag operator
+/// blocks (`HilbertSpace::ops`) - the solver-side compiler,
+/// mechanically independent of the ED-side per-state string
+/// application in `ed.rs` (Tier 0a gates the two against each
+/// other). Returns whether the operator chain stays inside the
+/// sector: an operator that vanishes on the sector contributes
+/// nothing (and violates nothing); a chain that ends in another
+/// sector contributes nothing either, but is reported.
+fn add_term_via_cop(
+    h: &mut DenseMat,
     hs: &HilbertSpace,
     s: usize,
-    mu: f64,
-    ut: f64,
-    jt: f64,
-    del: f64,
-    bzt: f64,
-) -> DenseMat {
-    let half_filling_shift = 0.5 * (3.0 * ut - 5.0 * jt);
-    let dim = hs.sectors[s].dim;
-    let mut h = DenseMat::zeros(dim);
-    for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
-        // bits: A=0, B=1 per spin; up block low, dn block high
-        let n1u = occ(psi, 0);
-        let n2u = occ(psi, 1);
-        let n1d = occ(psi, 2);
-        let n2d = occ(psi, 3);
-        let n1 = n1u + n1d;
-        let n2 = n2u + n2d;
-        let n = n1 + n2;
-        let m = n1u - n1d + n2u - n2d;
-        let e = bzt * m + 0.5 * del * (n1 - n2) - mu * n - half_filling_shift * n
-            + ut * (n1u * n1d + n2u * n2d)
-            + (ut - 2.0 * jt) * (n1 * n2)
-            - jt * (n1u * n2u + n1d * n2d);
-        h.set(col, col, Complex::new(e, 0.0));
-    }
-    h
-}
-
-/// Density-diagonal block of the three-band Kanamori Hamiltonian
-/// (blueprint `three_band_hubbard.hpp` `get_hamiltonian`). Bits:
-/// up block 0..2, dn block 3..5 (`spin * norb + orb`).
-fn threeband_diagonal_block(
-    hs: &HilbertSpace,
-    s: usize,
-    mu: f64,
-    ut: f64,
-    jt: f64,
-    del: f64,
-    bzt: f64,
-) -> DenseMat {
-    let half_filling_shift = 0.5 * (5.0 * ut - 10.0 * jt);
-    let dim = hs.sectors[s].dim;
-    let mut h = DenseMat::zeros(dim);
-    for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
-        let n1u = occ(psi, 0);
-        let n2u = occ(psi, 1);
-        let n3u = occ(psi, 2);
-        let n1d = occ(psi, 3);
-        let n2d = occ(psi, 4);
-        let n3d = occ(psi, 5);
-        let n1 = n1u + n1d;
-        let n2 = n2u + n2d;
-        let n3 = n3u + n3d;
-        let n = n1 + n2 + n3;
-        let m = n1u - n1d + n2u - n2d + n3u - n3d;
-        let e = bzt * m + 0.5 * del * (n1 - n2 - n3) - mu * n - half_filling_shift * n
-            + ut * (n1u * n1d + n2u * n2d + n3u * n3d)
-            + (ut - 2.0 * jt) * (n1 * n2 + n1 * n3 + n2 * n3)
-            - jt * (n1u * n2u + n1d * n2d + n1u * n3u + n1d * n3d + n2u * n3u + n2d * n3d);
-        h.set(col, col, Complex::new(e, 0.0));
-    }
-    h
-}
-
-/// Compile one operator-string term into the sector-`s` block as a
-/// chain product of the sector c/cdag operator blocks
-/// (`HilbertSpace::ops`) - the solver-side compiler, mechanically
-/// independent of the ED-side per-state string application in
-/// `ed.rs` (Tier 0a gates the two against each other). Terms whose
-/// chain leaves the sector contribute nothing.
-fn add_term_via_cop(h: &mut DenseMat, hs: &HilbertSpace, s: usize, term: &OpTerm) {
+    coeff: Complex,
+    ops: &[(usize, bool)],
+) -> bool {
     let dim = hs.sectors[s].dim;
     let mut m = DenseMat::zeros(dim);
     for i in 0..dim {
         m.set(i, i, Complex::new(1.0, 0.0));
     }
     let mut cur = s;
-    for &(mode, cre) in term.ops.iter().rev() {
+    for &(mode, cre) in ops.iter().rev() {
         let orb = mode % hs.norb;
         let spin = mode / hs.norb;
         let Some((tsec, blk)) = hs.ops[hs.flavor(orb, spin, cre)].block(cur) else {
-            return;
+            return true;
         };
         m = blk.mat_mul(&m);
         cur = *tsec;
     }
-    if cur == s {
-        for i in 0..dim {
-            for j in 0..dim {
-                let v = h.get(i, j) + term.coeff * m.get(i, j);
-                h.set(i, j, v);
+    if cur != s {
+        return false;
+    }
+    for i in 0..dim {
+        for j in 0..dim {
+            let v = h.get(i, j) + coeff * m.get(i, j);
+            h.set(i, j, v);
+        }
+    }
+    true
+}
+
+/// Whether `h` equals its Hermitian conjugate entry by entry within
+/// `tol`: every pair of off-diagonal entries must differ by at most
+/// `tol` (the criterion of the Hermitian eigensolvers).
+fn is_hermitian(h: &DenseMat, tol: f64) -> bool {
+    let n = h.size();
+    for p in 0..n {
+        for q in 0..p {
+            if (h.get(p, q) - h.get(q, p).conj()).abs() > tol {
+                return false;
             }
         }
     }
+    true
 }
 
 /// Off-diagonal terms of the rotationally-invariant two-band
@@ -911,6 +1121,546 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `c^dag_mode c_mode` as an operator string.
+    fn number(mode: usize) -> Vec<(usize, bool)> {
+        vec![(mode, true), (mode, false)]
+    }
+
+    /// The single-band Hubbard model of the fixed variant, written in
+    /// the general operator-string form.
+    fn single_band_term_list(mu: f64, u: &[f64], eps_up: &[f64], eps_do: &[f64]) -> Vec<Term> {
+        let level = |eps: &[f64]| -> Vec<Complex> {
+            (0..u.len())
+                .map(|k| Complex::new(eps[k] - mu - 0.5 * u[k], 0.0))
+                .collect()
+        };
+        vec![
+            Term {
+                coeff: u.iter().map(|&x| Complex::new(x, 0.0)).collect(),
+                ops: [number(0), number(1)].concat(),
+            },
+            Term {
+                coeff: level(eps_up),
+                ops: number(0),
+            },
+            Term {
+                coeff: level(eps_do),
+                ops: number(1),
+            },
+        ]
+    }
+
+    #[test]
+    fn terms_match_the_single_band_variant_exactly() {
+        // time-dependent parameters with a different value on several
+        // time indices: the operator-string form must reproduce the
+        // explicit fill entry by entry
+        let mut u = series(3.0, 3);
+        u[1] = 3.5;
+        u[3] = 3.2;
+        let mut eps_up = series(0.25, 3);
+        eps_up[2] = -0.4;
+        let fixed = LocalHamiltonian::SingleBand {
+            mu: 0.1,
+            u: u.clone(),
+            eps_up: eps_up.clone(),
+            eps_do: series(-0.15, 3),
+        };
+        let general =
+            LocalHamiltonian::Terms(single_band_term_list(0.1, &u, &eps_up, &series(-0.15, 3)));
+        for class in [SectorClass::SpinResolved, SectorClass::ParticleNumber] {
+            let hs = build(1, class);
+            for s in 0..hs.ns() {
+                for tstp in -1..=3i64 {
+                    let a = fixed.sector_block(&hs, s, tstp);
+                    let b = general.sector_block(&hs, s, tstp);
+                    for i in 0..hs.sectors[s].dim {
+                        for j in 0..hs.sectors[s].dim {
+                            let (x, y) = (a.get(i, j), b.get(i, j));
+                            assert_eq!(
+                                (x.re, x.im),
+                                (y.re, y.im),
+                                "class {class:?} sector {s} ({i},{j}) tstp {tstp}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terms_complex_hopping_hand_check() {
+        // H = eps (n_up + n_dn) + t c^dag_up c_dn + t* c^dag_dn c_up in
+        // the one-particle sector (states |up> = 1, |dn> = 2):
+        // [[eps, t], [t*, eps]]
+        let eps = Complex::new(0.7, 0.0);
+        let t = Complex::new(0.3, 0.4);
+        let c = |z: Complex| vec![z; 4];
+        let ham = LocalHamiltonian::Terms(vec![
+            Term {
+                coeff: c(eps),
+                ops: number(0),
+            },
+            Term {
+                coeff: c(eps),
+                ops: number(1),
+            },
+            Term {
+                coeff: c(t),
+                ops: vec![(0, true), (1, false)],
+            },
+            Term {
+                coeff: c(t.conj()),
+                ops: vec![(1, true), (0, false)],
+            },
+        ]);
+        let hs = build(1, SectorClass::ParticleNumber);
+        let h = ham.sector_block(&hs, 1, -1);
+        assert_eq!(h.size(), 2);
+        assert_eq!(h.get(0, 0), eps);
+        assert_eq!(h.get(1, 1), eps);
+        assert_eq!(h.get(0, 1), t);
+        assert_eq!(h.get(1, 0), t.conj());
+        // the hopping has no matrix element in the empty and the doubly
+        // occupied sectors
+        let h0 = ham.sector_block(&hs, 0, -1);
+        let h2 = ham.sector_block(&hs, 2, -1);
+        assert_eq!((h0.get(0, 0), h2.get(0, 0)), (Complex::ZERO, 2.0 * eps));
+    }
+
+    #[test]
+    #[should_panic(expected = "leaves sector")]
+    fn terms_reject_a_term_that_leaves_a_spin_resolved_sector() {
+        // the spin-flip string c^dag_up c_dn changes (N_up, N_dn)
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::Terms(vec![Term {
+            coeff: vec![Complex::ONE; 4],
+            ops: vec![(0, true), (1, false)],
+        }]);
+        let _ = ham.sector_block(&hs, 1, -1);
+    }
+
+    #[test]
+    fn from_terms_accepts_the_single_band_terms() {
+        let u = series(3.0, 3);
+        for class in [SectorClass::SpinResolved, SectorClass::ParticleNumber] {
+            let hs = build(1, class);
+            let fixed = LocalHamiltonian::SingleBand {
+                mu: 0.0,
+                u: u.clone(),
+                eps_up: series(0.0, 3),
+                eps_do: series(0.0, 3),
+            };
+            let general = LocalHamiltonian::from_terms(
+                &hs,
+                single_band_term_list(0.0, &u, &series(0.0, 3), &series(0.0, 3)),
+            )
+            .expect("the single-band terms are a valid Hamiltonian");
+            for s in 0..hs.ns() {
+                let (a, b) = (
+                    fixed.sector_block(&hs, s, -1),
+                    general.sector_block(&hs, s, -1),
+                );
+                assert_eq!(a.raw(), b.raw(), "class {class:?} sector {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_terms_rejects_a_non_hermitian_term_list() {
+        // a hopping term without its Hermitian conjugate
+        let hs = build(1, SectorClass::ParticleNumber);
+        let terms = vec![
+            Term {
+                coeff: vec![Complex::ONE; 4],
+                ops: number(0),
+            },
+            Term {
+                coeff: vec![Complex::ONE; 4],
+                ops: vec![(0, true), (1, false)],
+            },
+        ];
+        let err = LocalHamiltonian::from_terms(&hs, terms).unwrap_err();
+        assert!(err.contains("not Hermitian"), "{err}");
+    }
+
+    #[test]
+    fn from_terms_rejects_a_term_that_leaves_a_sector() {
+        let hs = build(1, SectorClass::SpinResolved);
+        let terms = vec![Term {
+            coeff: vec![Complex::ONE; 4],
+            ops: vec![(0, true), (1, false)],
+        }];
+        let err = LocalHamiltonian::from_terms(&hs, terms).unwrap_err();
+        assert!(err.contains("leaves sector"), "{err}");
+    }
+
+    #[test]
+    fn from_terms_rejects_malformed_terms() {
+        let hs = build(1, SectorClass::SpinResolved);
+        // coefficient arrays of different lengths
+        let terms = vec![
+            Term {
+                coeff: vec![Complex::ONE; 4],
+                ops: number(0),
+            },
+            Term {
+                coeff: vec![Complex::ONE; 3],
+                ops: number(1),
+            },
+        ];
+        let err = LocalHamiltonian::from_terms(&hs, terms).unwrap_err();
+        assert!(err.contains("coefficients"), "{err}");
+        // a mode beyond the Hilbert space (norb = 1 has modes 0 and 1)
+        let terms = vec![Term {
+            coeff: vec![Complex::ONE; 4],
+            ops: number(2),
+        }];
+        let err = LocalHamiltonian::from_terms(&hs, terms).unwrap_err();
+        assert!(err.contains("mode 2"), "{err}");
+    }
+
+    /// A deterministic pseudo-random Hermitian Fock-basis matrix that
+    /// vanishes between different sectors (the Hamiltonian must
+    /// conserve the sector quantum numbers) and is general inside them.
+    fn random_hermitian(hs: &HilbertSpace, seed: usize) -> Vec<Complex> {
+        let dim = hs.nh();
+        let mut h = vec![Complex::ZERO; dim * dim];
+        let mut state = (seed.wrapping_mul(2654435761) | 1) as u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f64 / (1u64 << 31) as f64) - 1.0
+        };
+        for col in 0..dim {
+            for row in col..dim {
+                if hs.sector_of[row] != hs.sector_of[col] {
+                    continue;
+                }
+                let z = if row == col {
+                    Complex::new(next(), 0.0)
+                } else {
+                    Complex::new(next(), next())
+                };
+                h[row * dim + col] = z;
+                h[col * dim + row] = z.conj();
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn from_fock_matrix_round_trips_through_the_sector_blocks() {
+        for (norb, class) in [
+            (1, SectorClass::ParticleNumber),
+            (1, SectorClass::SpinResolved),
+            (2, SectorClass::ParticleNumber),
+            (2, SectorClass::SpinResolved),
+        ] {
+            let hs = build(norb, class);
+            let h = random_hermitian(&hs, 7 + norb);
+            let ham = LocalHamiltonian::from_fock_matrix(&hs, &h, 3)
+                .expect("a Hermitian matrix is a valid Hamiltonian");
+            let dim = hs.nh();
+            for tstp in [-1i64, 0, 3] {
+                // the sector blocks scattered back into the full space
+                let full = crate::ed::hamiltonian_at(&ham, &hs, &[], &[], tstp);
+                for p in 0..dim {
+                    for q in 0..dim {
+                        assert_eq!(
+                            full.get(p, q),
+                            h[p * dim + q],
+                            "norb {norb} class {class:?} ({p},{q}) tstp {tstp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_fock_matrix_rejects_a_non_hermitian_matrix() {
+        let hs = build(1, SectorClass::ParticleNumber);
+        let dim = hs.nh();
+        let mut h = vec![Complex::ZERO; dim * dim];
+        // |up><dn| without its conjugate
+        h[1 * dim + 2] = Complex::ONE;
+        let err = LocalHamiltonian::from_fock_matrix(&hs, &h, 3).unwrap_err();
+        assert!(err.contains("not Hermitian"), "{err}");
+    }
+
+    /// The five fixed models with a different value on every time index.
+    fn fixed_models() -> Vec<LocalHamiltonian> {
+        let ramp =
+            |lo: f64, step: f64| -> Vec<f64> { (0..5).map(|k| lo + step * k as f64).collect() };
+        let two = |full: bool| {
+            let (u, j, delta, bz) = (
+                ramp(2.0, 0.2),
+                ramp(0.4, 0.05),
+                ramp(0.8, -0.1),
+                ramp(0.3, 0.02),
+            );
+            if full {
+                LocalHamiltonian::TwoBandKanamori {
+                    mu: 0.2,
+                    u,
+                    j,
+                    delta,
+                    bz,
+                }
+            } else {
+                LocalHamiltonian::TwoBand {
+                    mu: 0.2,
+                    u,
+                    j,
+                    delta,
+                    bz,
+                }
+            }
+        };
+        let three = |full: bool| {
+            let (u, j, delta, bz) = (
+                ramp(4.0, 0.1),
+                ramp(0.6, 0.03),
+                ramp(1.0, 0.1),
+                ramp(-0.2, 0.05),
+            );
+            if full {
+                LocalHamiltonian::ThreeBandKanamori {
+                    mu: 0.0,
+                    u,
+                    j,
+                    delta,
+                    bz,
+                }
+            } else {
+                LocalHamiltonian::ThreeBand {
+                    mu: 0.0,
+                    u,
+                    j,
+                    delta,
+                    bz,
+                }
+            }
+        };
+        vec![
+            LocalHamiltonian::SingleBand {
+                mu: 0.1,
+                u: ramp(3.0, 0.3),
+                eps_up: ramp(0.25, -0.1),
+                eps_do: ramp(-0.15, 0.05),
+            },
+            two(false),
+            two(true),
+            three(false),
+            three(true),
+        ]
+    }
+
+    #[test]
+    fn fixed_models_match_their_operator_string_terms() {
+        let mut worst = 0.0f64;
+        for (m, ham) in fixed_models().into_iter().enumerate() {
+            let norb = match m {
+                0 => 1,
+                1 | 2 => 2,
+                _ => 3,
+            };
+            for class in [SectorClass::SpinResolved, SectorClass::ParticleNumber] {
+                let hs = build(norb, class);
+                for s in 0..hs.ns() {
+                    for tstp in -1..=3i64 {
+                        let a = reference_sector_block(&ham, &hs, s, tstp);
+                        let b = ham.sector_block(&hs, s, tstp);
+                        let n = a.size();
+                        let scale = (0..n)
+                            .flat_map(|i| {
+                                let a = &a;
+                                (0..n).map(move |j| a.get(i, j).abs())
+                            })
+                            .fold(1.0, f64::max);
+                        for i in 0..n {
+                            for j in 0..n {
+                                let d = (a.get(i, j) - b.get(i, j)).abs();
+                                worst = worst.max(d / scale);
+                                assert!(
+                                    d <= 1e-13 * scale,
+                                    "reference vs sector_block: model {m} class {class:?} sector {s} ({i},{j}) tstp {tstp}: {d} (scale {scale})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("fixed models: worst |explicit - terms| / scale = {worst:e}");
+    }
+
+    /// The former explicit fills of the fixed models, kept verbatim as
+    /// the reference of the operator-string evaluation.
+    fn reference_occ(psi: u64, b: usize) -> f64 {
+        ((psi >> b) & 1) as f64
+    }
+
+    /// Density-diagonal block shared by the two-band variants.
+    fn reference_twoband_diagonal_block(
+        hs: &HilbertSpace,
+        s: usize,
+        mu: f64,
+        ut: f64,
+        jt: f64,
+        del: f64,
+        bzt: f64,
+    ) -> DenseMat {
+        let half_filling_shift = 0.5 * (3.0 * ut - 5.0 * jt);
+        let dim = hs.sectors[s].dim;
+        let mut h = DenseMat::zeros(dim);
+        for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
+            // bits: A=0, B=1 per spin; up block low, dn block high
+            let n1u = reference_occ(psi, 0);
+            let n2u = reference_occ(psi, 1);
+            let n1d = reference_occ(psi, 2);
+            let n2d = reference_occ(psi, 3);
+            let n1 = n1u + n1d;
+            let n2 = n2u + n2d;
+            let n = n1 + n2;
+            let m = n1u - n1d + n2u - n2d;
+            let e = bzt * m + 0.5 * del * (n1 - n2) - mu * n - half_filling_shift * n
+                + ut * (n1u * n1d + n2u * n2d)
+                + (ut - 2.0 * jt) * (n1 * n2)
+                - jt * (n1u * n2u + n1d * n2d);
+            h.set(col, col, Complex::new(e, 0.0));
+        }
+        h
+    }
+
+    /// Density-diagonal block shared by the three-band variants.
+    fn reference_threeband_diagonal_block(
+        hs: &HilbertSpace,
+        s: usize,
+        mu: f64,
+        ut: f64,
+        jt: f64,
+        del: f64,
+        bzt: f64,
+    ) -> DenseMat {
+        let half_filling_shift = 0.5 * (5.0 * ut - 10.0 * jt);
+        let dim = hs.sectors[s].dim;
+        let mut h = DenseMat::zeros(dim);
+        for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
+            let n1u = reference_occ(psi, 0);
+            let n2u = reference_occ(psi, 1);
+            let n3u = reference_occ(psi, 2);
+            let n1d = reference_occ(psi, 3);
+            let n2d = reference_occ(psi, 4);
+            let n3d = reference_occ(psi, 5);
+            let n1 = n1u + n1d;
+            let n2 = n2u + n2d;
+            let n3 = n3u + n3d;
+            let n = n1 + n2 + n3;
+            let m = n1u - n1d + n2u - n2d + n3u - n3d;
+            let e = bzt * m + 0.5 * del * (n1 - n2 - n3) - mu * n - half_filling_shift * n
+                + ut * (n1u * n1d + n2u * n2d + n3u * n3d)
+                + (ut - 2.0 * jt) * (n1 * n2 + n1 * n3 + n2 * n3)
+                - jt * (n1u * n2u + n1d * n2d + n1u * n3u + n1d * n3d + n2u * n3u + n2d * n3d);
+            h.set(col, col, Complex::new(e, 0.0));
+        }
+        h
+    }
+
+    /// The former explicit `sector_block` of the five fixed models.
+    fn reference_sector_block(
+        ham: &LocalHamiltonian,
+        hs: &HilbertSpace,
+        s: usize,
+        tstp: i64,
+    ) -> DenseMat {
+        use super::{
+            add_term_via_cop, kanamori_offdiag_terms, kanamori_offdiag_terms_norb, time_index,
+        };
+        match ham {
+            LocalHamiltonian::SingleBand {
+                mu,
+                u,
+                eps_up,
+                eps_do,
+            } => {
+                let i = time_index(tstp, u.len(), "U");
+                let iu = time_index(tstp, eps_up.len(), "eps_up");
+                let id = time_index(tstp, eps_do.len(), "eps_do");
+                let dim = hs.sectors[s].dim;
+                let mut h = DenseMat::zeros(dim);
+                for (col, &psi) in hs.sectors[s].states.iter().enumerate() {
+                    let n_up = reference_occ(psi, 0);
+                    let n_dn = reference_occ(psi, 1);
+                    let e = u[i] * n_up * n_dn
+                        + (eps_up[iu] - mu - u[i] * 0.5) * n_up
+                        + (eps_do[id] - mu - u[i] * 0.5) * n_dn;
+                    h.set(col, col, Complex::new(e, 0.0));
+                }
+                h
+            }
+            LocalHamiltonian::TwoBand {
+                mu,
+                u,
+                j,
+                delta,
+                bz,
+            }
+            | LocalHamiltonian::TwoBandKanamori {
+                mu,
+                u,
+                j,
+                delta,
+                bz,
+            } => {
+                let iu = time_index(tstp, u.len(), "U");
+                let ij = time_index(tstp, j.len(), "J");
+                let idl = time_index(tstp, delta.len(), "delta");
+                let ib = time_index(tstp, bz.len(), "Bz");
+                let mut h =
+                    reference_twoband_diagonal_block(hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib]);
+                if matches!(ham, LocalHamiltonian::TwoBandKanamori { .. }) {
+                    for term in kanamori_offdiag_terms(j[ij]) {
+                        add_term_via_cop(&mut h, hs, s, term.coeff, &term.ops);
+                    }
+                }
+                h
+            }
+            LocalHamiltonian::ThreeBand {
+                mu,
+                u,
+                j,
+                delta,
+                bz,
+            }
+            | LocalHamiltonian::ThreeBandKanamori {
+                mu,
+                u,
+                j,
+                delta,
+                bz,
+            } => {
+                let iu = time_index(tstp, u.len(), "U");
+                let ij = time_index(tstp, j.len(), "J");
+                let idl = time_index(tstp, delta.len(), "delta");
+                let ib = time_index(tstp, bz.len(), "Bz");
+                let mut h = reference_threeband_diagonal_block(
+                    hs, s, *mu, u[iu], j[ij], delta[idl], bz[ib],
+                );
+                if matches!(ham, LocalHamiltonian::ThreeBandKanamori { .. }) {
+                    for term in kanamori_offdiag_terms_norb(3, j[ij]) {
+                        add_term_via_cop(&mut h, hs, s, term.coeff, &term.ops);
+                    }
+                }
+                h
+            }
+            LocalHamiltonian::Terms(_) => unreachable!("the reference covers the fixed models"),
         }
     }
 }

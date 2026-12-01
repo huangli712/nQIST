@@ -1460,10 +1460,12 @@ fn ppsc_vs_xca_twoband_selection_matches() {
         println!(
             "twoband order {order}: |Ppsc-Xca| {pair:.3e}, Ppsc-ED {ep:?}, Xca-ED {ex:?}"
         );
-        // Same approximation on both routes: the pairwise spread is
-        // convolution quadrature only (measured 0.0 at order 1 and
-        // 1.6e-9 at order 2).
-        assert!(pair < 1.0e-7, "order {order}: Ppsc vs XCA {pair:.3e}");
+        // Same approximation on both routes: XCA is the DLR engine
+        // (grid-converged), so the pairwise spread is the convolution
+        // quadrature of the native kernels on the grid of NTAU points
+        // (measured 3.5e-7 at order 1 and 4.1e-7 at order 2; it falls
+        // like h^2 with the grid).
+        assert!(pair < 1.0e-6, "order {order}: Ppsc vs XCA {pair:.3e}");
         assert!(
             ep[0] < ed_budget[idx] && ep[1] < ed_budget[idx],
             "order {order} Ppsc: {ep:?}"
@@ -1523,7 +1525,8 @@ fn kanamori_dimer_order2_gf_spread_scaling() {
         println!(
             "PAIRSCALE scale {scale}: |Ppsc2-Xca2| {pair:.3e}, Ppsc2-ED {ep:.3e}, Xca2-ED {ex:.3e}, NCA-ED {en:.3e}"
         );
-        assert!(pair < 1.0e-7, "scale {scale}: |Ppsc2 - Xca2| {pair:.3e}");
+        // the spread is the quadrature of the native OCA kernels (measured 3.7e-7)
+        assert!(pair < 1.0e-6, "scale {scale}: |Ppsc2 - Xca2| {pair:.3e}");
         assert!(ep < 0.1 * en, "scale {scale}: OCA {ep:.3e} vs NCA {en:.3e}");
         oca_err.push(ep);
     }
@@ -1975,7 +1978,8 @@ fn density_dimer_order2_gf_spread() {
             }
         }
         println!("DENSITY2 scale {scale}: |Ppsc2-Xca2| {pair:.3e}, Ppsc2-ED {ep:.3e}, Xca2-ED {ex:.3e}, NCA-ED {en:.3e}");
-        assert!(pair < 1.0e-7, "|Ppsc2 - Xca2| {pair:.3e}");
+        // the spread is the quadrature of the native OCA kernels (measured 4.1e-7)
+        assert!(pair < 1.0e-6, "|Ppsc2 - Xca2| {pair:.3e}");
         assert!(ep < 0.1 * en, "order 2 {ep:.3e} vs NCA {en:.3e}");
     }
 }

@@ -38,6 +38,7 @@
 #[cfg(test)]
 mod analytic;
 pub mod backbone;
+pub mod boson;
 pub mod compress;
 pub mod dmft;
 pub mod evaluator;

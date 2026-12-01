@@ -24,13 +24,14 @@ fn main() {
     let eps_do = eps_up.clone();
 
     let hs = build(1, SectorClass::SpinResolved);
-    let mut solver = ImpuritySolver::new(
+    let mut solver = ImpuritySolver::with_solver(
         cfg.nt,
         cfg.ntau,
         cfg.beta,
         cfg.h,
         cfg.kt,
-        cfg.order as usize,
+        cfg.solver,
+        cfg.order,
         hs,
         SingleBand {
             mu: cfg.mu,
@@ -39,6 +40,7 @@ fn main() {
             eps_do,
         },
     );
+    solver.set_xca_settings(cfg.xca);
 
     // -- equilibrium (Matsubara) stage
     let (log, mut gloc, mut delta, mut delta_cc) =

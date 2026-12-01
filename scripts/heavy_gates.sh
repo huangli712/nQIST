@@ -37,12 +37,17 @@
 #   - ppsc_ref::two_band_hop_quench_oca_matches_reference         (~13 min)
 #   - ppsc_ref::three_band_bz_delta_oca_matches_reference         (~85 min)
 #   - ppsc_ref::three_band_hop_quench_oca_matches_reference       (~85 min)
+#   - ppsc_ref::three_band_xca_refined_grid_matches_native       (~1 min)
 #
-# The last six compare the native multi-band OCA solver with the C++
-# PPSC programs built with the statistics-sign patch
+# The six *_oca_matches_reference gates compare the native multi-band OCA
+# solver with the C++ PPSC programs built with the statistics-sign patch
 # (data/ppsc/ppsc_oca_gf_statistics_sign.patch) at the native
 # tolerances. Their XCA twins stay out of the tier until XCA parity
-# is settled. The four *_bz_delta_oca / *_hop_quench_oca gates cover
+# is settled. ppsc_ref::three_band_xca_refined_grid_matches_native is
+# the XCA(1) parity gate on a Matsubara grid that resolves the case
+# (Solver::Xca against the native kernel, both at ntau 256; the
+# reference grid ntau 64 carries a grid error of 3.5e-5 in the double
+# occupancies). The four *_bz_delta_oca / *_hop_quench_oca gates cover
 # the parameter points outside the symmetric base cases: static
 # Bz = 0.3 and delta = 0.5 (spin and orbital degeneracies lifted) and
 # a hopping quench t 1.0 -> 0.8 (time-dependent Bethe Weiss field).
@@ -75,6 +80,7 @@ gates=(
     "ppsc_ref|two_band_hop_quench_oca_matches_reference|13 min"
     "ppsc_ref|three_band_bz_delta_oca_matches_reference|85 min"
     "ppsc_ref|three_band_hop_quench_oca_matches_reference|85 min"
+    "ppsc_ref|three_band_xca_refined_grid_matches_native|1 min (Xca(1) vs native)"
 )
 
 log_dir="target/heavy_gates"

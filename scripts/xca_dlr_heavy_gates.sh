@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Heavy gates of the DLR-grid equilibrium XCA (src/xca_dlr): the #[ignore]
-# tests of the library that compare the highest expansion orders, the
-# normalization schemes, the Bethe DMFT solutions (with and without
-# hybridization compression) and the closed-form evaluator with TRIQS/xca
-# (data/triqs_xca, see its README).
+# Heavy gates of the DLR-grid equilibrium XCA (src/xca_dlr and its bridge
+# src/xca_bridge.rs): the #[ignore] tests of the library that compare the
+# highest expansion orders, the normalization schemes, the Bethe DMFT
+# solutions (with and without hybridization compression) and the
+# closed-form evaluator with TRIQS/xca (data/triqs_xca, see its README),
+# and the gates of the Solver::Xca bridge (docs/XCA_DLR_INTEGRATION.md).
 # They are too slow for the default `cargo test` suite and run in release
 # mode. scripts/heavy_gates.sh registers integration test targets only;
 # these library tests have their own script.
@@ -24,6 +25,9 @@
 #   - xca_dlr::dmft::tests::dmft_two_band_third_order_matches_triqs_xca    (~14 min)
 #   - xca_dlr::dmft::tests::dmft_with_compression_matches_triqs_xca                  (~4 min)
 #   - xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca  (~7 h)
+#   - xca_bridge::tests::solver_xca_two_band_matches_the_native_oca        (~4 min: the native OCA kernels on ntau = 128)
+#   - xca_bridge::tests::solver_xca_reproduces_xca_dlr_on_the_eg_metal_bath_at_order_2  (~seconds)
+#   - dmft::tests::native_dmft_matches_the_xca_dlr_driver                   (~1 s)
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
@@ -39,6 +43,9 @@ gates=(
     "xca_dlr::dmft::tests::dmft_two_band_third_order_matches_triqs_xca|14 min"
     "xca_dlr::dmft::tests::dmft_with_compression_matches_triqs_xca|4 min"
     "xca_dlr::dmft::tests::dmft_two_band_third_order_with_compression_matches_triqs_xca|7 h"
+    "xca_bridge::tests::solver_xca_two_band_matches_the_native_oca|4 min"
+    "xca_bridge::tests::solver_xca_reproduces_xca_dlr_on_the_eg_metal_bath_at_order_2|seconds"
+    "dmft::tests::native_dmft_matches_the_xca_dlr_driver|1 s"
 )
 
 log_dir="target/xca_dlr_heavy_gates"
