@@ -10,8 +10,7 @@
 //! TRIQS/xca's `BlockSparseSolver`: same equations, sign and layout
 //! conventions, benchmarked against reference data generated with it in
 //! `data/triqs_xca`. It calls no code of the native NCA/OCA kernels
-//! ([`crate::nca`], [`crate::oca`], [`crate::solver`]) or of the
-//! equidistant-grid XCA ([`crate::xca`]), and it is imaginary-time only.
+//! ([`crate::nca`], [`crate::oca`], [`crate::solver`]) and it is imaginary-time only.
 //!
 //! * [`grid`] selects the DLR frequencies and imaginary-time nodes.
 //! * [`imtime`] is the imaginary-time basis: node values, coefficients,

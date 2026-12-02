@@ -28,8 +28,8 @@ fn benchmark_solver() -> ImpuritySolver {
 }
 
 /// Same continuous-Bethe benchmark case, routed through the XCA
-/// backbone (SOE-separated skeletons; the hybridization fit is
-/// tolerance-driven, see `nqist::xca::fit_channels`).
+/// engine (`xca_dlr`; the cutoff and tolerance are the `xca_*`
+/// settings, see `nqist::solver::XcaSettings`).
 fn benchmark_solver_xca(order: usize) -> ImpuritySolver {
     let (nt, ntau, kt) = (300, 250, 5);
     let hs = build(1, SectorClass::SpinResolved);

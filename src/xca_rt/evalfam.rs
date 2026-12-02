@@ -31,7 +31,7 @@ use super::gtr;
 use super::quad::poly_integral_chain;
 use crate::hilbert::HilbertSpace;
 use crate::nca::Hybridization;
-use crate::xca::topology::connected_pairings;
+use crate::xca_dlr::topology::connected_topologies;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;
@@ -245,7 +245,7 @@ pub(crate) fn sigma_allreal_m(
         Anchor::JUpper(jj) | Anchor::JLower(jj) => *jj,
         Anchor::Tau(mm) => *mm,
     };
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         let b0 = pairs[0].1;
         for cs in ChannelIter::new(pp_ints.len(), m) {
@@ -266,7 +266,7 @@ pub(crate) fn sigma_allreal_m(
                         }
                     }
                     let msign = if m % 2 == 0 { 1.0 } else { -1.0 };
-                    out[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+                    out[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                         * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                         * val;
                     let mut idx = 0;

@@ -26,7 +26,6 @@ pub mod oca;
 pub mod progress;
 pub mod solver;
 pub mod spectral;
-pub mod xca;
 pub mod xca_bridge;
 pub mod xca_dlr;
 pub mod xca_rt;

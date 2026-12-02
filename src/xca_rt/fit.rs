@@ -4,8 +4,8 @@
 //           components (prototype-validated; see mod.rs).
 
 use super::gtr_c;
-use crate::xca::soe::{dk_roots, hankel_order, prony_annihilator};
-use crate::xca::soe::jacobi_eigh;
+use super::soe::jacobi_eigh;
+use super::soe::{dk_roots, hankel_order, prony_annihilator};
 use kadanoffbaym::complex::Complex;
 
 /// Fit of `f(t_i) ~= sum_l c_l exp(-i w_l t_i)` on a uniform real-time
@@ -413,7 +413,7 @@ impl CsoeSolver {
                 a[(ns + i) * dim + p + l] = ph.re;
             }
         }
-        let (ar, sigma, v) = crate::xca::soe::jacobi_svd(a, 2 * ns, dim);
+        let (ar, sigma, v) = super::soe::jacobi_svd(a, 2 * ns, dim);
         let smax = sigma.iter().cloned().fold(0.0f64, f64::max);
         CsoeSolver {
             p,
@@ -701,7 +701,7 @@ fn polish_csoe(
             for a in 0..p {
                 m[a * p + a] += lambda * diag[a] + 1.0e-300;
             }
-            let (eig, vec) = crate::xca::soe::jacobi_eigh(m, p);
+            let (eig, vec) = super::soe::jacobi_eigh(m, p);
             let emax = eig
                 .iter()
                 .cloned()
@@ -792,8 +792,7 @@ pub(crate) fn csoe_fit_warm(
     None
 }
 
-/// Tolerance-driven complex-exponential fit, the real-time
-/// counterpart of `xca::soe::soe_fit_tol`: the pole count is an output
+/// Tolerance-driven complex-exponential fit: the pole count is an output
 /// of the tolerance `tol` (root-mean-square error on the sample grid)
 /// rather than an input.
 ///

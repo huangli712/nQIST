@@ -29,6 +29,8 @@ const NTAU: usize = 64;
 const KT: i64 = 5;
 /// two-site bath: (v^2, eps)
 const BATH: [(f64, f64); 2] = [(0.25, 0.5), (0.16, -0.8)];
+/// Default spectral cutoff passed to the real-time SOE fits (`w_max`).
+const W_MAX_DEFAULT: f64 = 12.0;
 
 struct Fixture {
     hs: crate::hilbert::HilbertSpace,
@@ -479,14 +481,14 @@ impl Setup2b {
                 self.h,
                 self.nt,
                 np,
-                crate::xca::W_MAX_DEFAULT,
+                W_MAX_DEFAULT,
             ));
             out.push(super::fit_one_delta_rt(
                 &self.deltas_cc[ix],
                 self.h,
                 self.nt,
                 np,
-                crate::xca::W_MAX_DEFAULT,
+                W_MAX_DEFAULT,
             ));
         }
         out
@@ -1200,7 +1202,7 @@ fn eval_cut_m_matches_scalar_singleband() {
     ];
     let integ = Integrator::new(KT);
     let (n, j) = (40i64, 30i64);
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
     let mut ndis = 0usize;
     for anchor in [
@@ -1489,7 +1491,7 @@ fn tau_per_chain_audit_singleband() {
     }
     // my per-(cs, s0) values (sum over combos, decorated)
     let anchor = super::evalfam2::Anchor::Tau(mm);
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let cut0 = super::evalfam2::families(2, &anchor)
         .into_iter()
         .find(|c| (c.nl, c.ni, c.nr) == (0, 0, 2))
@@ -1511,7 +1513,7 @@ fn tau_per_chain_audit_singleband() {
                         stat *= -1.0;
                     }
                 }
-                let fac = Complex::new(stat * topos[0].parity, 0.0);
+                let fac = Complex::new(stat * topos[0].sign as f64, 0.0);
                 acc += fac
                     * super::evalfam2::eval_cut(
                         2, &cut0, &anchor, &ch, &pairs, &cs, &combo, &proj, &pp_ints, None,
@@ -1596,7 +1598,7 @@ fn tau_factor_probe_singleband() {
     let d = &diagrams[0];
     let ls1 = super::eval2::LineSep::new(d.lam1, &fit, fx.h);
     let ls2 = super::eval2::LineSep::new(d.lam2, &fit, fx.h);
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let pairs = topos[0].pairs.clone();
     let cs = [3usize, 1];
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
@@ -1812,7 +1814,7 @@ fn tau_cut_vs_stock_family_probe() {
             nr: parts[2],
         };
         let anchor = super::evalfam2::Anchor::Tau(mm);
-        let topos = crate::xca::topology::connected_pairings(2);
+        let topos = crate::xca_dlr::topology::connected_topologies(2);
         let cuts = vec![fc];
         let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
         let mut acc: Vec<kadanoffbaym::linalg::DenseMat> = (0..fx.hs.ns())
@@ -1844,7 +1846,7 @@ fn tau_cut_vs_stock_family_probe() {
                             }
                         }
                         let parity_eff = if cs.iter().all(|&c| c < pp_ints.len()) {
-                            topo.parity
+                            topo.sign as f64
                         } else {
                             1.0
                         };
@@ -1999,7 +2001,7 @@ fn tau_cut_vs_stock_family_probe() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(stat * topos[0].parity, 0.0);
+                        let fac = Complex::new(stat * topos[0].sign as f64, 0.0);
                         mine += fac
                             * super::evalfam2m::eval_cut_m(
                                 2,
@@ -2090,7 +2092,7 @@ fn tau_all_i_transcription_twoband() {
     let integ = Integrator::new(KT2);
     let dtau2 = BETA2 / fx.ntau as f64;
     let (n, mm) = (20i64, 24i64);
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let pairs = topos[0].pairs.clone();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
     let tc: usize = std::env::var("XCA_TCS")
@@ -2349,7 +2351,7 @@ fn tau_all_i_transcription_twoband() {
                 stat *= -1.0;
             }
         }
-        let fac = Complex::new(stat * topos[0].parity, 0.0);
+        let fac = Complex::new(stat * topos[0].sign as f64, 0.0);
         let vcombo = super::evalfam2m::eval_cut_m(
                 2, &fc, &anchor, &chain, &pairs, &cs_eval, &combo, &proj, &pp_ints, None,
                 &fx.pp_g, n, fx.h, BETA2, dtau2, KT2, &integ,
@@ -2845,7 +2847,7 @@ fn xca_m3_single_channel_trace() {
     let (n, j) = (80i64, 72i64);
     let t_len = h * (n - j) as f64;
     let m = 3usize;
-    for (t, topo) in crate::xca::topology::connected_pairings(m)
+    for (t, topo) in crate::xca_dlr::topology::connected_topologies(m)
         .iter()
         .enumerate()
     {
@@ -2869,7 +2871,7 @@ fn xca_m3_single_channel_trace() {
                 pseg *= pp_g[chain.sectors[v + 1]].ret.raw_block_at(1, 0)[0];
             }
             let c3 = fit.coefs[0] * fit.coefs[0] * fit.coefs[0];
-            let ana = Complex::new(-topo.parity, 0.0)
+            let ana = Complex::new(-(topo.sign as f64), 0.0)
                 * c3
                 * pop
                 * pseg
@@ -3082,7 +3084,7 @@ fn solver_rt_xca_m2_end_to_end() {
 #[test]
 fn topology_parities_match_crossing_definition() {
     for m in [2usize, 3, 4] {
-        for topo in crate::xca::topology::connected_pairings(m) {
+        for topo in crate::xca_dlr::topology::connected_topologies(m) {
             // crossings: chord pairs (a<b), (c<d) with a<c<b<d
             let pairs = &topo.pairs;
             let mut crossings = 0usize;
@@ -3099,7 +3101,7 @@ fn topology_parities_match_crossing_definition() {
             }
             let want = if crossings % 2 == 0 { 1.0 } else { -1.0 };
             assert_eq!(
-                topo.parity, want,
+                topo.sign as f64, want,
                 "m={m} pairs {pairs:?} crossings {crossings}"
             );
         }
@@ -3197,7 +3199,7 @@ fn xca_chain_matches_analytic_zero_frequency() {
         let sep = sigma_gtr_xca_m(m, &hs, &pp_ints, &fits, &pp_g, n, j, h, &integ);
         // analytic: sum over closing (topo, cs, s0) chains
         let mut analytic = vec![Complex::ZERO; hs.ns()];
-        for topo in crate::xca::topology::connected_pairings(m) {
+        for topo in crate::xca_dlr::topology::connected_topologies(m) {
             let pairs = topo.pairs.clone();
             let b0 = pairs[0].1;
             for cs in super::evalm::ChannelIter::new(pp_ints.len(), m) {
@@ -3229,7 +3231,7 @@ fn xca_chain_matches_analytic_zero_frequency() {
                         cprod *= fits[cs[li]].coefs[0];
                     }
                     let factorial = (1..=(2 * m - 2) as u32).product::<u32>() as f64;
-                    let term = Complex::new(msign * stat * topo.parity, 0.0)
+                    let term = Complex::new(msign * stat * topo.sign as f64, 0.0)
                         * Complex::new(-1.0, 0.0)
                         * cprod
                         * pop
@@ -3249,7 +3251,7 @@ fn xca_chain_matches_analytic_zero_frequency() {
         }
         if worst > 0.05 {
             // per-topology breakdown for m
-            for (t, topo) in crate::xca::topology::connected_pairings(m)
+            for (t, topo) in crate::xca_dlr::topology::connected_topologies(m)
                 .iter()
                 .enumerate()
             {
@@ -3286,7 +3288,7 @@ fn xca_chain_matches_analytic_zero_frequency() {
                             cprod *= fits[cs[li]].coefs[0];
                         }
                         let factorial = (1..=(2 * m - 2) as u32).product::<u32>() as f64;
-                        ana_t[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+                        ana_t[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                             * Complex::new(-1.0, 0.0)
                             * cprod
                             * pop
@@ -3296,7 +3298,7 @@ fn xca_chain_matches_analytic_zero_frequency() {
                 }
                 eprintln!(
                     "m={m} topo {t} (parity {}): sep0 {:+.4e} ana0 {:+.4e} | sep3 {:+.4e} ana3 {:+.4e}",
-                    topo.parity, sep_t[0].re, ana_t[0].re, sep_t[3].re, ana_t[3].re
+                    topo.sign, sep_t[0].re, ana_t[0].re, sep_t[3].re, ana_t[3].re
                 );
             }
         }
@@ -3313,7 +3315,7 @@ fn xca_m3_per_topology_diff() {
     let integ = Integrator::new(KT);
     let fits = vec![fit.clone(); pp_ints.len()];
     for (mm, jj) in [(3usize, 36i64), (2, 36)] {
-        for t in 0..crate::xca::topology::connected_pairings(mm).len() {
+        for t in 0..crate::xca_dlr::topology::connected_topologies(mm).len() {
             let sep = super::evalm::sigma_gtr_xca_m_by_topo(
                 mm, &fx.hs, &pp_ints, &fits, &fx.pp_g, 40, jj, fx.h, &integ, t,
             );
@@ -4177,7 +4179,7 @@ fn xca2_single_chain_diff() {
     let integ = Integrator::new(KT);
     let dtau = BETA / NTAU as f64;
     let proj = vec![csoe_project_all(&fx.d1, &fit, BETA, dtau, fx.h, fx.nt, NTAU); pp_ints.len()];
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let pairs = topos[0].pairs.clone();
     eprintln!("topo pairs {:?}", pairs);
     let cs = [0usize, 2];
@@ -4791,7 +4793,7 @@ fn xca2_mix_sector_sign_debug() {
     let n = 40i64;
     let integ = Integrator::new(KT);
     let dtau = BETA / NTAU as f64;
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     let pairs = topos[0].pairs.clone();
     let cut = FamCut {
         nl: 0,
@@ -4818,7 +4820,7 @@ fn xca2_mix_sector_sign_debug() {
             eprintln!(
                 "cs={cs:?} s0={s0} val {val:?} ops {:?} stat {stat} -> term {:?}",
                 chain.ops,
-                Complex::new(stat * topos[0].parity, 0.0) * val
+                Complex::new(stat * topos[0].sign as f64, 0.0) * val
             );
         }
     }
@@ -5141,11 +5143,11 @@ fn xca3_parity_cancellation_diagnostic() {
     let pp_ints = fx.pp_ints();
     let integ = Integrator::new(KT);
     let dtau = BETA / NTAU as f64;
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     let mut psum = 0.0f64;
     for (ti, topo) in topos.iter().enumerate() {
-        psum += topo.parity;
-        eprintln!("topo {ti}: pairs {:?} parity {}", topo.pairs, topo.parity);
+        psum += topo.sign as f64;
+        eprintln!("topo {ti}: pairs {:?} parity {}", topo.pairs, topo.sign);
     }
     eprintln!("SUM of m=3 parities: {psum}");
     // per-topology (0,0,4) les values at j=0, sector sums
@@ -5189,7 +5191,7 @@ fn xca3_parity_cancellation_diagnostic() {
                     }
                 }
                 for si in 0..4 {
-                    acc[si] += Complex::new(stat * topo.parity, 0.0) * val;
+                    acc[si] += Complex::new(stat * topo.sign as f64, 0.0) * val;
                 }
             }
         }
@@ -5211,7 +5213,7 @@ fn xca3_exponential_fixture_diagnostic() {
     let dtau = BETA / NTAU as f64;
     let fit = fx.fit();
     let proj = vec![csoe_project_all(&fx.d1, &fit, BETA, dtau, fx.h, fx.nt, NTAU); 4];
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     let cut = FamCut {
         nl: 0,
         ni: 0,
@@ -5253,7 +5255,7 @@ fn xca3_exponential_fixture_diagnostic() {
                         stat *= -1.0;
                     }
                 }
-                acc += Complex::new(stat * topo.parity, 0.0) * val;
+                acc += Complex::new(stat * topo.sign as f64, 0.0) * val;
             }
         }
         eprintln!("exp-fixture topo {ti}: nchains={nchains} les(0,0,4) sum {acc:?}");
@@ -5498,7 +5500,7 @@ fn solver_rt_xca_m3_smoke() {
         }
         let integ = Integrator::new(test_kt() as _);
         let dtau = beta / ntau as f64;
-        let fits = super::fit_channels_rt(&pp_ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+        let fits = super::fit_channels_rt(&pp_ints, h, nt, 2, W_MAX_DEFAULT);
         let proj: Vec<_> = (0..4)
             .map(|c| {
                 super::fit::csoe_project_all(pp_ints[c].delta, &fits[c], beta, dtau, h, nt, ntau)
@@ -6017,20 +6019,9 @@ fn rt_m3_holstein_mixed_smoke_structural() {
             use crate::xca_rt::boson_rt::{build_rt_chain_mixed, chans_with_bath};
             use crate::xca_rt::evalfam2::{Anchor, eval_cut, families};
             let bath_ref = s3.boson.as_ref().unwrap();
-            let mut fits2 = crate::xca_rt::fit_channels_rt_ext(
-                &ints,
-                s3.h,
-                s3.nt,
-                2,
-                crate::xca::W_MAX_DEFAULT,
-            );
-            let bfit = crate::xca_rt::fit_one_delta_rt(
-                &bath_ref.d0,
-                s3.h,
-                s3.nt,
-                2,
-                crate::xca::W_MAX_DEFAULT,
-            );
+            let mut fits2 =
+                crate::xca_rt::fit_channels_rt_ext(&ints, s3.h, s3.nt, 2, W_MAX_DEFAULT);
+            let bfit = crate::xca_rt::fit_one_delta_rt(&bath_ref.d0, s3.h, s3.nt, 2, W_MAX_DEFAULT);
             fits2.push(bfit.clone());
             fits2.push(bfit);
             let mut chan_deltas: Vec<&kadanoffbaym::types::ContourGreen> =
@@ -6052,7 +6043,7 @@ fn rt_m3_holstein_mixed_smoke_structural() {
                 })
                 .collect();
             let chans_b = chans_with_bath(&ints, Some(bath_ref));
-            let topos_b = crate::xca::topology::connected_pairings(3);
+            let topos_b = crate::xca_dlr::topology::connected_topologies(3);
             let anchor_b = Anchor::Tau(s3.ntau as i64);
             let cuts_b: Vec<_> = families(3, &anchor_b);
             let integ_b = Integrator::new(s3.kt as i64);
@@ -6075,7 +6066,7 @@ fn rt_m3_holstein_mixed_smoke_structural() {
                                 }
                             }
                             let outer =
-                                kadanoffbaym::complex::Complex::new(-stat * topo.parity, 0.0);
+                                kadanoffbaym::complex::Complex::new(-stat * topo.sign as f64, 0.0);
                             for cut in &cuts_b {
                                 for i0 in 0..np[c0] {
                                     for i1 in 0..np[c1] {
@@ -6253,20 +6244,9 @@ fn rt_m3_holstein_mixed_smoke_structural() {
     if std::env::var("XCA_PROBE2").is_ok() {
         use crate::xca_rt::boson_rt::{build_rt_chain_mixed, chans_with_bath};
         let bath_ref = s3h.boson.as_ref().unwrap();
-        let mut fits2 = crate::xca_rt::fit_channels_rt_ext(
-            &ints_half,
-            s3h.h,
-            s3h.nt,
-            2,
-            crate::xca::W_MAX_DEFAULT,
-        );
-        let bfit = crate::xca_rt::fit_one_delta_rt(
-            &bath_ref.d0,
-            s3h.h,
-            s3h.nt,
-            2,
-            crate::xca::W_MAX_DEFAULT,
-        );
+        let mut fits2 =
+            crate::xca_rt::fit_channels_rt_ext(&ints_half, s3h.h, s3h.nt, 2, W_MAX_DEFAULT);
+        let bfit = crate::xca_rt::fit_one_delta_rt(&bath_ref.d0, s3h.h, s3h.nt, 2, W_MAX_DEFAULT);
         fits2.push(bfit.clone());
         fits2.push(bfit);
         let mut chan_deltas: Vec<&kadanoffbaym::types::ContourGreen> =
@@ -6288,7 +6268,7 @@ fn rt_m3_holstein_mixed_smoke_structural() {
             })
             .collect();
         let chans_b = chans_with_bath(&ints_half, Some(bath_ref));
-        let topos_b = crate::xca::topology::connected_pairings(3);
+        let topos_b = crate::xca_dlr::topology::connected_topologies(3);
         let anchor_b = crate::xca_rt::evalfam2::Anchor::Tau(s3h.ntau as i64);
         let cuts_b: Vec<_> = crate::xca_rt::evalfam2::families(3, &anchor_b);
         let integ_b = Integrator::new(s3h.kt as i64);
@@ -6310,7 +6290,8 @@ fn rt_m3_holstein_mixed_smoke_structural() {
                                 stat *= -1.0;
                             }
                         }
-                        let outer = kadanoffbaym::complex::Complex::new(-stat * topo.parity, 0.0);
+                        let outer =
+                            kadanoffbaym::complex::Complex::new(-stat * topo.sign as f64, 0.0);
                         for cut in &cuts_b {
                             for i0 in 0..np[c0] {
                                 for i1 in 0..np[c1] {
@@ -6567,7 +6548,7 @@ fn xca_rt_i_cut_bisection() {
                 backward: true,
             },
         ];
-        let fits = super::fit_channels_rt(&ints, h, nt, maxp, crate::xca::W_MAX_DEFAULT);
+        let fits = super::fit_channels_rt(&ints, h, nt, maxp, W_MAX_DEFAULT);
         let proj: Vec<_> = (0..4)
             .map(|c| super::fit::csoe_project_all(ints[c].delta, &fits[c], beta, dtau, h, nt, ntau))
             .collect();
@@ -6753,7 +6734,7 @@ fn xca_rt_i_cut_bisection() {
         if label.contains("B") {
             {
                 use super::evalm::build_rt_chain;
-                let topos2 = crate::xca::topology::connected_pairings(2);
+                let topos2 = crate::xca_dlr::topology::connected_topologies(2);
                 let cs = [0usize, 2];
                 let s0 = 3usize;
                 let chain = build_rt_chain(&s2.hs, &topos2[0].pairs, &cs, &ints, s0).unwrap();
@@ -6907,7 +6888,7 @@ fn xca_rt_i_cut_bisection() {
             for d in &diagrams {
                 eprintln!("  ref: out {} sa {} sb {} sc {}", d.out, d.sa, d.sb, d.sc);
             }
-            let topos = crate::xca::topology::connected_pairings(2);
+            let topos = crate::xca_dlr::topology::connected_topologies(2);
             eprintln!("--- my closing chains (cs, s0, sectors) ---");
             for cs in super::evalm::ChannelIter::new(4, 2) {
                 for s0 in 0..4usize {
@@ -7085,7 +7066,7 @@ fn rt_m1_m2_cuts_equal_stock() {
     let hs = &s.hs;
     let pp_g = &s.pp_g;
     let cmp_at = |ints: &[Hybridization; 4], jj: i64, nn: i64| -> (f64, f64) {
-        let fits = super::fit_channels_rt_ext(ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+        let fits = super::fit_channels_rt_ext(ints, h, nt, 2, W_MAX_DEFAULT);
         let proj: Vec<_> = (0..4)
             .map(|c| super::fit::csoe_project_all(ints[c].delta, &fits[c], beta, dtau, h, nt, ntau))
             .collect();
@@ -7455,7 +7436,7 @@ fn rt_perf_profile() {
                 backward: true,
             },
         ];
-        let fits = super::fit_channels_rt(&ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+        let fits = super::fit_channels_rt(&ints, h, nt, 2, W_MAX_DEFAULT);
         let proj: Vec<super::fit::CsoeProj> = (0..ints.len())
             .map(|c| {
                 super::fit::csoe_project_all(
@@ -7675,7 +7656,7 @@ fn rt_v_scaling_orders_123() {
     let les_at = |ints: &[Hybridization; 4], m_ord: usize| -> Complex {
         match m_ord {
             1 => {
-                let fits = super::fit_channels_rt(ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+                let fits = super::fit_channels_rt(ints, h, nt, 2, W_MAX_DEFAULT);
                 let diags = crate::nca::build_sigma_diagrams(&s.hs, ints);
                 let mut buf = vec![
                     kadanoffbaym::types::PseudoGreen::new(
@@ -7694,7 +7675,7 @@ fn rt_v_scaling_orders_123() {
                 (0..4).map(|si| buf[si].less.raw_block_at(5, 10)[0]).sum()
             }
             mm => {
-                let fits = super::fit_channels_rt(ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+                let fits = super::fit_channels_rt(ints, h, nt, 2, W_MAX_DEFAULT);
                 let proj: Vec<_> = (0..4)
                     .map(|c| {
                         super::fit::csoe_project_all(
@@ -7910,7 +7891,7 @@ fn rt_grid_convergence_orders_123() {
             },
         ];
         let integ = Integrator::new(test_kt() as _);
-        let fits = super::fit_channels_rt(&ints, hh, nt, 2, crate::xca::W_MAX_DEFAULT);
+        let fits = super::fit_channels_rt(&ints, hh, nt, 2, W_MAX_DEFAULT);
         let proj: Vec<_> = (0..4)
             .map(|c| {
                 super::fit::csoe_project_all(ints[c].delta, &fits[c], beta, dtau, hh, nt, ntau)
@@ -8230,259 +8211,6 @@ fn rt_quench_m2_dual_path() {
 }
 
 #[test]
-fn rt_kms_bridge_diagnostic() {
-    // ITEM 2 CLOSED AS SUPERSEDED: the naive constant-ratio KMS form
-    // does not hold (documented below). The cross-component
-    // consistency it targeted is validated externally by
-    // rt_ed_reference_error_sequence - the G-level error sequence
-    // integrates Sigma through the Dyson step, so any les/mix vs
-    // greater inconsistency would break the monotone e(m)
-    // ITEM 2 DIAGNOSTIC (negative result, kept for the record): the
-    // naive KMS bridge - my rt mix at t=0 vs the equilibrium
-    // Matsubara Sigma with a CONSTANT ratio - does NOT hold on this
-    // state: the ratio drifts with mu even in the forward-only
-    // sector 3 (0.12i -> 0.22i -> 0.26i at m=2), in both mu
-    // reflections. Likely an n=0 contact/set_t0-initialization
-    // convention subtlety rather than a machinery error (the mix at
-    // n>0 is validated against the reference families elsewhere).
-    // No assertions - the prints document the state; the
-    // cross-component intent is covered instead by the ED reference
-    // test (the total Sigma enters the Dyson evolution).
-    use super::evalfam2::{Anchor, sigma_cuts_m};
-    use crate::hamilton::LocalHamiltonian::SingleBand;
-    use crate::solver::ImpuritySolver;
-
-    fn build_bath(
-        bath: [(f64, f64); 2],
-        nt: usize,
-        ntau: usize,
-        beta: f64,
-        h: f64,
-        contour: &Contour,
-    ) -> (ContourGreen, ContourGreen) {
-        let dtau = beta / ntau as f64;
-        let fb = |eps: f64| 1.0 / (1.0 + (beta * eps).exp());
-        let mut d1 = ContourGreen::new(contour, Sign::Fermi, Complex::ZERO);
-        let mut d1c = ContourGreen::new(contour, Sign::Fermi, Complex::ZERO);
-        for n in 0..=nt as i64 {
-            for j in 0..=n {
-                let dt = h * (n - j) as f64;
-                let (mut g, mut l) = (Complex::ZERO, Complex::ZERO);
-                for &(v2, eps) in &bath {
-                    if v2 == 0.0 {
-                        continue;
-                    }
-                    let e = (-Complex::I * eps * dt).exp();
-                    g += Complex::new(0.0, -1.0) * v2 * (1.0 - fb(eps)) * e;
-                    l += Complex::new(0.0, 1.0) * v2 * fb(eps) * e;
-                }
-                d1.ret.block_mut(d1.ret.idx(n, j))[0] = g;
-                d1.less.block_mut(d1.less.idx(j, n))[0] = l;
-                d1c.ret.block_mut(d1c.ret.idx(n, j))[0] = l;
-                d1c.less.block_mut(d1c.less.idx(j, n))[0] = g;
-            }
-            for m in 0..=(ntau as i64) {
-                let tau = dtau * m as f64;
-                let mut tv = Complex::ZERO;
-                for &(v2, eps) in &bath {
-                    if v2 == 0.0 {
-                        continue;
-                    }
-                    let e = (-Complex::I * eps * h * n as f64).exp();
-                    tv += Complex::new(0.0, 1.0)
-                        * v2
-                        * (1.0 - fb(eps))
-                        * e
-                        * Complex::new((-eps * tau).exp(), 0.0);
-                }
-                d1.lmix.raw_block_at_mut(n, m)[0] = tv;
-                d1c.lmix.raw_block_at_mut(n, m)[0] = tv.conj();
-            }
-        }
-        for i in 0..=ntau {
-            let t = dtau * i as f64;
-            let mut val = Complex::ZERO;
-            for &(v2, eps) in &bath {
-                if v2 == 0.0 {
-                    continue;
-                }
-                val += Complex::new(
-                    -v2 * ((-(beta - t) * eps).exp() / (1.0 + (-beta * eps).exp())),
-                    0.0,
-                );
-            }
-            d1.mat.block_mut(i)[0] = val;
-        }
-        for i in 0..=ntau {
-            let fwd = d1.mat.block((ntau - i) as usize)[0];
-            d1c.mat.block_mut(i)[0] = -fwd;
-        }
-        (d1, d1c)
-    }
-
-    let nt = 40usize;
-    let ntau = 64usize;
-    let beta = 5.0f64;
-    let h = 0.05f64;
-    let ham = SingleBand {
-        mu: 0.0,
-        u: vec![0.0; nt + 2],
-        eps_up: vec![-1.0; nt + 2],
-        eps_do: vec![0.0; nt + 2],
-    };
-    let mut s = ImpuritySolver::new(
-        nt,
-        ntau,
-        beta,
-        h,
-        5,
-        2,
-        build(1, SectorClass::SpinResolved),
-        ham,
-    );
-    s.solve_atomic();
-    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
-    let dtau = beta / ntau as f64;
-    let bath: [(f64, f64); 2] = [(0.25, 0.5), (0.16, -0.8)];
-    let (d1, d1c) = build_bath(bath, nt, ntau, beta, h, &contour);
-    let cua = s.hs.flavor(0, 0, false);
-    let cuc = s.hs.flavor(0, 0, true);
-    let cda = s.hs.flavor(0, 1, false);
-    let cdc = s.hs.flavor(0, 1, true);
-    let ints = [
-        Hybridization {
-            delta: &d1,
-            op_cre_fl: cuc,
-            op_ann_fl: cua,
-            fermion: true,
-            backward: false,
-        },
-        Hybridization {
-            delta: &d1c,
-            op_cre_fl: cua,
-            op_ann_fl: cuc,
-            fermion: true,
-            backward: true,
-        },
-        Hybridization {
-            delta: &d1,
-            op_cre_fl: cdc,
-            op_ann_fl: cda,
-            fermion: true,
-            backward: false,
-        },
-        Hybridization {
-            delta: &d1c,
-            op_cre_fl: cda,
-            op_ann_fl: cdc,
-            fermion: true,
-            backward: true,
-        },
-    ];
-    // Matsubara-equilibrated state (no rt propagation: the t=0 row
-    // is initialized by set_t0)
-    for _ in 0..5 {
-        s.pp_step(-1, &ints);
-    }
-    s.set_t0();
-
-    let integ = Integrator::new(test_kt() as _);
-    let rt_fits = super::fit_channels_rt(&ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
-    let proj: Vec<_> = (0..4)
-        .map(|c| super::fit::csoe_project_all(ints[c].delta, &rt_fits[c], beta, dtau, h, nt, ntau))
-        .collect();
-    // main-repo API: fit_channels and add_sigma_mat_xca take the XCA
-    // channel views built by `xca::channels`
-    let eq_channels = crate::xca::channels(&ints, None);
-    let eq_fits = crate::xca::fit_channels(
-        &eq_channels,
-        beta,
-        ntau,
-        crate::xca::MAX_POLES_DEFAULT,
-        crate::xca::W_MAX_DEFAULT,
-    );
-    let grids = crate::xca::sigma::Grids {
-        ntau,
-        dtau,
-        pp_g: &s.pp_g,
-    };
-    let mus = [ntau / 4, ntau / 2, 3 * ntau / 4];
-    for m_ord in [2usize, 3] {
-        let mut mat_buf = vec![
-            kadanoffbaym::types::PseudoGreen::new(
-                &contour,
-                kadanoffbaym::types::Sign::Fermi,
-                Complex::ZERO,
-            );
-            4
-        ];
-        crate::xca::add_sigma_mat_xca(
-            m_ord,
-            &s.hs,
-            &eq_channels,
-            &eq_fits,
-            &grids,
-            &integ,
-            &mut mat_buf,
-        );
-        // both reflection candidates
-        for (tag, refl) in [("fwd", false), ("rev", true)] {
-            let mut ratios = Vec::new();
-            for &mu in &mus {
-                let my_mix = sigma_cuts_m(
-                    m_ord,
-                    &s.hs,
-                    &ints,
-                    None,
-                    &proj,
-                    &s.pp_g,
-                    &Anchor::Tau(mu as i64),
-                    0,
-                    h,
-                    beta,
-                    dtau,
-                    5,
-                    &integ,
-                );
-                for si in 0..4 {
-                    let idx = if refl { ntau - mu } else { mu };
-                    let mref = mat_buf[si].mat.block(idx)[0];
-                    if mref.abs() > 1e-9 {
-                        ratios.push((si, mu, my_mix[si] / mref));
-                    }
-                }
-            }
-            if ratios.is_empty() {
-                continue;
-            }
-            // constant-ratio spread across (si, mu); sector 3 is the
-            // forward-channel-only sector (its chains carry no
-            // backward channels) - if its ratios alone are
-            // constant, the mismatch is a backward-channel
-            // reflection convention
-            let mean = ratios.iter().map(|&(_, _, r)| r).sum::<Complex>() / ratios.len() as f64;
-            let spread = ratios
-                .iter()
-                .map(|&(_, _, r)| (r - mean).abs())
-                .fold(0.0f64, f64::max)
-                / mean.abs().max(1e-12);
-            let s3: Vec<(usize, Complex)> = ratios
-                .iter()
-                .filter(|&&(si, _, _)| si == 3)
-                .map(|&(_, mu, r)| (mu, r))
-                .collect();
-            eprintln!(
-                "m={m_ord} {tag}: mean ratio {mean:?} spread {spread:.4} | sector-3 ratios {s3:?}",
-            );
-            if tag == "fwd" || spread < 0.15 {
-                // candidate accepted: fwd always reported; rev only
-                // if it is the tight one
-            }
-        }
-    }
-}
-
-#[test]
 fn rt_m3_les_all_i_direct_crosscheck() {
     // ITEM 1: independent dual-path validation of the all-I les
     // family. A DIRECT Langreth transcription evaluates the nested
@@ -8650,8 +8378,8 @@ fn rt_m3_les_all_i_direct_crosscheck() {
     // ---------- m=2 CALIBRATION ----------
     // direct forward: inner t1 carries {ga, line1_vt}; outer t2
     // carries {line0_tv, gc}
-    let topos2 = crate::xca::topology::connected_pairings(2);
-    let fits = super::fit_channels_rt_ext(&ints, h, nt, 2, crate::xca::W_MAX_DEFAULT);
+    let topos2 = crate::xca_dlr::topology::connected_topologies(2);
+    let fits = super::fit_channels_rt_ext(&ints, h, nt, 2, W_MAX_DEFAULT);
     for (c, f) in fits.iter().enumerate() {
         eprintln!(
             "crosscheck fit[{c}] poles {:?} resid {:.3e}",
@@ -8744,7 +8472,7 @@ fn rt_m3_les_all_i_direct_crosscheck() {
     // The mat chord couples t1<->t4; handled via the A(t2,t4)
     // intermediate arrays. Constant ratio across chains = the
     // structures agree (an independent second path).
-    let topos3 = crate::xca::topology::connected_pairings(3);
+    let topos3 = crate::xca_dlr::topology::connected_topologies(3);
     let cut4 = FamCut {
         nl: 0,
         ni: 4,
@@ -9479,7 +9207,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
     }
 
     // my mixed block-cut m=2
-    let mut fits = super::fit_channels_rt_ext(pp_ints, H, NT, 4, crate::xca::W_MAX_DEFAULT);
+    let mut fits = super::fit_channels_rt_ext(pp_ints, H, NT, 4, W_MAX_DEFAULT);
     if std::env::var("XCA_FITPROBE").is_ok() {
         for (ci, f) in fits.iter().enumerate() {
             eprintln!(
@@ -9493,14 +9221,14 @@ fn rt_m2_holstein_anchor_vs_stock() {
         H,
         NT,
         2,
-        crate::xca::W_MAX_DEFAULT,
+        W_MAX_DEFAULT,
     ));
     fits.push(super::fit_one_delta_rt(
         &bath_ref.d0_cc,
         H,
         NT,
         2,
-        crate::xca::W_MAX_DEFAULT,
+        W_MAX_DEFAULT,
     ));
     eprintln!("--- all 6 fits (poles | coefs | resid):");
     for (fi, f) in fits.iter().enumerate() {
@@ -9613,20 +9341,14 @@ fn rt_m2_holstein_anchor_vs_stock() {
         // only by the intended coupling scaling
         crate::boson::scale_boson_propagator(&mut bath_h.d0, 0.5);
         crate::boson::scale_boson_propagator(&mut bath_h.d0_cc, 0.5);
-        let mut fits_h = super::fit_channels_rt_ext(pp_ints_h, H, NT, 4, crate::xca::W_MAX_DEFAULT);
-        fits_h.push(super::fit_one_delta_rt(
-            &bath_h.d0,
-            H,
-            NT,
-            2,
-            crate::xca::W_MAX_DEFAULT,
-        ));
+        let mut fits_h = super::fit_channels_rt_ext(pp_ints_h, H, NT, 4, W_MAX_DEFAULT);
+        fits_h.push(super::fit_one_delta_rt(&bath_h.d0, H, NT, 2, W_MAX_DEFAULT));
         fits_h.push(super::fit_one_delta_rt(
             &bath_h.d0_cc,
             H,
             NT,
             2,
-            crate::xca::W_MAX_DEFAULT,
+            W_MAX_DEFAULT,
         ));
         let chans_h = crate::oca::channels_with_bath(pp_ints_h, Some(&bath_h));
         let chans_h5 = chans_with_bath(pp_ints_h, Some(&bath_h));
@@ -9644,7 +9366,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
             .collect();
         let anc5 = Anchor::JLower(0);
         let cuts5: Vec<_> = super::evalfam2::families(3, &anc5);
-        let topos5 = crate::xca::topology::connected_pairings(3);
+        let topos5 = crate::xca_dlr::topology::connected_topologies(3);
         let chans_full5 = chans_with_bath(pp_ints, Some(bath_ref));
         let eval_les_class = |cs: &[usize; 3],
                               ints: &[crate::nca::Hybridization],
@@ -9666,7 +9388,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
                         }
                     }
                     let parity_eff = if cs.iter().all(|&c| c < ints.len()) {
-                        topo.parity
+                        topo.sign as f64
                     } else {
                         1.0
                     };
@@ -9853,7 +9575,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
     {
         use super::boson_rt::{build_rt_chain_mixed, chans_with_bath};
         let chans = chans_with_bath(pp_ints, Some(bath_ref));
-        let topos = crate::xca::topology::connected_pairings(2);
+        let topos = crate::xca_dlr::topology::connected_topologies(2);
         let cut0 = super::evalfam2::families(2, &Anchor::JLower(0))
             .into_iter()
             .find(|c| c.nl == 0 && c.ni == 2 && c.nr == 0)
@@ -9933,7 +9655,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
     if std::env::var("XCA_BOSONPROBE").is_ok() {
         use super::boson_rt::{build_rt_chain_mixed, chans_with_bath};
         let chans_b = chans_with_bath(pp_ints, Some(bath_ref));
-        let topos_b = crate::xca::topology::connected_pairings(2);
+        let topos_b = crate::xca_dlr::topology::connected_topologies(2);
         for jprobe in [0i64, 5, 10] {
             let anc = Anchor::JLower(jprobe);
             let cuts_b: Vec<_> = super::evalfam2::families(2, &anc);
@@ -9990,7 +9712,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
                                     KT,
                                     &integ,
                                 );
-                                per_cut[ci] += if topos_b[0].parity < 0.0 { -v } else { v };
+                                per_cut[ci] += if topos_b[0].sign < 0 { -v } else { v };
                             }
                         }
                     }
@@ -10054,7 +9776,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
 
     // manual replication of sigma_cuts_m's s0=3 accumulation
     {
-        let topos_m = crate::xca::topology::connected_pairings(2);
+        let topos_m = crate::xca_dlr::topology::connected_topologies(2);
         let cuts_m = super::evalfam2::families(2, &Anchor::JLower(0));
         let chans_m = super::boson_rt::chans_with_bath(pp_ints, Some(bath_ref));
         let mut per_cs: std::collections::BTreeMap<Vec<usize>, Complex> = Default::default();
@@ -10104,7 +9826,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
                                         stat *= -1.0;
                                     }
                                 }
-                                let dec = msign * stat * topo.parity * raw;
+                                let dec = msign * stat * topo.sign as f64 * raw;
                                 *per_cs.entry(cs.clone()).or_insert(Complex::ZERO) += dec;
                             }
                         }
@@ -10205,7 +9927,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
         {
             let cs44: Vec<usize> = vec![4, 4];
             let chans44 = super::boson_rt::chans_with_bath(pp_ints, Some(bath_ref));
-            let topos44 = crate::xca::topology::connected_pairings(2);
+            let topos44 = crate::xca_dlr::topology::connected_topologies(2);
             if let Some(chain) =
                 super::boson_rt::build_rt_chain_mixed(&hs, &topos44[0].pairs, &cs44, &chans44, 3)
             {
@@ -10242,7 +9964,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
         {
             let cs44: Vec<usize> = vec![4, 4];
             let chans44 = super::boson_rt::chans_with_bath(pp_ints, Some(bath_ref));
-            let topos44 = crate::xca::topology::connected_pairings(2);
+            let topos44 = crate::xca_dlr::topology::connected_topologies(2);
             if let Some(chain) =
                 super::boson_rt::build_rt_chain_mixed(&hs, &topos44[0].pairs, &cs44, &chans44, 3)
             {
@@ -10349,13 +10071,13 @@ fn rt_m2_holstein_anchor_vs_stock() {
     {
         eprintln!(
             "--- d0 fit: poles {:?} coefs {:?}",
-            super::fit_one_delta_rt(&bath_ref.d0, H, NT, 2, crate::xca::W_MAX_DEFAULT).poles,
-            super::fit_one_delta_rt(&bath_ref.d0, H, NT, 2, crate::xca::W_MAX_DEFAULT).coefs
+            super::fit_one_delta_rt(&bath_ref.d0, H, NT, 2, W_MAX_DEFAULT).poles,
+            super::fit_one_delta_rt(&bath_ref.d0, H, NT, 2, W_MAX_DEFAULT).coefs
         );
         eprintln!(
             "--- d0_cc fit: poles {:?} coefs {:?}",
-            super::fit_one_delta_rt(&bath_ref.d0_cc, H, NT, 2, crate::xca::W_MAX_DEFAULT).poles,
-            super::fit_one_delta_rt(&bath_ref.d0_cc, H, NT, 2, crate::xca::W_MAX_DEFAULT).coefs
+            super::fit_one_delta_rt(&bath_ref.d0_cc, H, NT, 2, W_MAX_DEFAULT).poles,
+            super::fit_one_delta_rt(&bath_ref.d0_cc, H, NT, 2, W_MAX_DEFAULT).coefs
         );
         // the les/gtr chords carry NO boson fold: check the d0
         // projection's c_les / c_gtr reconstructions against the
@@ -10453,7 +10175,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
             }
         }
         // the full-combo sums of the boson chains
-        let topos2b = crate::xca::topology::connected_pairings(2);
+        let topos2b = crate::xca_dlr::topology::connected_topologies(2);
         let cut02b = super::evalfam2::FamCut {
             nl: 0,
             ni: 0,
@@ -10520,7 +10242,7 @@ fn rt_m2_holstein_anchor_vs_stock() {
         for t in 0..11i64 {
             s2.pp_step(t, &pp_ints);
         }
-        let topos2 = crate::xca::topology::connected_pairings(2);
+        let topos2 = crate::xca_dlr::topology::connected_topologies(2);
         let cut02 = super::evalfam2::FamCut {
             nl: 0,
             ni: 0,
@@ -12248,7 +11970,7 @@ fn xca_m2_les_mix_cuts_match_direct_rawdata() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(2);
+    let topos = crate::xca_dlr::topology::connected_topologies(2);
     // stock OCA reference (all m=2 diagrams, ret/less/lmix components)
     let channels = crate::oca::channels_with_bath(&pp_ints, None);
     let diagrams = crate::oca::build_sigma_diagrams_oca_channels(&fx.hs, &channels);
@@ -12290,7 +12012,7 @@ fn xca_m2_les_mix_cuts_match_direct_rawdata() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(stat * topo.parity, 0.0);
+                        let fac = Complex::new(stat * topo.sign as f64, 0.0);
                         let mut sep = kadanoffbaym::linalg::DenseMat::zeros_shape(
                             fx.hs.sectors[s0].dim,
                             fx.hs.sectors[s0].dim,
@@ -12469,7 +12191,7 @@ fn xca_m3_les_mix_cuts_direct_verdict() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     // representative channel subset (the full 8^3 odometer is too
     // slow for the raw-data recursion; these cover all-forward,
     // all-backward and mixed assignments across line positions)
@@ -12514,7 +12236,7 @@ fn xca_m3_les_mix_cuts_direct_verdict() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(msign * stat * topo.parity, 0.0);
+                        let fac = Complex::new(msign * stat * topo.sign as f64, 0.0);
                         let mut sep = kadanoffbaym::linalg::DenseMat::zeros_shape(
                             fx.hs.sectors[s0].dim,
                             fx.hs.sectors[s0].dim,
@@ -12672,7 +12394,7 @@ fn xca_m3_phase_discriminant() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     use super::evalfam2::Anchor;
     // (anchor, cut, topology pairs, cs, s0) diagnostic cases
     struct Case {
@@ -12866,7 +12588,7 @@ fn xca_m3_tti_crossrow() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     use super::evalfam2::Anchor;
     let cs_sets: Vec<Vec<usize>> = vec![
         vec![0, 2, 1],
@@ -12914,7 +12636,7 @@ fn xca_m3_tti_crossrow() {
                                     stat *= -1.0;
                                 }
                             }
-                            let fac = Complex::new(-stat * topo.parity, 0.0);
+                            let fac = Complex::new(-stat * topo.sign as f64, 0.0);
                             let mut sep = kadanoffbaym::linalg::DenseMat::zeros_shape(
                                 fx.hs.sectors[s0].dim,
                                 fx.hs.sectors[s0].dim,
@@ -12993,7 +12715,7 @@ fn xca_m3_tti_crossrow() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(-stat * topo.parity, 0.0);
+                        let fac = Complex::new(-stat * topo.sign as f64, 0.0);
                         let va = direct_cut_m(
                             3,
                             &cut,
@@ -13204,7 +12926,7 @@ fn xca_m3_tti_percut() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     use super::evalfam2::Anchor;
     let cs_sets: Vec<Vec<usize>> = vec![
         vec![0, 2, 1],
@@ -13245,7 +12967,7 @@ fn xca_m3_tti_percut() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(-stat * topo.parity, 0.0);
+                        let fac = Complex::new(-stat * topo.sign as f64, 0.0);
                         let nel = fx.hs.sectors[s0].dim * fx.hs.sectors[s0].dim;
                         let mut ma = vec![Complex::ZERO; nel];
                         let mut mb = vec![Complex::ZERO; nel];
@@ -13578,7 +13300,7 @@ fn xca_m3_dimer_percut_adjudication() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let fits =
-        super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, poles, crate::xca::W_MAX_DEFAULT);
+        super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, poles, W_MAX_DEFAULT);
     let proj: Vec<_> = (0..pp_ints.len())
         .map(|c| {
             super::fit::csoe_project_all(
@@ -13593,7 +13315,7 @@ fn xca_m3_dimer_percut_adjudication() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(3);
+    let topos = crate::xca_dlr::topology::connected_topologies(3);
     use super::evalfam2::Anchor;
     let configs: [(Anchor, Anchor, i64, i64); 2] = [
         (Anchor::JLower(0), Anchor::JLower(1), 1, 2),
@@ -13623,7 +13345,7 @@ fn xca_m3_dimer_percut_adjudication() {
                                 stat *= -1.0;
                             }
                         }
-                        let fac = Complex::new(-stat * topo.parity, 0.0);
+                        let fac = Complex::new(-stat * topo.sign as f64, 0.0);
                         let nel = hs.sectors[s0].dim * hs.sectors[s0].dim;
                         let mut ma = vec![Complex::ZERO; nel];
                         let mut mb = vec![Complex::ZERO; nel];
@@ -13845,7 +13567,7 @@ fn xca_m2_dimer_cuts_vs_native_oca() {
     solver.set_t0();
     let integ = Integrator::new(test_kt() as _);
     let dtau = beta / ntau as f64;
-    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, crate::xca::W_MAX_DEFAULT);
+    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, W_MAX_DEFAULT);
     let proj: Vec<_> = (0..pp_ints.len())
         .map(|c| {
             super::fit::csoe_project_all(
@@ -14179,7 +13901,7 @@ fn xca_dimer_cut_mirror_symmetry() {
     solver.set_t0();
     let integ = Integrator::new(test_kt() as _);
     let dtau = beta / ntau as f64;
-    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, crate::xca::W_MAX_DEFAULT);
+    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, W_MAX_DEFAULT);
     let proj: Vec<_> = (0..pp_ints.len())
         .map(|c| {
             super::fit::csoe_project_all(
@@ -14194,7 +13916,7 @@ fn xca_dimer_cut_mirror_symmetry() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = crate::xca::topology::connected_pairings(m);
+    let topos = crate::xca_dlr::topology::connected_topologies(m);
     // full cut value: per sector, dim*dim, summed over topologies,
     // channel sets and pole combos with the topology/channel factor
     let eval_full = |cut: &super::evalfam2::FamCut,
@@ -14218,7 +13940,7 @@ fn xca_dimer_cut_mirror_symmetry() {
                         stat *= -1.0;
                     }
                 }
-                let fac = Complex::new(-stat * topo.parity, 0.0);
+                let fac = Complex::new(-stat * topo.sign as f64, 0.0);
                 for s0 in 0..hs.ns() {
                     let Some(chain) = super::boson_rt::build_rt_chain_mixed_m(
                         &hs,
@@ -14560,7 +14282,7 @@ fn xca_split_diag() {
 #[ignore]
 fn xca_m3_les_eqtime_hermiticity_probe() {
     use super::evalfam2::{families, Anchor};
-    use crate::xca::topology::connected_pairings;
+    use crate::xca_dlr::topology::connected_topologies;
     use kadanoffbaym::types::TimeFunction;
 
     let (beta, h_rt) = (5.0f64, 0.05f64);
@@ -14728,7 +14450,7 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
-    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, crate::xca::W_MAX_DEFAULT);
+    let fits = super::fit_channels_rt_ext(&pp_ints, h_rt, nt_rt, 2, W_MAX_DEFAULT);
     let proj: Vec<_> = (0..pp_ints.len())
         .map(|c| {
             super::fit::csoe_project_all(
@@ -14743,7 +14465,7 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
         })
         .collect();
     let chans = super::boson_rt::chans_with_bath(&pp_ints, None);
-    let topos = connected_pairings(m);
+    let topos = connected_topologies(m);
     let detail = std::env::var_os("NQIST_EQT_DETAIL").is_some();
     let mut prev: Option<Vec<Vec<Complex>>> = None;
     let mut prev_lag: Vec<Option<Vec<Vec<Complex>>>> = vec![None; 7];
@@ -14812,7 +14534,7 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
                             }
                         }
                         let fac = Complex::new(
-                            if m % 2 == 0 { stat } else { -stat } * topo.parity,
+                            if m % 2 == 0 { stat } else { -stat } * topo.sign as f64,
                             0.0,
                         );
                         let dim = hs.sectors[s0].dim;
@@ -15027,7 +14749,7 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
                                     }
                                 }
                                 let fac = Complex::new(
-                                    if m % 2 == 0 { stat } else { -stat } * topo.parity,
+                                    if m % 2 == 0 { stat } else { -stat } * topo.sign as f64,
                                     0.0,
                                 );
                                 let dim = hs.sectors[s0].dim;
@@ -15149,7 +14871,7 @@ fn xca_m3_les_eqtime_hermiticity_probe() {
                                     }
                                 }
                                 let fac = Complex::new(
-                                    if m % 2 == 0 { stat } else { -stat } * topo.parity,
+                                    if m % 2 == 0 { stat } else { -stat } * topo.sign as f64,
                                     0.0,
                                 );
                                 let dim = hs.sectors[s0].dim;

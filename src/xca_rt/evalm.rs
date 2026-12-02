@@ -22,7 +22,7 @@ use super::fit::CsoeFit;
 use super::gtr;
 use crate::hilbert::HilbertSpace;
 use crate::nca::Hybridization;
-use crate::xca::topology::connected_pairings;
+use crate::xca_dlr::topology::connected_topologies;
 use crate::xca_rt::quad::poly_integral_chain;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::{ContourGreen, PseudoGreen};
@@ -113,7 +113,7 @@ pub(crate) fn sigma_gtr_xca_m_by_topo(
 ) -> Vec<Complex> {
     let ns = hs.ns();
     let mut out = vec![Complex::ZERO; ns];
-    let topos = connected_pairings(m);
+    let topos = connected_topologies(m);
     let topo = &topos[topo_ix];
     let pairs = topo.pairs.clone();
     let b0 = pairs[0].1;
@@ -151,7 +151,7 @@ pub(crate) fn sigma_gtr_xca_m_by_topo(
                     }
                 }
                 let msign = if m % 2 == 0 { 1.0 } else { -1.0 };
-                out[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+                out[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                     * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                     * cprod
                     * val;
@@ -193,7 +193,7 @@ pub(crate) fn direct_gtr_m_by_topo(
 ) -> Vec<Complex> {
     let ns = hs.ns();
     let mut out = vec![Complex::ZERO; ns];
-    let topos = connected_pairings(m);
+    let topos = connected_topologies(m);
     let topo = &topos[topo_ix];
     let pairs = topo.pairs.clone();
     for cs in ChannelIter::new(pp_ints.len(), m) {
@@ -223,7 +223,7 @@ pub(crate) fn direct_gtr_m_by_topo(
                 2 * m - 2,
                 integ,
             );
-            out[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+            out[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                 * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                 * val;
         }
@@ -257,7 +257,7 @@ pub(crate) fn direct_gtr_m_mixed(
     }
     let len = (n - j) as usize;
     let chans = super::boson_rt::chans_with_bath(pp_ints, bath);
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         for cs in ChannelIter::new(chans.len(), m) {
             for s0 in 0..ns {
@@ -274,7 +274,7 @@ pub(crate) fn direct_gtr_m_mixed(
                 }
                 let msign = if m % 2 == 0 { 1.0 } else { -1.0 };
                 let parity_eff = if cs.iter().all(|&c| c < pp_ints.len()) {
-                    topo.parity
+                    topo.sign as f64
                 } else {
                     1.0
                 };
@@ -322,7 +322,7 @@ pub(crate) fn sigma_gtr_xca_m(
         return out;
     }
     let len = (n - j) as usize;
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         let b0 = pairs[0].1;
         for cs in ChannelIter::new(pp_ints.len(), m) {
@@ -348,7 +348,7 @@ pub(crate) fn sigma_gtr_xca_m(
                         }
                     }
                     let msign = if m % 2 == 0 { 1.0 } else { -1.0 };
-                    out[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+                    out[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                         * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                         * cprod
                         * val;
@@ -541,7 +541,7 @@ pub(crate) fn direct_gtr_m(
         return out;
     }
     let len = (n - j) as usize;
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         for cs in ChannelIter::new(pp_ints.len(), m) {
             for s0 in 0..ns {
@@ -570,7 +570,7 @@ pub(crate) fn direct_gtr_m(
                     2 * m - 2,
                     integ,
                 );
-                out[s0] += Complex::new(msign * stat * topo.parity, 0.0)
+                out[s0] += Complex::new(msign * stat * topo.sign as f64, 0.0)
                     * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                     * val;
             }
@@ -839,7 +839,7 @@ pub(crate) fn sigma_gtr_xca_m_mat(
         return out;
     }
     let len = (n - j) as usize;
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         let b0 = pairs[0].1;
         for cs in ChannelIter::new(pp_ints.len(), m) {
@@ -863,7 +863,7 @@ pub(crate) fn sigma_gtr_xca_m_mat(
                         }
                     }
                     let msign = if m % 2 == 0 { 1.0 } else { -1.0 };
-                    let fac = Complex::new(msign * stat * topo.parity, 0.0)
+                    let fac = Complex::new(msign * stat * topo.sign as f64, 0.0)
                         * Complex::new(-(h * h).powi(m as i32 - 1), 0.0)
                         * cprod;
                     for q in 0..out[s0].len() {
@@ -973,7 +973,7 @@ pub(crate) fn direct_gtr_m_mat(
         return out;
     }
     let len = (n - j) as usize;
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         for cs in ChannelIter::new(pp_ints.len(), m) {
             for s0 in 0..ns {
@@ -1002,7 +1002,7 @@ pub(crate) fn direct_gtr_m_mat(
                     &mut tv,
                     integ,
                 );
-                let fac = Complex::new(msign * stat * topo.parity, 0.0)
+                let fac = Complex::new(msign * stat * topo.sign as f64, 0.0)
                     * Complex::new(-(h * h).powi(m as i32 - 1), 0.0);
                 for q in 0..out[s0].len() {
                     out[s0].raw_mut()[q] += fac * val.raw()[q];

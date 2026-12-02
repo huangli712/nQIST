@@ -44,7 +44,7 @@ use super::quad::poly_integral_chain;
 use super::{gtr, gtr_c, les_c};
 use crate::hilbert::HilbertSpace;
 use crate::nca::Hybridization;
-use crate::xca::topology::connected_pairings;
+use crate::xca_dlr::topology::connected_topologies;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;
@@ -2033,7 +2033,7 @@ pub(crate) fn sigma_cuts_m(
     // #7 threading: the (topology x chain x sector) sums are
     // embarrassingly parallel; chains are prebuilt (moved into the
     // work items) and each thread accumulates a per-sector partial
-    let topos = connected_pairings(m);
+    let topos = connected_topologies(m);
     let mut cuts = families(m, anchor);
     // diagnostic knob (mirrors the evalfam2m one): "nl,ni,nr" keeps
     // only that family; a leading '!' excludes it
@@ -2085,7 +2085,7 @@ pub(crate) fn sigma_cuts_m(
                 // (instrument: the boson probe's four equal chains
                 // were sign-flipped vs stock, 2026-11-29)
                 let parity_eff = if cs.iter().all(|&c| c < pp_ints.len()) {
-                    topo.parity
+                    topo.sign as f64
                 } else {
                     1.0
                 };
@@ -2186,7 +2186,7 @@ pub(crate) fn sigma_cut_contribs(
     if m < 2 {
         return outs;
     }
-    for topo in connected_pairings(m) {
+    for topo in connected_topologies(m) {
         let pairs = topo.pairs.clone();
         for cs in ChannelIter::new(pp_ints.len(), m) {
             for s0 in 0..ns {
@@ -2207,7 +2207,7 @@ pub(crate) fn sigma_cut_contribs(
                             m, cut, anchor, &chain, &pairs, &cs, &combo, proj, pp_ints, bath, pp_g,
                             n, h, beta, dtau, kt, integ,
                         );
-                        outs[ci][s0] += Complex::new(msign * stat * topo.parity, 0.0) * val;
+                        outs[ci][s0] += Complex::new(msign * stat * topo.sign as f64, 0.0) * val;
                     }
                     let mut idx = 0;
                     let mut wrapped = false;

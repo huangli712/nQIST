@@ -9,8 +9,8 @@
 
 - `Solver::Xca` 的平衡态现在全部走 `xca_dlr`（1 阶是 NCA 等价、2 阶是 OCA 等价、3 阶
   起是 XCA 级数），不再调用旧的等距网格实现 `src/xca`；`src/solver.rs`、`src/dmft.rs`、
-  `src/xca_bridge.rs` 里没有对 `crate::xca` 的引用。`src/xca` 本身保留（`xca_rt` 仍用
-  它的拓扑枚举与拟合辅助），但 nQIST 的库代码不再调用它。
+  `src/xca_bridge.rs` 里没有对 `crate::xca` 的引用。`src/xca` 已删除（2026-12-02）：`xca_rt` 用到的
+  6 个拟合辅助函数搬到 `src/xca_rt/soe.rs`，拓扑枚举改用 `xca_dlr::topology`。
 - `Solver::Ppsc` 的代码路径一行没改；它的一般测试与重型门的计数、数值都不变。
 - 在 NCA/OCA 的层级上，新路径与原生核在单带、两带（含复厄米 `H_loc`）上一致到原生核
   的网格离散误差（单带 G 5e-9，两带 5e-8，网格加密后按 h² 下降）；在 TRIQS/xca 的参考

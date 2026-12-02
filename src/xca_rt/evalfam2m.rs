@@ -31,7 +31,7 @@ use super::quad::poly_integral_chain_mat;
 use crate::hilbert::HilbertSpace;
 use crate::nca::{BosonBath, Hybridization};
 use crate::oca::{pls_blk_into, psc_blk_into, ptv_blk_into, ptv_dir_blk};
-use crate::xca::topology::connected_pairings;
+use crate::xca_dlr::topology::connected_topologies;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::{DenseMat, scale_c};
 use kadanoffbaym::types::PseudoGreen;
@@ -1913,7 +1913,7 @@ pub(crate) fn sigma_cuts_m_mat(
     if m < 2 {
         return out;
     }
-    let topos = connected_pairings(m);
+    let topos = connected_topologies(m);
     let cuts = families(m, anchor);
     // diagnostic knob: "nl,ni,nr" keeps only that family; a
     // leading '!' excludes it
@@ -1985,7 +1985,7 @@ pub(crate) fn sigma_cuts_m_mat(
                     // fermion channel (the both-fermion crossing
                     // factor; boson-boson pairs carry none)
                     let parity_eff = if cs.iter().all(|&c| c < pp_ints.len()) {
-                        topo.parity
+                        topo.sign as f64
                     } else {
                         1.0
                     };

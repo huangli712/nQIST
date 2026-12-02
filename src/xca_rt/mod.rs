@@ -36,6 +36,7 @@ pub(crate) mod line;
 #[allow(dead_code)]
 pub(crate) mod twotime;
 pub(crate) mod quad;
+mod soe;
 #[cfg(test)]
 mod tests;
 
