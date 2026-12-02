@@ -37,7 +37,7 @@ use crate::xca_dlr::compress::{self, SumOfPoles};
 use crate::xca_dlr::grid;
 use crate::xca_dlr::imtime::ImTimeOps;
 use crate::xca_dlr::sectors::{BlockOp, FockSpace, OpBlock, Ppgf, atomic_ppgf};
-use crate::xca_dlr::solver::{SelfConsistent, Solver};
+use crate::xca_dlr::solver::{Normalization, SelfConsistent, Solver};
 
 /// An nQIST impurity model in the form [`crate::xca_dlr`] takes.
 pub struct Model {
@@ -239,6 +239,45 @@ pub fn hybridization_on_basis(
         }
     }
     Ok((itops.rf.iter().map(|&w| w / itops.beta).collect(), coeffs))
+}
+
+/// The largest deviation of the fitted hybridization `sum_l c_l K(tau, w_l)`
+/// ([`hybridization_on_basis`]) from `delta` on the nQIST grid, relative
+/// to the largest magnitude of `delta`: how well the DLR basis represents
+/// the bath. A bath with poles beyond the cutoff `w_max` (or a grid too
+/// coarse for them) leaves a residual far above the DLR accuracy.
+pub fn hybridization_fit_residual(
+    itops: &ImTimeOps,
+    delta: &[Vec<Complex>],
+    coeffs: &[Vec<Complex>],
+) -> f64 {
+    let ntau = delta.len() - 1;
+    let scale = delta
+        .iter()
+        .flat_map(|d| d.iter())
+        .map(|z| z.abs())
+        .fold(0.0f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let mut fitted = vec![Complex::ZERO; delta[0].len()];
+    let mut worst = 0.0f64;
+    for m in 0..=ntau {
+        fitted.fill(Complex::ZERO);
+        for (k, &phi) in itops
+            .basis(itops.beta * m as f64 / ntau as f64)
+            .iter()
+            .enumerate()
+        {
+            for (f, &c) in fitted.iter_mut().zip(&coeffs[k]) {
+                *f += phi * c;
+            }
+        }
+        for (&f, &d) in fitted.iter().zip(&delta[m]) {
+            worst = worst.max((f - d).abs());
+        }
+    }
+    worst / scale
 }
 
 /// The bosonic bath of the solver on the DLR basis of `itops`: every
@@ -510,6 +549,8 @@ pub struct Engine {
     /// Convergence criterion and iteration limit of the self-consistency.
     pub tol: f64,
     pub maxiter: usize,
+    /// Normalization scheme of every iteration of the self-consistency.
+    pub normalization: Normalization,
     /// Compress the hybridization at orders `>= 2` down to this
     /// tolerance (`None`: keep the full DLR basis).
     pub hyb_tol: Option<f64>,
@@ -517,6 +558,12 @@ pub struct Engine {
     /// `pp_mu` of nQIST before the self-consistency shift.
     pub e0: f64,
     pub eta0: f64,
+    /// The largest decay rate of the atomic propagator, `max_k (E_k - e0 -
+    /// eta0)` over the eigenvalues `E_k` of `H_loc`: the DLR cutoff `w_max`
+    /// must cover it ([`Self::level_hint`]).
+    pub largest_rate: f64,
+    /// Whether the warnings of [`Self::cutoff_hints`] were printed already.
+    hint_shown: bool,
     /// The hybridization of the last step and its solution: the poles
     /// and the `n x n` coefficient matrices per pole, and the solution.
     pub bath: (Vec<f64>, Vec<Vec<Complex>>),
@@ -544,6 +591,13 @@ impl Engine {
         let (g0, atom) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
         let (n, r) = (model.fock.n, itops.r);
         let sigma = Ppgf::zeros(&model.fock, r);
+        let largest_rate = atom
+            .spectra
+            .iter()
+            .flat_map(|(e, _)| e.iter())
+            .fold(f64::NEG_INFINITY, |m, &x| m.max(x))
+            - atom.e0
+            - atom.eta0;
         Ok(Engine {
             itops,
             model,
@@ -551,9 +605,12 @@ impl Engine {
             order,
             tol: 1e-10,
             maxiter: 200,
+            normalization: Normalization::Classic,
             hyb_tol: None,
             e0: atom.e0,
             eta0: atom.eta0,
+            largest_rate,
+            hint_shown: false,
             // no hybridization: one pole without coefficients
             bath: (vec![0.0], vec![vec![Complex::ZERO; n * n]]),
             boson: None,
@@ -573,8 +630,11 @@ impl Engine {
     /// as the evaluator takes it: compressed to [`Self::hyb_tol`] at the
     /// orders `>= 2` when the compression succeeds, on the full DLR basis
     /// otherwise (TRIQS/xca's fallback when adapol fails).
-    fn bath(&self, delta: &[Vec<Complex>]) -> Result<(Vec<f64>, Vec<Vec<Complex>>), String> {
-        let (poles, coeffs) = hybridization_on_basis(&self.itops, delta)?;
+    fn bath(
+        &self,
+        fitted: (Vec<f64>, Vec<Vec<Complex>>),
+    ) -> Result<(Vec<f64>, Vec<Vec<Complex>>), String> {
+        let (poles, coeffs) = fitted;
         let Some(tol) = self.hyb_tol.filter(|_| self.order > 1) else {
             return Ok((poles, coeffs));
         };
@@ -615,7 +675,14 @@ impl Engine {
             ));
         }
         let delta = hybridization_on_grid(pp_ints, self.model.fock.n, self.ntau)?;
-        let bath = self.bath(&delta)?;
+        let fitted = hybridization_on_basis(&self.itops, &delta)?;
+        if !self.hint_shown {
+            self.hint_shown = true;
+            for hint in self.cutoff_hints(&delta, &fitted.1) {
+                eprintln!("xca: {hint}");
+            }
+        }
+        let bath = self.bath(fitted)?;
         let mut solver = Solver::new(
             &self.itops,
             &self.model.fock,
@@ -626,6 +693,7 @@ impl Engine {
         )?;
         solver.tol = self.tol;
         solver.maxiter = self.maxiter;
+        solver.normalization = self.normalization;
         if let Some(boson) = boson {
             solver.set_boson_bath(Some(boson.clone()))?;
         }
@@ -634,6 +702,67 @@ impl Engine {
         self.boson = boson.cloned();
         self.solution = solution;
         Ok(&self.solution)
+    }
+
+    /// `None` when the DLR cutoff `w_max` covers the largest level
+    /// difference `R` of the model ([`Self::largest_rate`]) with the
+    /// margin the order needs: a warning when `R > 1.2 w_max` at order 1,
+    /// when `R > 0.95 w_max` from order 2 on. The propagator decays like
+    /// `exp(-(E - e0 - eta0) tau)`, which the basis represents to
+    /// `eps` up to the cutoff. Measured at order 1 (two orbitals with
+    /// `U = 15`, `J = 0.6`, `R = 30`, at `beta = 1` and `5`; one orbital
+    /// with `U = 15`, `R = 8.2`): for `R <= w_max` the solution is
+    /// accurate to a few `eps`, for `R = 1.1..1.4 w_max` it is biased by
+    /// 1e-9 to 1e-7 and needs up to 113 iterations, from `R = 1.45 w_max`
+    /// on the self-consistency does not converge to the tolerance
+    /// (prb96 of `tests/ppsc_ref` stalls with the default `w_max = 10`
+    /// and converges in 5 iterations with 30, `R = 1.001 w_max`). Three
+    /// orbitals with `U = 3`, `J = 0.4` (`R = 11.25`, the case of
+    /// `tests/ppsc_ref`) at the default `w_max = 10`, `R = 1.125 w_max`,
+    /// give the grid-converged native limit at order 1, so that threshold
+    /// sits at 1.2. At order 2 the same three orbitals on the Bethe bath
+    /// (the OCA case of `tests/ppsc_ref`, tolerance `1e-10`) stall at a
+    /// `3e-10` plateau from the third or fourth DMFT iteration on for
+    /// `R = 1.0`, `1.07` and `1.125 w_max` (independent of `ntau`, worse
+    /// at `eps = 1e-12`) and converge in 9 to 11 iterations for
+    /// `R = 0.94 w_max` (`w_max = 12`, `ntau = 64`), `0.87` and `0.75`.
+    pub fn level_hint(&self) -> Option<String> {
+        let w_max = self.itops.lambda / self.itops.beta;
+        let rate = self.largest_rate;
+        if self.order >= 2 {
+            if rate <= 0.95 * w_max {
+                return None;
+            }
+            return Some(format!(
+                "the DLR cutoff w_max = {w_max} leaves no margin for the largest level difference of the model, E - e0 - eta0 = {rate} (more than 0.95 w_max): from order 2 on the self-consistency stalls at a 3e-10 plateau from R = w_max on; raise xca_w_max to at least 1.05 times the level difference (and ntau with it, ntau >= beta w_max)"
+            ));
+        }
+        if rate <= 1.2 * w_max {
+            return None;
+        }
+        Some(format!(
+            "the DLR cutoff w_max = {w_max} does not cover the largest level difference of the model, E - e0 - eta0 = {rate} (more than 1.2 w_max): the propagator is not represented to the accuracy {}, the solution is biased (1e-8 to 1e-7 for 1.25 to 1.4 w_max in test scans) and the self-consistency stalls from about 1.45 w_max; raise xca_w_max to at least the level difference (and ntau with it, ntau >= beta w_max)",
+            self.itops.eps
+        ))
+    }
+
+    /// The warnings on the DLR cutoff `w_max` for the hybridization
+    /// `delta` of the nQIST grid and its DLR coefficients `fitted`
+    /// ([`hybridization_on_basis`]): [`Self::level_hint`], and a warning
+    /// when the basis does not represent the bath to the accuracy `eps`
+    /// (the fit residual on the grid is far above it). [`Self::solve`]
+    /// prints them once per engine.
+    pub fn cutoff_hints(&self, delta: &[Vec<Complex>], fitted: &[Vec<Complex>]) -> Vec<String> {
+        let mut hints: Vec<String> = self.level_hint().into_iter().collect();
+        let residual = hybridization_fit_residual(&self.itops, delta, fitted);
+        if residual > 100.0 * self.itops.eps {
+            let w_max = self.itops.lambda / self.itops.beta;
+            hints.push(format!(
+                "the hybridization is not represented by the DLR basis of w_max = {w_max} to the accuracy {}: the largest fit residual on the imaginary-time grid is {residual:e} (relative); the bath has poles beyond the cutoff or the grid is too coarse; raise xca_w_max (and ntau with it, ntau >= beta w_max)",
+                self.itops.eps
+            ));
+        }
+        hints
     }
 
     /// The one-time correlators `<T A_i(tau_m) B_j(0)>` of the current
@@ -774,13 +903,14 @@ mod tests {
     use super::*;
     use crate::dmft::{get_gf_verts, get_pp_ints};
     use crate::hilbert::{SectorClass, build};
-    use crate::solver::{ImpuritySolver, Solver as Family};
+    use crate::solver::{ImpuritySolver, Solver as Family, XcaSettings};
     use crate::xca_dlr::grid::kernel;
     use crate::xca_dlr::hyb::Hybridization as PoleForm;
     use crate::xca_dlr::sectors::atomic_ppgf;
     use crate::xca_dlr::solver::Solver as DlrSolver;
     use crate::xca_dlr::testdata;
     use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign};
+    use std::path::PathBuf;
 
     const W_MAX: f64 = 40.0;
 
@@ -1200,6 +1330,348 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (*x - *y).abs())
             .fold(0.0f64, f64::max)
+    }
+
+    /// The low-temperature case hubbard/beta50 of TRIQS/xca through
+    /// [`ImpuritySolver`]: the Hubbard atom `U = 4` at half filling, two bath
+    /// levels `+-1` with `V = 1`, `beta = 50` (`beta eta = 35`). Returns the
+    /// solver in its atomic state, the bath `Delta` and `Delta_cc` on its
+    /// grid, and `eta` of the 'classic' solution of order 1 in TRIQS/xca.
+    fn low_temperature_hubbard() -> (ImpuritySolver, ContourGreen, ContourGreen, f64) {
+        let (nt, ntau, beta, h, kt) = (4usize, 512usize, 50.0, 0.02, 5usize);
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::SingleBand {
+            mu: 0.0,
+            u: vec![4.0; nt + 2],
+            eps_up: vec![0.0; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        };
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+        let bath = |t: f64| kernel(t / beta, beta) + kernel(t / beta, -beta);
+        let fwd: Vec<f64> = (0..=ntau)
+            .map(|m| bath(beta * m as f64 / ntau as f64))
+            .collect();
+        let bwd: Vec<f64> = (0..=ntau)
+            .map(|m| -bath(beta * (ntau - m) as f64 / ntau as f64))
+            .collect();
+        let (delta, delta_cc) = (green(&contour, &fwd), green(&contour, &bwd));
+        let mut solver =
+            ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 1, hs, ham);
+        solver.solve_atomic();
+        let dir: PathBuf = testdata::dir("hubbard", "beta50");
+        let eta_ref = testdata::read_real(&dir.join("sc/m1"), "eta.txt")[0][0];
+        (solver, delta, delta_cc, eta_ref)
+    }
+
+    /// The normalization schemes of [`XcaSettings`] at low temperature: the
+    /// adiabatic continuations with a final root finding ('ode+root',
+    /// 'odeG+root') reach the 'classic' solution of TRIQS/xca to the accuracy
+    /// of the root, the ones without it to the relative error of the
+    /// continuation, and 'classic' itself converges (the same bounds as
+    /// `xca_dlr::solver`'s own gate). `pp_mu = e0 + eta0 - eta`. The schemes
+    /// are told apart by their iteration counts: the continuations need 17
+    /// against 13 for 'classic' in TRIQS/xca, so a scheme that silently ran
+    /// the 'classic' iteration is caught.
+    #[test]
+    fn normalization_schemes_at_low_temperature_through_the_solver() {
+        let (mut solver, delta, delta_cc, eta_ref) = low_temperature_hubbard();
+        let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
+        let verts = get_gf_verts(&solver);
+        let pp_mu_ref = {
+            let engine = solver.xca.as_ref().expect("Solver::Xca");
+            engine.e0 + engine.eta0 - eta_ref
+        };
+        let mut classic: Vec<Complex> = Vec::new();
+        let (mut scale, mut classic_iterations) = (0.0f64, 0usize);
+        for (label, scheme, root_finding) in [
+            ("classic", Normalization::Classic, true),
+            ("ode+root", Normalization::OdeRoot, true),
+            ("odeG+root", Normalization::OdeGRoot, true),
+            ("ode+classic", Normalization::OdeClassic, false),
+            ("odeG+classic", Normalization::OdeGClassic, false),
+        ] {
+            solver.set_xca_settings(XcaSettings {
+                normalization: scheme,
+                ..XcaSettings::DEFAULT
+            });
+            let line = solver
+                .pp_step(MATSUBARA, &pp_ints)
+                .expect("the Matsubara step");
+            let g = solver.get_spgf_mat(&verts, &pp_ints).remove(0);
+            let iterations = solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .solution
+                .iterations;
+            let d_ref = (solver.pp_mu - pp_mu_ref).abs();
+            if classic.is_empty() {
+                classic = g.clone();
+                classic_iterations = iterations;
+                scale = classic.iter().map(|z| z.abs()).fold(0.0f64, f64::max);
+            }
+            let dev = worst(&classic, &g);
+            eprintln!(
+                "{label:12}: {iterations} iterations; {line}; |pp_mu - pp_mu_classic(TRIQS)| = {d_ref:.3e}, max |G - G_classic| = {dev:.3e} (scale {scale:.3e})"
+            );
+            if scheme != Normalization::Classic {
+                assert!(
+                    iterations >= classic_iterations + 2,
+                    "{label}: {iterations} iterations against {classic_iterations} for 'classic': the continuation did not run"
+                );
+            }
+            if root_finding {
+                assert!(d_ref <= 1e-9, "{label}: pp_mu against TRIQS/xca {d_ref:e}");
+                assert!(
+                    dev <= 1e-8 * scale,
+                    "{label}: G against the classic solution {dev:e}"
+                );
+            } else {
+                // without the final root finding eta carries the relative
+                // error of the continuation
+                assert!(d_ref <= 1e-3, "{label}: pp_mu against TRIQS/xca {d_ref:e}");
+                assert!(
+                    dev <= 1e-4 * scale,
+                    "{label}: G against the classic solution {dev:e}"
+                );
+            }
+        }
+    }
+
+    /// 'root' started at `eta = 0` does not converge at low temperature (the
+    /// root lies at `beta eta = 35`, where the trace of the solution of the
+    /// Dyson equation is ill-conditioned): Halley's method fails in the
+    /// first iteration and the Matsubara step reports the failure instead
+    /// of returning a wrong solution. With the default iteration limit
+    /// 'classic' converges in 13 iterations here, so the panic is specific
+    /// to the root finding.
+    #[test]
+    #[should_panic(expected = "Halley's method for eta did not converge")]
+    fn root_from_scratch_fails_at_low_temperature() {
+        let (mut solver, delta, delta_cc, _eta_ref) = low_temperature_hubbard();
+        let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
+        solver.set_xca_settings(XcaSettings {
+            normalization: Normalization::Root,
+            ..XcaSettings::DEFAULT
+        });
+        let _ = solver.pp_step(MATSUBARA, &pp_ints);
+    }
+
+    /// The self-check of the DLR cutoff against the model (prb96 of
+    /// `tests/ppsc_ref`: two orbitals with `U = 15`, `J = 0.6` at
+    /// `beta = 1`, largest level difference 30.03; `Solver::Xca` stalls
+    /// with the default `w_max = 10` and converges in 5 iterations with
+    /// 30) and of `tests/ppsc_ref`'s three-band case (three orbitals with
+    /// `U = 3`, `J = 0.4`, largest level difference 11.25 at the default
+    /// `w_max = 10`): [`Engine::level_hint`] warns beyond `1.2 w_max`,
+    /// through `ImpuritySolver` too, and not below.
+    #[test]
+    fn level_differences_beyond_the_cutoff_are_reported() {
+        let hs = build(2, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::TwoBand {
+            mu: 0.0,
+            u: vec![15.0; 6],
+            j: vec![0.6; 6],
+            delta: vec![0.0; 6],
+            bz: vec![0.0; 6],
+        };
+        for (w_max, warned) in [
+            (10.0, true),
+            (20.0, true),
+            (25.0, true),
+            (27.0, false),
+            (30.0, false),
+        ] {
+            let engine = Engine::new(&hs, &ham, 1, 1.0, w_max, 1e-10, 30).unwrap();
+            let hint = engine.level_hint();
+            eprintln!(
+                "largest level difference {:.3} at w_max = {w_max} (ratio {:.3}): {}",
+                engine.largest_rate,
+                engine.largest_rate / w_max,
+                hint.as_deref().unwrap_or("no warning")
+            );
+            assert_eq!(hint.is_some(), warned, "w_max = {w_max}");
+            if let Some(hint) = hint {
+                assert!(
+                    hint.contains(&format!("w_max = {w_max}")) && hint.contains("xca_w_max"),
+                    "{hint}"
+                );
+            }
+        }
+        // the three-band case of `tests/ppsc_ref` at the default cutoff: the
+        // grid-converged native limit, so no warning (it sets the threshold)
+        let hs3 = build(3, SectorClass::SpinResolved);
+        let ham3 = LocalHamiltonian::ThreeBand {
+            mu: 0.0,
+            u: vec![3.0; 6],
+            j: vec![0.4; 6],
+            delta: vec![0.0; 6],
+            bz: vec![0.0; 6],
+        };
+        let engine = Engine::new(&hs3, &ham3, 1, 5.0, 10.0, 1e-10, 64).unwrap();
+        eprintln!(
+            "three-band U = 3: largest level difference {:.3} at w_max = 10 (ratio {:.3}): {}",
+            engine.largest_rate,
+            engine.largest_rate / 10.0,
+            engine.level_hint().as_deref().unwrap_or("no warning")
+        );
+        assert!(
+            engine.largest_rate > 10.0 && engine.largest_rate <= 12.0,
+            "{}",
+            engine.largest_rate
+        );
+        assert!(
+            engine.level_hint().is_none(),
+            "the ppsc_ref three-band case"
+        );
+        // the same three-band case at order 2 on the Bethe bath stalls at
+        // a 3e-10 plateau from R = w_max on (the OCA twin of
+        // `tests/ppsc_ref`) and converges at R = 0.94 w_max: the margin
+        // is required from order 2 on
+        for (order, w_max, warned) in [
+            (2, 10.0, true),
+            (2, 11.25, true),
+            (2, 12.0, false),
+            (2, 15.0, false),
+            (1, 10.0, false),
+        ] {
+            let engine = Engine::new(&hs3, &ham3, order, 5.0, w_max, 1e-10, 128).unwrap();
+            let hint = engine.level_hint();
+            eprintln!(
+                "three-band U = 3, order {order}: largest level difference {:.3} at w_max = {w_max} (ratio {:.3}): {}",
+                engine.largest_rate,
+                engine.largest_rate / w_max,
+                hint.as_deref().unwrap_or("no warning")
+            );
+            assert_eq!(hint.is_some(), warned, "order {order}, w_max = {w_max}");
+            if let Some(hint) = hint {
+                assert!(
+                    hint.contains(&format!("w_max = {w_max}")) && hint.contains("xca_w_max"),
+                    "{hint}"
+                );
+            }
+        }
+        // through the solver at order 2: the default cutoff warns, 12 does not
+        let mut solver = ImpuritySolver::with_solver(
+            4,
+            64,
+            5.0,
+            0.02,
+            5,
+            Family::Xca,
+            2,
+            build(3, SectorClass::SpinResolved),
+            ham3,
+        );
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_some()
+        );
+        solver.set_xca_settings(XcaSettings {
+            w_max: 12.0,
+            ..XcaSettings::DEFAULT
+        });
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_none()
+        );
+        // models within the default cutoff: the single-band dimer and the
+        // low-temperature Hubbard atom
+        let (hs1, ham1, _, _) = dimer(4, 256, 8.0, 0.02);
+        let engine = Engine::new(&hs1, &ham1, 1, 8.0, 10.0, 1e-10, 256).unwrap();
+        assert!(engine.level_hint().is_none(), "U = 1 is covered");
+        let (solver, _, _, _) = low_temperature_hubbard();
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_none()
+        );
+        // through the solver: the default settings warn, w_max = 30 does not
+        let mut solver = ImpuritySolver::with_solver(4, 30, 1.0, 0.02, 5, Family::Xca, 1, hs, ham);
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_some()
+        );
+        solver.set_xca_settings(XcaSettings {
+            w_max: 30.0,
+            ..XcaSettings::DEFAULT
+        });
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_none()
+        );
+    }
+
+    /// The self-check of the DLR cutoff against the bath
+    /// ([`hybridization_fit_residual`] through [`Engine::cutoff_hints`]):
+    /// a bath pole beyond `w_max` is not fitted by the basis and is
+    /// reported, a pole inside it is not.
+    #[test]
+    fn bath_structure_beyond_the_cutoff_is_reported() {
+        let (nt, beta, h, kt) = (4usize, 5.0, 0.02, 5usize);
+        let (hs, ham, _, _) = dimer(nt, 50, beta, h);
+        // (w_max, ntau, bath pole, beyond the cutoff)
+        for (w_max, ntau, pole, beyond) in [
+            (10.0, 50usize, 20.0, true),
+            (10.0, 50, 5.0, false),
+            (30.0, 150, 20.0, false),
+        ] {
+            let mut solver = ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                beta,
+                h,
+                kt,
+                Family::Xca,
+                1,
+                hs.clone(),
+                ham.clone(),
+            );
+            solver.set_xca_settings(XcaSettings {
+                w_max,
+                ..XcaSettings::DEFAULT
+            });
+            let engine = solver.xca.as_ref().expect("Solver::Xca");
+            // the same bath for both spins: a 2 x 2 hybridization
+            let delta: Vec<Vec<Complex>> = (0..=ntau)
+                .map(|m| {
+                    let v = Complex::new(kernel(m as f64 / ntau as f64, pole * beta), 0.0);
+                    vec![v, Complex::ZERO, Complex::ZERO, v]
+                })
+                .collect();
+            let (_, coeffs) = hybridization_on_basis(&engine.itops, &delta).unwrap();
+            let residual = hybridization_fit_residual(&engine.itops, &delta, &coeffs);
+            let warned = engine
+                .cutoff_hints(&delta, &coeffs)
+                .iter()
+                .any(|h| h.contains("the hybridization is not represented"));
+            eprintln!(
+                "w_max = {w_max}, ntau = {ntau}, bath pole {pole}: relative fit residual {residual:.3e}, reported {warned}"
+            );
+            assert_eq!(
+                warned, beyond,
+                "w_max = {w_max}, pole {pole}: residual {residual:e}"
+            );
+        }
     }
 
     #[test]

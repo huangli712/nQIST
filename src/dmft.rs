@@ -782,6 +782,9 @@ pub fn run_equilibrium_xca_native(
             lambda.ceil() as usize
         );
     }
+    if let Some(hint) = engine.level_hint() {
+        eprintln!("xca: {hint}");
+    }
     let (r, n) = (engine.itops.r, engine.model.fock.n);
     let dlr_poles: Vec<f64> = engine.itops.rf.iter().map(|&w| w / beta).collect();
     let compression = engine
@@ -828,6 +831,7 @@ pub fn run_equilibrium_xca_native(
         .unwrap_or_else(|e| panic!("run_equilibrium_xca_native: {e}"));
         dlr.tol = engine.tol;
         dlr.maxiter = engine.maxiter;
+        dlr.normalization = engine.normalization;
         let sc = dlr
             .solve()
             .unwrap_or_else(|e| panic!("run_equilibrium_xca_native: {e}"));

@@ -19,8 +19,9 @@
   对 C++ PPSC 参考的逐迭代轨迹不再逐位一致，只有收敛解一致（实测 1e-8 到 1e-7）。
   `tests/ppsc_ref` 的 XCA 门因此改成"收敛量在 1e-6 内一致、轨迹只报告"。
 - 三带是例外：参考所在的 Matsubara 网格（ntau = 64）本身带 3.5e-5 的网格误差（双占据），
-  所以三带门改成"对参考只报告 + 断言 DLR 解是原生核的网格收敛极限"，另加一道 Xca 对原生核
-  同在 ntau = 256 上的重型门（见第 5、6 节）。
+  所以三带门改成"在这个误差之内断言 + 断言 DLR 解是原生核的网格收敛极限"，另加一道 Xca 对
+  原生核同在 ntau = 256 上的重型门。两带、三带的 OCA 级孪生门同理：参考是粗网格上的原生
+  OCA，按实测偏差定绝对带（两带带自校准；三带的自校准太贵，用实测行核对带），见第 5、6 节。
 - 玻色线（Holstein）接到 2 阶：`set_boson_bath` 之后 `Solver::Xca` 的 1、2 阶与原生
   NCA/OCA + Holstein 一致到网格离散误差（G 5.7e-9 / 6.2e-9，Σ 2.1e-9 / 2.4e-9），
   `tests/holstein_dimer` 的 5 个 Xca 测试对 ED 通过，XCA(2) + Holstein 的误差与原生
@@ -101,6 +102,7 @@ xca_compress = true # 仅 2 阶及以上：把杂化压到 xca_hyb_tol 个极点
 xca_hyb_tol = 1e-10 # DMFT 驱动会把它设成 0.1 × errmax
 xca_tol = 1e-10     # 杂质自洽的收敛判据
 xca_maxiter = 200
+xca_normalization = "classic"  # 每次自洽迭代的归一化方案，见下
 ```
 
 程序接口：`ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Xca, order, hs, ham)`，
@@ -129,10 +131,54 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 - **网格分辨基**：`ntau ≥ β · xca_w_max`。比率 1.0 时 Δ 的拟合误差约 1e-11，0.625 时
   3e-8，放宽 SVD 截断无济于事。检查在 `Engine::solve`（不在构造函数里），所以可以
   先 `set_xca_settings` 调低 `w_max` 再走 Matsubara 步。
-- **截止覆盖传播子的能级差**：赝粒子传播子含 `e^{−(E−E₀)τ}`，`E − E₀` 最大的分量
-  （大约 U + J）超出 `w_max` 时表示误差超过 `xca_eps`，自洽迭代在 1e-9 左右抖动而不
-  收敛（prb96：U = 15、β = 1，`w_max = 10` 时 diff 在 1e-9 到 7e-9 之间跳动；改成 30
-  后 5 次迭代收敛到 1e-10）。默认的 10 适合 U ≲ 5–8；大 U 的算例要自己调。
+- **截止覆盖传播子的能级差**：赝粒子传播子含 `e^{−(E−E₀−η₀)τ}`，最大的能级差
+  `R = max(E − E₀ − η₀)`（单带半满约 U/2，两带密度型约 2U）超出 `w_max` 时基表示不了它。
+  引擎自检：`Engine::level_hint` 在 1 阶 `R > 1.2 w_max`、2 阶起 `R > 0.95 w_max` 时给出警告
+  （`Engine::solve` 每个引擎只打印一次，`run_equilibrium_xca_native` 也打印），内容含 `R`、`w_max` 与
+  建议值（1 阶 `xca_w_max ≥ R`，2 阶起 `≥ 1.05 R`，`ntau` 随之）。1 阶的阈值来自实测（两带 U = 15、
+  J = 0.6，R = 30.03，β = 1；解的偏差相对 `w_max = 40` 的解）：
+
+  | R / w_max | ≤ 1.0 | 1.11 | 1.2 | 1.25 | 1.31 | 1.37 | 1.43 | ≥ 1.5 |
+  |---|---|---|---|---|---|---|---|---|
+  | 自洽迭代 | 5 次收敛 | 5 次 | 5 次 | 5 次 | 5 次 | 113 次 | 78 次 | 不收敛（残差 6e-10 到 8e-5） |
+  | 解的偏差 | 2.1e-10 | 1.2e-9 | 3.7e-9 | 1.2e-8 | 3.7e-7 | 4.8e-7 | 1.5e-7 | — |
+
+  β = 5（R = 28.95）：1.38 以内 7 次收敛（偏差到 2.3e-8），1.45 起不收敛。单带 U = 15（R = 8.19）收敛到
+  比值 1.64（偏差 3.5e-7），2.05 起不收敛。prb96（U = 15、β = 1）在默认 `w_max = 10`（比值 3.0）下不收敛，
+  `w_max = 30`（比值 1.001）5 次迭代收敛、偏差 2.1e-10，不触发警告。默认的 10 覆盖单带半满的 U = 15；
+  多带大 U 按警告调高 `xca_w_max`。三带密度型 U = 3、J = 0.4（`tests/ppsc_ref` 的算例，R = 11.25）在默认
+  `w_max = 10` 下比值 1.125，是原生核的网格收敛极限（原生 ntau 512 时离它 6e-10），不触发警告；阈值因此
+  定在 1.2（扫描里偏差到 1e-8 的地方），而不是 1.1。
+
+  2 阶的阈值来自同一个三带算例在 Bethe 浴上的平衡态 DMFT（`tests/ppsc_ref` 的 OCA 算例，容差 1e-10）：
+  `R = 1.125 w_max`（默认 `w_max = 10`）、`1.07`、`1.0` 时自洽从第 3、4 次 DMFT 迭代起停在 `3e-10` 的
+  平台——前几次迭代 9–10 次收敛，出问题的那次先每步一个多数量级地降到 1e-9，再在 2–5e-10 上停住
+  （η 每步动 1e-9、不收敛）；与 ntau 无关（64 与 128 相同）；把容差放到 1e-9 只是让平台过线
+  （末差 1.7e-10 到 6.2e-10）；eps = 1e-12 更糟（第 3 次迭代停在 5e-6）。`R = 0.94 w_max`
+  （`w_max = 12`，ntau 64）、`0.87`、`0.75` 时每次 9–11 次迭代收敛、末差 1e-12 到 6e-11。所以 2 阶起
+  要求 `w_max ≥ 1.05 R`；默认的 10 对这个三带算例只够 1 阶，2 阶的孪生门用 `w_max = 12`。
+- **截止覆盖浴的结构**：`Engine::cutoff_hints` 比较 Δ 在网格上的最小二乘拟合与基的重构
+  （`hybridization_fit_residual`，相对 Δ 最大幅度的残差），超过 `100 xca_eps` 时警告。实测
+  （β = 5、`w_max = 10`、ntau = 50）：浴极点在 0.8 / 1.0 / 1.1 / 1.2 / 1.5 / 2 / 3 倍 `w_max` 处的相对残差
+  为 1.0e-11 / 8.0e-13 / 2.2e-9 / 2.0e-8 / 6.9e-7 / 9.9e-6 / 6.8e-5，比值约 1.17 以上的浴极点会被报出来。
+
+归一化方案 `xca_normalization`（TRIQS/xca 的 `normalization`）：每次自洽迭代里怎样把 η 调到
+`−Tr 𝒢(β) = 1`。
+
+| 值 | 做法 |
+|---|---|
+| `classic`（缺省） | 在当前 η 处解 Dyson 方程，再按 `ln Z / β` 缩放传播子并更新 η |
+| `root` | 固定本次迭代的自能，用 Halley 法解 `Z(η) = 1`，再在那里解 Dyson 方程 |
+| `ode+root` | 先沿自能的绝热开关 `αΣ`、`α: 0 → 1` 用 RK23 对 η 积分跟踪根，再 `root` |
+| `ode+classic` | 同上，末端改成 `classic` |
+| `odeG+root` | 延拓时对传播子积分（而不是对 η），再 `root` |
+| `odeG+classic` | 同上，末端改成 `classic` |
+
+低温时（βη ≫ 1）根离原子值 η = 0 很远，Dyson 方程的解在那里按 `e^{βη}` 增长、`Z` 病态：
+`root` 从 η = 0 起步不收敛，Matsubara 步报错；四个 `ode*` 方案稳健。不做末步求根的两个
+`ode*+classic` 方案里，η 保留延拓积分的相对误差（RK23 的 `rtol = 1e-3`，实测 1e-5）。
+
+程序接口里对应 `XcaSettings::normalization`。
 
 ## 4. 约定
 
@@ -178,12 +224,76 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 | 关联函数：S_z–S_z、S_+–S_−，Hubbard 原子 β=50（Λ = 1000，ntau 1024）经 `Solver::Xca` | 对 TRIQS/xca 1.3e-10 / 6.5e-10（1、2 阶）；对 ED 9.08e-2 → 3.98e-2 |
 | 三带 Bethe 基本算例（U = 3，J = 0.4，β = 5，1 阶）的平衡态双占据：原生核在各 Matsubara 网格上离 DLR 值的距离 | ntau 64：3.46e-5（即参考值自身的误差），96：3.0e-5，128：1.03e-6，256：4.8e-8，512：6e-10；DLR 值不随网格（64 对 256：1e-10）与截止（w_max 20 对 50：2e-8）变 |
 | Xca 对原生核同在 ntau 256（平衡态、START、实时；重型门，release 53 秒） | 平衡态 d 4.8e-8、n 6.3e-10；START n 8.9e-7、d 1.6e-8、Q 3.0e-7；实时行在 `obs` 行的打印分辨率 |
+| 归一化方案经 `ImpuritySolver`（TRIQS/xca 的 hubbard/beta50：Hubbard 原子 U = 4 半满，浴能级 ±1、V = 1，β = 50，`βη = 35`；ntau 512、w_max = 10，1 阶；release 4.6 秒） | classic 13 次迭代（TRIQS 13），pp_mu 对 TRIQS/xca 的 classic 解 1.6e-10；ode+root / odeG+root 18 次（TRIQS 17）1.85e-10，G 对 classic 解 5.7e-12；ode+classic 1.1e-5、G 7.2e-6；odeG+classic 3.5e-10、G 1.1e-10；root 从 η = 0 起步报 Halley 不收敛。延拓方案的迭代数至少比 classic 多 2（方案静默跑成 classic 时失败） |
+| w_max 自检（`level_differences_beyond_the_cutoff_are_reported`、`bath_structure_beyond_the_cutoff_is_reported`） | 两带 U = 15（R = 30.03）：w_max 10 / 20 / 25 警告，27 / 30 不警告，经 `ImpuritySolver` 相同；三带 U = 3（R = 11.25，比值 1.125）在默认截止不警告；浴极点 20 在 w_max 10 下残差 9.85e-6、报告，极点 5（1.4e-11）与 w_max 30（3.1e-11）不报告；现有算例 0 条警告；同一三带算例在 2 阶：w_max 10（1.125）、11.25（1.0）警告，12（0.94）、15（0.75）不警告，经 `ImpuritySolver` 相同（2 阶的阈值改回 1.2 时失败）；把两个阈值各放宽一到七个数量级后两道测试都失败 |
 
 `tests/ppsc_ref` 的 XCA 门在 DLR 模式下的实测：收敛迭代的分量 2.0e-8（第 1、2 次迭代
 的分量 1.4e-2，只报告）、`pp_mu` 1.5e-8、实时观测量 1.0e-7、实时分量 1.0e-8；界限
-统一 1e-6。prb96 光抽运门在机器精度下通过（`w_max = 30`）。三带门 `three_band_xca_matches_reference`
-是例外：它对参考的偏差（平衡态 d1 −3.463e-5，实时 n +1.16e-3、Q +3.9e-4）就是参考网格
-自身的误差，在 ntau = 256 上两条路线一致，所以对参考只报告。
+统一 1e-6。prb96 光抽运门在机器精度下通过（`w_max = 30`）。
+
+三道门对着粗 Matsubara 网格上的 C++ 参考，偏差就是参考自身的网格误差，所以只在
+这个误差之内断言（`Tol::REF_GRID.scaled(s)`：s × 1e-6，只用绝对带——相对分支会让
+n、Q 这类量级为 1 到 4 的观测量比标称带松 30 倍），轨迹只报告；前两道各带一条“DLR 值是
+原生核的网格收敛极限”的自校准，第三道的自校准太贵，用实测行核对带：
+
+| 门 | s | 对参考的实测偏差 | 自校准（断言） |
+|---|---|---|---|
+| `three_band_xca_matches_reference`（1 阶；参考在 ntau 64） | 2000 | START 窗口与实时行的 n 1.16e-3，实时 Q 3.9e-4，平衡态 d 3.46e-5 | 原生核从 ntau 64 加密到 128 后离 DLR 值从 3.46e-5 降到 1.03e-6（至少近 20 倍且在 5e-6 内） |
+| `two_band_xca_oca_matches_reference`（2 阶；参考在 ntau 64；重型门） | 500 | 实时行 2.3e-4，平衡态 E_int 2.04e-4，Q/n/m/n1/n2 ≤ 2e-12，迭代数 35 对 34 | 原生 OCA 的平衡态 E_int 离 DLR 值：ntau 64 上 2.01e-4，ntau 128 上 6.5e-6（至少近 16 倍且 128 上 ≤ 2e-5） |
+| `three_band_xca_oca_matches_reference`（2 阶；参考在 ntau 40，门在 ntau 64、`w_max = 12`；重型门，5.7 小时，几乎全是原生核的实时段） | 轨迹 5000，平衡态行 300（`ThreeBandCase::eq_scale`） | 实时行 n 3.08e-3、Q 1.02e-3，START 行 n 1.36e-3，平衡态 d 1.70e-4、n 6e-11，m ≤ 2e-12，迭代数 39 对 33 | 无：原生 OCA 在 ntau 128 上一次自洽要 2852 秒，整个平衡态要一天。默认层的 `three_band_xca_oca_bands_cover_the_measured_rows` 用实测行核对带——门自己的带全部接受，1 阶门的带（2000）拒绝实时 n，150 的平衡态带拒绝 d，带相对分支时 n 在任何带下都通过 |
+
+有牙：两带门按 DLR 容差（s = 1）断言时在平衡态 E_int 处失败；自校准改拿 1 阶的 DLR
+值时失败（NCA 的 E_int 离原生 OCA 0.178，不随网格靠近）；三带门的自校准在杂质自洽
+容差放宽到 1e-3 时失败。三带 OCA 门的三处扰动（`REF_GRID` 的相对分支打开、轨迹带改成
+2000、平衡态带改成 150）各让核对带的那道测试在对应的行上失败。
+
+### 平衡态耗时：`Solver::Xca`（DLR 引擎）对 `Solver::Ppsc`（原生核）
+
+同一机器、release、单线程，一次自洽的平衡态杂质解（β = 5，半满 Bethe 浴、半带宽 1；两条路线用同一个
+虚时网格和同一个收敛判据：相邻两次迭代 G 的最大变化小于 1e-10）。单带 U = 5，两带、三带 Kanamori
+U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒的只跑一次）。测量时机器同时在跑重型门队列
+（ntau 64 段负载约 7/18，128 段 6.5 → 2，256 段约 2）；两条路线在同一个算例里前后紧挨着计时，相对比较
+公平，绝对值可能偏慢百分之几。程序在仓库之外（`/tmp/opencode/nqist_ckpt/xca_int/timing_eq`，对仓库
+路径依赖，不改生产代码）。
+
+同一个网格（C++ 参考网格 ntau = 64）：
+
+| 带数 | 阶 | Xca | Ppsc | 迭代数 | max\|G_xca − G_ppsc\| |
+|---|---|---|---|---|---|
+| 1 | 1 | 2.9 ms | 3.2 ms | 8 | 8.3e-6 |
+| 1 | 2 | 13.7 ms | 121 ms | 8 | 8.5e-6 |
+| 2 | 1 | 21 ms | 14 ms | 10 | 1.6e-5 |
+| 2 | 2 | 0.93 s | 9.3 s | 10 | 2.0e-5 |
+| 3 | 1 | 0.22 s | 0.086 s | 10 | 2.1e-5 |
+| 3 | 2 | 54.5 s | 566 s | 10 | 3.6e-5 |
+
+同一个精度（原生核要加密网格才逼近 DLR 解；括号里是 max\|G_xca − G_ppsc\|）：
+
+| 带数 | 阶 | ntau 128：Xca / Ppsc | ntau 256：Xca / Ppsc |
+|---|---|---|---|
+| 1 | 1 | 4.4 ms / 13 ms（1.9e-7） | 4.8 ms / 31 ms（4.3e-9） |
+| 1 | 2 | 15.8 ms / 724 ms（2.0e-7） | 13.8 ms / 4.1 s（4.5e-9） |
+| 2 | 1 | 28 ms / 54 ms（4.8e-7） | 23 ms / 124 ms（1.1e-8） |
+| 2 | 2 | 1.52 s / 72 s（6.1e-7） | 0.84 s / 460 s（1.6e-8） |
+| 3 | 1 | 0.22 s / 0.31 s（1.3e-6） | 未测 |
+| 3 | 2 | 56.4 s / 2852 s（1.7e-6） | 未测 |
+
+3 阶只有 Xca 有（ntau 64，一次自洽解）：单带 0.74 s（8 次迭代），两带 311 s（10 次），
+三带 29906 s（8.3 小时；10 次迭代，每次 2991 秒；单线程，CPU 时间与实际耗时一致，负载没有拖慢它）。
+
+读法：
+
+- Xca 的耗时与 ntau 无关（它在 DLR 节点上算，网格只进入杂化的拟合）：单带 2 阶在 ntau 64 / 128 / 256
+  上是 13.7 / 15.8 / 13.8 ms。原生核随网格增长：两带 2 阶 9.3 s → 72 s → 460 s（每翻倍约 7 倍），
+  三带 2 阶 566 s → 2852 s（5 倍）。
+- 在 C++ 参考网格（ntau 64）上两者相当：1 阶单带 2.9 对 3.2 ms，多带原生核快 1.5–2.6 倍；2 阶 Xca
+  快 9–10 倍。但原生核在那里只有 1e-5 的精度。要让它的偏差降到 1e-8 需要 ntau 256，那时 Xca 快
+  6.5 倍（单带 1 阶）、300 倍（单带 2 阶）、5.5 倍（两带 1 阶）、550 倍（两带 2 阶）。三带原生核在
+  ntau 128 仍差 1.7e-6、一次解 47.5 分钟，ntau 256 没有测。
+- 表里是一次完整的自洽解（两条路线都迭代到判据）；DMFT 循环的每一步就是一次这样的解。
+- 3 阶的代价按带数增长得比 2 阶快得多：2→3 阶单带 ×54、两带 ×334、三带 ×549；两带→三带在 1 阶
+  是 ×11、2 阶 ×59、3 阶 ×96。三带 3 阶一次解 8.3 小时，一次 DMFT 循环（约 35 次解）要 12 天，
+  现在的求值器做不了。
 
 ## 6. 门禁分流
 
@@ -198,9 +308,19 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 | `solver.rs` 的 `realtime_gf_closure_same_for_order2_and_order3` | `#[ignore]`：实时 ≥3 阶路线暂停 |
 | `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：3 阶的玻色图没有做 |
 | `tests/ppsc_ref` 的 XCA 门（除 prb96 与三带） | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数、err 序列、前两次迭代的分量只报告 |
-| `tests/ppsc_ref::three_band_xca_matches_reference` | `Tol::REF_OCA`：对参考只报告；另断言 DLR 值是原生核的网格收敛极限——原生核从 ntau 64 加密到 128 后离 DLR 值至少近 20 倍且在 5e-6 内（实测 3.46e-5 → 1.03e-6）。把杂质自洽容差放宽到 1e-3 时该断言失败 |
+| `tests/ppsc_ref::three_band_xca_matches_reference` | `Tol::REF_GRID.scaled(2000.0)`：对参考在 2e-3 内断言（绝对带；实测最大 1.16e-3），轨迹只报告；另断言 DLR 值是原生核的网格收敛极限——原生核从 ntau 64 加密到 128 后离 DLR 值至少近 20 倍且在 5e-6 内（实测 3.46e-5 → 1.03e-6）。把杂质自洽容差放宽到 1e-3 时该断言失败 |
+| `tests/ppsc_ref::two_band_xca_oca_matches_reference`（新重型门，`scripts/heavy_gates.sh`；参考在 ntau 64） | 自校准：原生 OCA 的平衡态 E_int 从 ntau 64 到 128 离 DLR 值至少近 16 倍且 128 上 ≤ 2e-5（实测 2.01e-4 → 6.5e-6）；全轨迹对参考在 5e-4 内断言（`Tol::REF_GRID.scaled(500.0)`，绝对带，实测最大 2.3e-4），轨迹只报告。按 DLR 容差断言时在 E_int 处失败；自校准拿 1 阶的 DLR 值时失败（release 21 分钟，有负载） |
+| `tests/ppsc_ref::three_band_xca_oca_matches_reference`（重型门，登记在 `scripts/heavy_gates.list`；参考在 ntau 40，门在 ntau 64） | 轨迹对参考在 5e-3 内、平衡态行在 3e-4 内断言（`Tol::REF_GRID.scaled(5000.0)` 与 `eq_scale = Some(300.0)`；实测实时 n 3.08e-3、平衡态 d 1.70e-4），轨迹只报告；无自校准（原生 OCA 在更细的三带网格上要一天）。带由默认层的 `three_band_xca_oca_bands_cover_the_measured_rows` 对着实测行核对（三处扰动各失败一次）。必须 `xca_w_max = 12`：默认截止下 2 阶自洽停在 3e-10。release 5.7 小时（20460 秒，有负载）；实测是只报告模式下的运行，断言形式下尚未整跑 |
 | `tests/ppsc_ref::three_band_xca_refined_grid_matches_native`（新重型门，`scripts/heavy_gates.sh`） | Xca 与原生核同在 ntau 256：平衡态 d ≤ 2e-7，START n ≤ 5e-6、Q ≤ 3e-6，实时行在打印分辨率内（release 53 秒） |
 | `tests/ppsc_ref::prb96_xca_photodoping_matches_reference` | 保持机器精度（`w_max = 30`），通过 |
+
+重型门的跑法：`scripts/heavy_gates_par.sh` 用 4 个并行进程跑 `scripts/heavy_gates.list` 里的 22 道门
+（清单与 `heavy_gates.sh` 共用；并行约 4–6 小时，顺序约 15 小时）。`--dry-run` 看队列与测试二进制的
+sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 脱离运行，`--jobs N` 限进程数，
+位置参数是 `target::test` 的子串（逗号分隔多个，例如 `xca_oca,three_band_xca_refined` 选出 5 道 Xca 门）；
+机器上已有测试进程、总数会超过 4 时拒绝启动（`--allow-busy` 覆盖）。运行目录
+`<target>/heavy_gates_par/<时间戳>/`（`results.tsv`、`events.log`、`binaries.txt`、每门一个日志）。
+`scripts/xca_dlr_heavy_gates.sh` 仍是顺序脚本（13 道，约 5 小时）。
 
 ## 7. 暂停与未做
 
@@ -211,6 +331,9 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 - 玻色线只到 2 阶（WP6）；3 阶及以上的玻色图、非 Einstein 的玻色浴、DLR 原生驱动
   （`run_equilibrium_xca_native`）带玻色浴都没有做。
 - 关联函数（WP7）只有虚时轴上的；实时没有。
+- w_max 自检的阈值（1 阶 `1.2 w_max`、2 阶起 `0.95 w_max`、`100 xca_eps`）来自实测：1 阶的三个扫描模型、
+  2 阶的一个模型（三带密度型 U = 3 在 Bethe 浴上，比值 0.75–1.125）、一条合成浴极点扫描；3 阶及以上、
+  2 阶的其它模型与分立浴没有扫描。
 - 三角环参考算例（3 个无自旋轨道）不能经 `Solver::Xca`：nQIST 的 `HilbertSpace`
   每个轨道带两个自旋；复厄米 `H_loc` 由"复厄米 Terms 模型"的对照覆盖。
 
@@ -224,6 +347,6 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
   `pre-xca-dispatch`、`pre-xca-config`、`pre-xca-gate-triage`、`pre-xca-dlr-partial-hyb`、
   `pre-xca-gate-triage-tests`、`pre-xca-lazy-resolution-check`、`pre-xca-gate-triage-threeband`、
   `pre-xca-native-driver`、`pre-ppsc-ref-dlr-mode`、`pre-xca-boson-bath`、`pre-xca-correlators`、
-  `pre-xca-examples-docs`、`pre-ppsc-ref-three-band-grid`（快照栈上限 20，更早的被挤掉）。
+  `pre-xca-examples-docs`、`pre-ppsc-ref-three-band-grid`、`pre-xca-normalization-setting`、`xca-normalization-green`、`pre-heavy-gates-par`、`pre-xca-wmax-check`、`xca-wmax-check-green`（快照栈上限 20，更早的被挤掉）。
 - 本轮后台日志：`/tmp/opencode/nqist_ckpt/xca_int/`（`m1_regression/`、`m2_regression/`、`heavy_C/`）；
   三带网格误差的诊断程序在 `scratch_diag/`（不改仓库，对仓库做路径依赖）。

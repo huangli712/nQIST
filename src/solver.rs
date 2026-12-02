@@ -8,6 +8,7 @@ use crate::hilbert::HilbertSpace;
 use crate::io::{dens_pp_mu_line, pp_dens_pp_mu_line};
 use crate::nca::{self, GfVertex, Hybridization, adjoint_raw};
 use crate::oca;
+use crate::xca_dlr::solver::Normalization;
 use crate::xca_rt;
 use crate::xca_rt::twotime::TwoTimeLine;
 use kadanoffbaym::complex::Complex;
@@ -117,11 +118,20 @@ pub struct XcaSettings {
     /// and its iteration limit.
     pub tol: f64,
     pub maxiter: usize,
+    /// Normalization scheme of every iteration (TRIQS/xca `normalization`):
+    /// how `eta` is adjusted so that the propagator is normalized,
+    /// `-Tr G(beta) = 1`. `Classic` rescales the solution of the Dyson
+    /// equation; `Root` solves `Z = 1` for `eta` with Halley's method; the
+    /// `Ode*` and `OdeG*` schemes follow the root along the adiabatic
+    /// switching of the self-energy first (robust at low temperature, where
+    /// the direct root finder fails).
+    pub normalization: Normalization,
 }
 
 impl XcaSettings {
     /// The defaults: `w_max = 10`, `eps = 1e-10`, the compression on
-    /// down to `1e-10`, `tol = 1e-10`, `maxiter = 200`.
+    /// down to `1e-10`, `tol = 1e-10`, `maxiter = 200`, the `Classic`
+    /// normalization.
     pub const DEFAULT: Self = Self {
         w_max: 10.0,
         eps: 1e-10,
@@ -129,6 +139,7 @@ impl XcaSettings {
         hyb_tol: 1e-10,
         tol: 1e-10,
         maxiter: 200,
+        normalization: Normalization::Classic,
     };
 }
 
@@ -225,6 +236,8 @@ pub struct ImpuritySolver {
     /// two iterations) and its iteration limit.
     pub xca_tol: f64,
     pub xca_maxiter: usize,
+    /// Normalization scheme of the engine behind `Solver::Xca`.
+    pub xca_normalization: Normalization,
     /// The engine behind `Solver::Xca` ([`crate::xca_bridge::Engine`]),
     /// built by the constructors for that solver; `None` otherwise.
     pub xca: Option<crate::xca_bridge::Engine>,
@@ -322,6 +335,7 @@ impl ImpuritySolver {
             xca_hyb_tol: XcaSettings::DEFAULT.hyb_tol,
             xca_tol: XcaSettings::DEFAULT.tol,
             xca_maxiter: XcaSettings::DEFAULT.maxiter,
+            xca_normalization: XcaSettings::DEFAULT.normalization,
             xca: None,
             solver,
             nt,
@@ -389,22 +403,23 @@ impl ImpuritySolver {
 
     /// Build the engine behind `Solver::Xca` (and drop it for the other
     /// solvers): the model on the DLR basis of cutoff `xca_w_max` and
-    /// accuracy `xca_eps`. The imaginary-time grid must resolve the basis
+    /// accuracy `xca_eps`, with the normalization scheme
+    /// `xca_normalization`. The imaginary-time grid must resolve the basis
     /// at the Matsubara step, `ntau >= beta xca_w_max`.
     fn build_xca_engine(&mut self) {
         self.xca = if self.solver == Solver::Xca {
-            Some(
-                crate::xca_bridge::Engine::new(
-                    &self.hs,
-                    &self.ham,
-                    self.order,
-                    self.beta,
-                    self.xca_w_max,
-                    self.xca_eps,
-                    self.ntau,
-                )
-                .unwrap_or_else(|e| panic!("Solver::Xca: {e}")),
+            let mut engine = crate::xca_bridge::Engine::new(
+                &self.hs,
+                &self.ham,
+                self.order,
+                self.beta,
+                self.xca_w_max,
+                self.xca_eps,
+                self.ntau,
             )
+            .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+            engine.normalization = self.xca_normalization;
+            Some(engine)
         } else {
             None
         };
@@ -412,9 +427,10 @@ impl ImpuritySolver {
 
     /// Apply the settings of `Solver::Xca`: the engine is rebuilt on the
     /// DLR basis of cutoff `w_max` and accuracy `eps`; the compression
-    /// of the hybridization and the convergence criterion and iteration
-    /// limit of the self-consistency take effect at the next Matsubara
-    /// step. [`XcaSettings::DEFAULT`] is in place after construction.
+    /// of the hybridization, the convergence criterion and iteration
+    /// limit of the self-consistency and the normalization scheme take
+    /// effect at the next Matsubara step. [`XcaSettings::DEFAULT`] is in
+    /// place after construction.
     pub fn set_xca_settings(&mut self, settings: XcaSettings) {
         self.xca_w_max = settings.w_max;
         self.xca_eps = settings.eps;
@@ -422,6 +438,7 @@ impl ImpuritySolver {
         self.xca_hyb_tol = settings.hyb_tol;
         self.xca_tol = settings.tol;
         self.xca_maxiter = settings.maxiter;
+        self.xca_normalization = settings.normalization;
         self.build_xca_engine();
     }
 

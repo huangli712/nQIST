@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::solver::{Solver, XcaSettings};
+use crate::xca_dlr::solver::Normalization;
 
 // ------------------------------------------------------------------
 // parse error
@@ -129,6 +130,26 @@ impl TomlTable {
             Some(Value::Str(s)) => Err(format!(
                 "key '{key}': expected \"ppsc\" or \"xca\", got \"{s}\""
             )),
+            Some(_) => Err(self.want(key, "a string")),
+        }
+    }
+
+    /// Read the normalization scheme of `Solver::Xca`: one of `classic`,
+    /// `root`, `ode+root`, `ode+classic`, `odeG+root`, `odeG+classic`
+    /// (absent: `classic`).
+    pub fn get_normalization(&self, key: &str) -> Result<Normalization, String> {
+        let known = "\"classic\", \"root\", \"ode+root\", \"ode+classic\", \"odeG+root\" or \"odeG+classic\"";
+        match self.get(key) {
+            None => Ok(Normalization::Classic),
+            Some(Value::Str(s)) => match s.as_str() {
+                "classic" => Ok(Normalization::Classic),
+                "root" => Ok(Normalization::Root),
+                "ode+root" => Ok(Normalization::OdeRoot),
+                "ode+classic" => Ok(Normalization::OdeClassic),
+                "odeG+root" => Ok(Normalization::OdeGRoot),
+                "odeG+classic" => Ok(Normalization::OdeGClassic),
+                _ => Err(format!("key '{key}': expected {known}, got \"{s}\"")),
+            },
             Some(_) => Err(self.want(key, "a string")),
         }
     }
@@ -419,8 +440,9 @@ impl CaseConfig {
 
 impl XcaSettings {
     /// Read the `xca_*` keys of a case (`xca_w_max`, `xca_eps`,
-    /// `xca_compress`, `xca_hyb_tol`, `xca_tol`, `xca_maxiter`); an
-    /// absent key keeps its value of [`Self::DEFAULT`].
+    /// `xca_compress`, `xca_hyb_tol`, `xca_tol`, `xca_maxiter`,
+    /// `xca_normalization`); an absent key keeps its value of
+    /// [`Self::DEFAULT`].
     pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
         let d = Self::DEFAULT;
         Ok(Self {
@@ -430,6 +452,7 @@ impl XcaSettings {
             hyb_tol: t.get_f64("xca_hyb_tol").unwrap_or(d.hyb_tol),
             tol: t.get_f64("xca_tol").unwrap_or(d.tol),
             maxiter: t.get_usize("xca_maxiter").unwrap_or(d.maxiter),
+            normalization: t.get_normalization("xca_normalization")?,
         })
     }
 }
@@ -729,6 +752,7 @@ eps = 0.0
                 hyb_tol: 1e-9,
                 tol: 1e-11,
                 maxiter: 50,
+                normalization: Normalization::Classic,
             }
         );
         // strict: an unknown solver or a non-string is an error
@@ -736,6 +760,33 @@ eps = 0.0
         assert!(e.contains("ppsc") && e.contains("ipt"), "{e}");
         let e = CaseConfig::from_str(&format!("{BENCH_CASE}solver = 1\n")).unwrap_err();
         assert!(e.contains("solver"), "{e}");
+        // the normalization scheme: named values, strict otherwise
+        let cfg = CaseConfig::from_str(&format!(
+            "{base}solver = \"xca\"\nxca_normalization = \"ode+root\"\n"
+        ))
+        .expect("config");
+        assert_eq!(cfg.xca.normalization, Normalization::OdeRoot);
+        for (name, want) in [
+            ("classic", Normalization::Classic),
+            ("root", Normalization::Root),
+            ("ode+classic", Normalization::OdeClassic),
+            ("odeG+root", Normalization::OdeGRoot),
+            ("odeG+classic", Normalization::OdeGClassic),
+        ] {
+            let cfg = CaseConfig::from_str(&format!(
+                "{base}solver = \"xca\"\nxca_normalization = \"{name}\"\n"
+            ))
+            .expect("config");
+            assert_eq!(cfg.xca.normalization, want, "{name}");
+        }
+        let e = CaseConfig::from_str(&format!(
+            "{base}solver = \"xca\"\nxca_normalization = \"halley\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains("xca_normalization") && e.contains("ode+root"),
+            "{e}"
+        );
     }
 
     #[test]

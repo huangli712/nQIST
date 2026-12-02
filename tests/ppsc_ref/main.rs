@@ -99,6 +99,12 @@ struct Tol {
     /// an absolute tolerance for every numeric comparison, in place of
     /// `scale` x the native one (`None`: the scaled native tolerances)
     abs: Option<f64>,
+    /// whether [`Tol::close`] also accepts a relative difference
+    /// (`scale` x `1e-5 x |reference|`): yes in the parity modes, no in
+    /// the reference-grid mode, where the observables of order one to
+    /// four (particle number, quasiparticle weight) would otherwise be
+    /// asserted thirty times more loosely than the band says
+    rel: bool,
 }
 
 impl Tol {
@@ -108,18 +114,22 @@ impl Tol {
         scale: 1.0,
         trajectory: true,
         abs: None,
+        rel: true,
     };
-    /// Observables-only comparison against a PPSC OCA reference
-    /// (XCA(2) on models with more than one orbital; no exact
-    /// diagonalization data exist for these Bethe-lattice cases).
-    /// The observables must agree with the reference to the band
-    /// `scale` x (1e-6 absolute, 1e-5 relative); the DMFT trajectory
-    /// is reported, not asserted.
-    const REF_OCA: Tol = Tol {
-        iter_slack: 0,
-        scale: REF_OCA_SCALE,
+    /// Observables-only comparison against a reference produced on a
+    /// coarse Matsubara grid (the XCA gates on the two- and three-band
+    /// Bethe cases): the reference carries its own grid error (the native
+    /// kernel on `ntau = 40` or `64` against the grid-converged DLR
+    /// solution), so the observables are asserted only to the absolute
+    /// band `scale` x 1e-6 with `scale` set per case from the measured
+    /// deviation ([`Tol::scaled`]); the DMFT trajectory is reported, not
+    /// asserted.
+    const REF_GRID: Tol = Tol {
+        iter_slack: 1,
+        scale: 1.0,
         trajectory: false,
         abs: None,
+        rel: false,
     };
     /// DLR-XCA (`Solver::Xca` through `nqist::xca_bridge`): the impurity
     /// is solved to self-consistency at every DMFT iteration where the
@@ -137,6 +147,7 @@ impl Tol {
         scale: 1.0,
         trajectory: false,
         abs: Some(1e-6),
+        rel: true,
     };
 
     /// The tolerance of a numeric comparison against the native
@@ -144,8 +155,13 @@ impl Tol {
     fn limit(self, native: f64) -> f64 {
         self.abs.unwrap_or(self.scale * native)
     }
+    /// The tolerance with the observables band multiplied by `scale`.
+    fn scaled(self, scale: f64) -> Tol {
+        Tol { scale, ..self }
+    }
     fn close(self, a: f64, b: f64) -> bool {
-        (a - b).abs() <= self.scale * 1e-6 || (a - b).abs() <= self.scale * 1e-5 * b.abs()
+        let d = (a - b).abs();
+        d <= self.scale * 1e-6 || (self.rel && d <= self.scale * 1e-5 * b.abs())
     }
 
     fn iters(self, got: usize, want: usize) -> bool {
@@ -162,10 +178,6 @@ impl Tol {
         }
     }
 }
-
-/// Observables band of [`Tol::REF_OCA`]: relative 1e-2 or absolute
-/// 1e-3 (MEASUREMENT PENDING).
-const REF_OCA_SCALE: f64 = f64::INFINITY;
 
 /// (tag, iter, sector, m, re, im) rows of the golden dump.
 struct GoldenRow<'a> {
@@ -1433,16 +1445,73 @@ fn two_band_oca_matches_reference() {
     check_two_band_case(Sel::Ppsc, Tol::EXACT, &TWO_BAND_OCA);
 }
 
-/// Solver selection `Xca`, order 2, on the same reference: the XCA(2)
-/// Green's function equals the PPSC-like OCA one (|Ppsc - Xca| =
-/// 1.6e-9 on the two-band Kanamori dimer, see
-/// `xca_twoband_dimer::kanamori_dimer_order2_gf_spread_scaling`). XCA
-/// parity is pending; the twin runs in reference-only mode
-/// (`Tol::REF_OCA`).
+/// `E_int` of the converged equilibrium stage of the two-band OCA case
+/// ([`TWO_BAND_OCA`]) for a solver selection on a given Matsubara grid.
+fn two_band_oca_equilibrium_e_int(sel: Sel, ntau: usize) -> f64 {
+    use nqist::dmft::run_equilibrium_multi;
+    use nqist::hamilton::LocalHamiltonian::TwoBand;
+    use nqist::observable::update_exp_vals_two_band;
+
+    let case = &TWO_BAND_OCA;
+    let mut u = vec![case.u1; case.nt + 2];
+    u[0] = case.u0;
+    let mut solver = sel.make(
+        case.nt,
+        ntau,
+        5.0,
+        0.02,
+        5,
+        case.order,
+        build(2, SectorClass::SpinResolved),
+        TwoBand {
+            mu: 0.0,
+            u,
+            j: vec![0.4; case.nt + 2],
+            delta: vec![case.delta; case.nt + 2],
+            bz: vec![case.bz; case.nt + 2],
+        },
+    );
+    let tvec = vec![case.t0; case.nt + 2];
+    let (_log, _gloc, _delta, _delta_cc) =
+        run_equilibrium_multi(&mut solver, &tvec, &[0, 1, 2, 3], 0.5, 1e-8, 100);
+    update_exp_vals_two_band(&solver, -1).e_int
+}
+
+/// Self-calibration of the two-band OCA twin: the reference lives on the
+/// Matsubara grid `ntau = 64`, where the native OCA carries a grid error;
+/// refining the grid must move the native `E_int` toward the DLR value
+/// (measured: `2.0e-4` at `ntau = 64`, `6.5e-6` at `ntau = 128`). HEAVY:
+/// the equilibrium stage of the native kernel at `ntau = 128` takes
+/// minutes (release); run with
+/// `cargo test --release -- --ignored two_band_xca`.
 #[test]
-#[ignore = "XCA twin in reference-only mode (parity pending); heavy (~5 min)"]
+#[ignore = "heavy (~5 min); called by two_band_xca_oca_matches_reference"]
+fn two_band_xca_is_the_grid_converged_native_oca_limit() {
+    let xca = two_band_oca_equilibrium_e_int(Sel::Xca, 64);
+    let d64 = (two_band_oca_equilibrium_e_int(Sel::Ppsc, 64) - xca).abs();
+    let d128 = (two_band_oca_equilibrium_e_int(Sel::Ppsc, 128) - xca).abs();
+    eprintln!(
+        "two-band OCA E_int: DLR {xca:+.9e}; the native distance to it ntau 64 {d64:.3e}, ntau 128 {d128:.3e}"
+    );
+    assert!(
+        d128 <= d64 / 16.0 && d128 <= 2e-5,
+        "the native OCA does not approach the DLR value on the finer grid: {d64:.3e} then {d128:.3e}"
+    );
+}
+
+/// Solver selection `Xca`, order 2, on the same reference. The reference
+/// is the native OCA on the Matsubara grid `ntau = 64` and carries that
+/// grid's discretization error (for the equilibrium `E_int` the DLR
+/// solution is its grid-converged limit, asserted by
+/// [`two_band_xca_is_the_grid_converged_native_oca_limit`]), so the
+/// observables are asserted to `5e-4` (measured: `2.3e-4` in the
+/// real-time rows, `2.0e-4` in `E_int`; the iteration count differs by
+/// one) and the DMFT trajectory is reported (`Tol::REF_GRID`).
+#[test]
+#[ignore = "heavy (~11 min); run via scripts/heavy_gates.sh"]
 fn two_band_xca_oca_matches_reference() {
-    check_two_band_case(Sel::Xca, Tol::REF_OCA, &TWO_BAND_OCA);
+    two_band_xca_is_the_grid_converged_native_oca_limit();
+    check_two_band_case(Sel::Xca, Tol::REF_GRID.scaled(500.0), &TWO_BAND_OCA);
 }
 
 /// Static Bz = 0.3 and crystal field delta = 0.5 (the spin and orbital
@@ -1748,6 +1817,11 @@ struct ThreeBandCase {
     t1: f64,
     u0: f64,
     u1: f64,
+    /// DLR cutoff `w_max` of the `Xca` selection (`None`: the default).
+    xca_w_max: Option<f64>,
+    /// band multiplier of the equilibrium rows when it is tighter than
+    /// the band of the trajectory (`None`: the gate's own band).
+    eq_scale: Option<f64>,
 }
 
 /// The base cases (data/ppsc/three_band_u35{,_oca}): U quench only.
@@ -1762,6 +1836,8 @@ const THREE_BAND_NCA: ThreeBandCase = ThreeBandCase {
     t1: 1.0,
     u0: 3.0,
     u1: 3.5,
+    xca_w_max: None,
+    eq_scale: None,
 };
 
 const THREE_BAND_OCA: ThreeBandCase = ThreeBandCase {
@@ -1799,13 +1875,30 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
             bz: vec![case.bz; nt + 2],
         },
     );
+    if let (Sel::Xca, Some(w_max)) = (sel, case.xca_w_max) {
+        solver.set_xca_settings(nqist::solver::XcaSettings {
+            w_max,
+            ..nqist::solver::XcaSettings::DEFAULT
+        });
+    }
     // hopping t(t): the equilibrium value in row 0, the quenched value after
     let mut tvec = vec![case.t1; nt + 2];
     tvec[0] = case.t0;
     let bath_map: Vec<usize> = (0..6).collect();
     // print-resolution budget of the default C++ stream output
     let close = |a: f64, b: f64| tol.close(a, b);
+    // the equilibrium rows may be asserted to a tighter band than the
+    // trajectory: the START and real-time rows are the native kernel
+    // started from the DLR solution and carry its real-time grid error
+    let eq_tol = tol.scaled(case.eq_scale.unwrap_or(tol.scale));
     let row_ok = |tag: &str, o: &nqist::observable::ThreeBandObservables, r: &[f64; 7]| {
+        let row_close = |a: f64, b: f64| {
+            if tag == "equilibrium" {
+                eq_tol.close(a, b)
+            } else {
+                tol.close(a, b)
+            }
+        };
         for (name, a, b) in [
             // the C++ program prints n1 + 2 n2 (n3 is replaced by a
             // second n2); it equals n1 + n2 + n3 for equivalent orbitals
@@ -1817,7 +1910,7 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
             ("Q", o.q, r[6]),
         ] {
             eprintln!("{tag} {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})", a - b);
-            assert!(close(a, b), "{tag} {name}: {a} vs {b}");
+            assert!(row_close(a, b), "{tag} {name}: {a} vs {b}");
         }
     };
     let (ref_eq, ref_start, ref_rt) = three_band_ref_sections(ref_log);
@@ -1908,12 +2001,15 @@ fn three_band_matches_reference() {
 /// discretization error of `3.5e-5` in the double occupancies (0.11 %)
 /// and the real-time particle number drifts by `5e-4`; the DLR solution
 /// is the grid-converged limit of the native kernel (asserted by
-/// [`xca_is_the_grid_converged_native_limit`]), so the comparison with
-/// the reference is reported, not asserted (`Tol::REF_OCA`).
+/// [`xca_is_the_grid_converged_native_limit`]), so the observables are
+/// asserted to `2e-3` (measured: `1.2e-3` in the particle number of the
+/// START window and the real-time rows, `3.9e-4` in the real-time
+/// quasiparticle weight, `3.5e-5` in the equilibrium double occupancies)
+/// and the trajectory is reported (`Tol::REF_GRID`).
 #[test]
 fn three_band_xca_matches_reference() {
     xca_is_the_grid_converged_native_limit();
-    check_three_band_reference(Sel::Xca, Tol::REF_OCA, &THREE_BAND_NCA);
+    check_three_band_reference(Sel::Xca, Tol::REF_GRID.scaled(2000.0), &THREE_BAND_NCA);
 }
 
 /// The DLR solution of the equilibrium base case (`ntau` 64) against
@@ -1995,14 +2091,95 @@ fn three_band_oca_matches_reference() {
     check_three_band_reference(Sel::Ppsc, Tol::EXACT, &THREE_BAND_OCA);
 }
 
-/// Solver selection `Xca`, order 2, on the same reference. On this
-/// coarse grid (ntau = 40) the XCA hybridization fit stays above its
-/// tolerance, so the twin runs in reference-only mode (`Tol::REF_OCA`);
-/// XCA parity is pending.
+/// Solver selection `Xca`, order 2, on the same reference. The reference
+/// is the native OCA on the Matsubara grid `ntau = 40`, which does not
+/// resolve the DLR basis, so the twin runs on `ntau = 64`. With the
+/// default cutoff (`w_max = 10`, `R = 1.125 w_max`) the second-order
+/// self-consistency stalls at `3e-10` from the third or fourth DMFT
+/// iteration on (above the tolerance `1e-10`); the twin uses
+/// `w_max = 12` (`R = 0.94 w_max`), where every solve converges in 9
+/// to 11 iterations. The reference carries the grid error of the native
+/// kernel (for the same model at order 1 the native kernel on ntau 64
+/// is `3.5e-5` from the DLR value and refining the grid brings it onto
+/// it, asserted by [`three_band_xca_matches_reference`]; for the
+/// two-band OCA case `2.0e-4` at ntau 64 and `6.5e-6` at ntau 128,
+/// asserted by [`two_band_xca_oca_matches_reference`]; a native OCA
+/// run on a finer three-band grid costs a day, too much for a gate), so
+/// the trajectory is asserted to `5e-3` (measured: `3.1e-3` in the
+/// real-time particle number, `1.4e-3` in the START window, `1.0e-3`
+/// in the real-time quasiparticle weight) and the equilibrium rows to
+/// `3e-4` (measured: `1.7e-4` in the double occupancies, `6e-11` in
+/// the particle number); the DMFT trajectory is reported. The bands
+/// are checked against the measured rows in
+/// [`three_band_xca_oca_bands_cover_the_measured_rows`]. Heavy: 5.7 h
+/// at ntau 64, almost all of it the native real-time stage.
 #[test]
-#[ignore = "XCA twin in reference-only mode (parity pending); heavy (~45 min)"]
+#[ignore = "heavy (~5.7 h at ntau 64); run via scripts/heavy_gates.sh"]
 fn three_band_xca_oca_matches_reference() {
-    check_three_band_reference(Sel::Xca, Tol::REF_OCA, &THREE_BAND_OCA);
+    let case = ThreeBandCase {
+        ntau: 64,
+        xca_w_max: Some(12.0),
+        eq_scale: Some(THREE_BAND_OCA_EQ_SCALE),
+        ..THREE_BAND_OCA
+    };
+    check_three_band_reference(
+        Sel::Xca,
+        Tol::REF_GRID.scaled(THREE_BAND_OCA_TRAJ_SCALE),
+        &case,
+    );
+}
+
+/// The bands of [`three_band_xca_oca_matches_reference`]: the
+/// trajectory and the equilibrium rows, multiples of the absolute
+/// `1e-6` of [`Tol::REF_GRID`].
+const THREE_BAND_OCA_TRAJ_SCALE: f64 = 5000.0;
+const THREE_BAND_OCA_EQ_SCALE: f64 = 300.0;
+
+/// The bands of [`three_band_xca_oca_matches_reference`] against its
+/// measured rows (ntau 64, `w_max = 12`; the run takes 5.7 h, so the
+/// assertion is checked here rather than by repeating it): the gate's
+/// bands accept every row, the band of the order-1 gate (`2e-3`)
+/// rejects the real-time particle number, a `1.5e-4` equilibrium band
+/// rejects the double occupancy, and with a relative branch the
+/// particle number would pass at any band (the reason `Tol::REF_GRID`
+/// is absolute).
+#[test]
+fn three_band_xca_oca_bands_cover_the_measured_rows() {
+    // (row, value, reference) as the gate prints them
+    let eq_d1 = ("equilibrium d1", 5.236528978e-2, 5.2535e-2);
+    let start_n = ("START tstp 5 n", 3.000815079e0, 2.99946e0);
+    let rt_n = ("real-time tstp 16 n", 3.00055e0, 2.99747e0);
+    let rt_q = ("real-time tstp 16 Q", 1.00018e0, 9.99157e-1);
+    let (traj, eq) = (
+        Tol::REF_GRID.scaled(THREE_BAND_OCA_TRAJ_SCALE),
+        Tol::REF_GRID.scaled(THREE_BAND_OCA_EQ_SCALE),
+    );
+    for (tag, a, b) in [start_n, rt_n, rt_q] {
+        assert!(traj.close(a, b), "{tag}: {a} against {b}");
+    }
+    assert!(
+        eq.close(eq_d1.1, eq_d1.2),
+        "{}: {} against {}",
+        eq_d1.0,
+        eq_d1.1,
+        eq_d1.2
+    );
+    assert!(traj.close(eq_d1.1, eq_d1.2));
+    // teeth: the band of the order-1 gate, a tighter equilibrium band
+    assert!(
+        !Tol::REF_GRID.scaled(2000.0).close(rt_n.1, rt_n.2),
+        "the real-time particle number at 2e-3"
+    );
+    assert!(
+        !Tol::REF_GRID.scaled(150.0).close(eq_d1.1, eq_d1.2),
+        "the equilibrium double occupancy at 1.5e-4"
+    );
+    // with a relative branch the particle number passes at any band
+    let relative = Tol {
+        rel: true,
+        ..Tol::REF_GRID.scaled(2000.0)
+    };
+    assert!(relative.close(rt_n.1, rt_n.2));
 }
 
 /// HEAVY: `Solver::Xca` against the native kernel on a Matsubara grid
@@ -2142,6 +2319,8 @@ const THREE_BAND_BZ_DELTA: ThreeBandCase = ThreeBandCase {
     t1: 1.0,
     u0: 3.0,
     u1: 3.5,
+    xca_w_max: None,
+    eq_scale: None,
 };
 
 const THREE_BAND_BZ_DELTA_OCA: ThreeBandCase = ThreeBandCase {
@@ -2164,6 +2343,8 @@ const THREE_BAND_HOP_QUENCH: ThreeBandCase = ThreeBandCase {
     t1: 0.8,
     u0: 3.0,
     u1: 3.0,
+    xca_w_max: None,
+    eq_scale: None,
 };
 
 const THREE_BAND_HOP_QUENCH_OCA: ThreeBandCase = ThreeBandCase {
