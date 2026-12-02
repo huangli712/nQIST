@@ -14,6 +14,7 @@
 #   scripts/heavy_gates.sh --status         # run state + last 20 progress lines
 #   scripts/heavy_gates.sh --list           # gate list and ETAs
 #   scripts/heavy_gates.sh <filter>         # only gates matching target::name
+#   scripts/heavy_gates_par.sh              # the same gates with 4 parallel workers (~4 h instead of ~15 h)
 #
 # Gates (one thread, reference machine): every heavy OCA gate is
 # followed by its XCA(2) twin (solver selection `Solver::Xca`, order 2;
@@ -32,7 +33,9 @@
 #   - ppsc_ref::oca_realtime_matches_reference                    (~30-60 min)
 #   - ppsc_ref::xca_oca_realtime_matches_reference                (~30-60 min)
 #   - ppsc_ref::two_band_oca_matches_reference                    (~13 min)
+#   - ppsc_ref::two_band_xca_oca_matches_reference               (~20 min, twin)
 #   - ppsc_ref::three_band_oca_matches_reference                  (~85 min)
+#   - ppsc_ref::three_band_xca_oca_matches_reference            (~342 min, twin)
 #   - ppsc_ref::two_band_bz_delta_oca_matches_reference           (~13 min)
 #   - ppsc_ref::two_band_hop_quench_oca_matches_reference         (~13 min)
 #   - ppsc_ref::three_band_bz_delta_oca_matches_reference         (~85 min)
@@ -42,8 +45,25 @@
 # The six *_oca_matches_reference gates compare the native multi-band OCA
 # solver with the C++ PPSC programs built with the statistics-sign patch
 # (data/ppsc/ppsc_oca_gf_statistics_sign.patch) at the native
-# tolerances. Their XCA twins stay out of the tier until XCA parity
-# is settled. ppsc_ref::three_band_xca_refined_grid_matches_native is
+# tolerances. The XCA(2) twins compare against references on coarse
+# Matsubara grids whose own grid error is of order 1e-4 or larger, so
+# they can only assert within that error and carry a self-calibration
+# showing that the native kernel approaches the DLR value as the grid
+# is refined, and the bands are absolute (a relative branch would
+# loosen the particle number thirtyfold). The twin
+# ppsc_ref::two_band_xca_oca_matches_reference is in the tier on these
+# terms (native OCA E_int 2.0e-4 from the DLR value at ntau 64 and
+# 6.5e-6 at ntau 128; the trajectory within 5e-4 of the reference,
+# measured 2.3e-4). The twin
+# ppsc_ref::three_band_xca_oca_matches_reference is the longest gate of
+# the tier (5.7 h at ntau 64, almost all of it the native real-time
+# stage): its reference grid (ntau 40) does not resolve the DLR basis,
+# so it runs on ntau 64 with xca_w_max = 12 (at the default cutoff of 10
+# the second-order self-consistency stalls at a 3e-10 plateau); a
+# self-calibration is out of reach (a native OCA run on a finer
+# three-band grid costs a day), so the trajectory is asserted to 5e-3
+# (measured 3.1e-3) and the equilibrium rows to 3e-4 (measured 1.7e-4).
+# ppsc_ref::three_band_xca_refined_grid_matches_native is
 # the XCA(1) parity gate on a Matsubara grid that resolves the case
 # (Solver::Xca against the native kernel, both at ntau 256; the
 # reference grid ntau 64 carries a grid error of 3.5e-5 in the double
@@ -60,28 +80,8 @@ self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 export NQIST_PROGRESS=1
 
-gates=(
-    "xca_twoband_dimer|kanamori_dimer_realtime_oca_vs_ed|20 min"
-    "xca_twoband_dimer|kanamori_dimer_realtime_bz_quench_oca_vs_ed|7 min"
-    "xca_twoband_dimer|kanamori_dimer_realtime_delta_quench_oca_vs_ed|7 min"
-    "xca_twoband_dimer|kanamori_dimer_realtime_xca_oca_vs_ed|603 s (twin)"
-    "threeband_dimer|threeband_dimer_realtime_oca_vs_ed|90 min"
-    "threeband_dimer|threeband_kanamori_realtime_bz_quench_oca_vs_ed|35 min"
-    "threeband_dimer|threeband_kanamori_realtime_delta_quench_oca_vs_ed|35 min"
-    "threeband_dimer|threeband_dimer_realtime_xca_oca_vs_ed|56 min (twin)"
-    "threeband_dimer|threeband_dimer_oca_hybridization_scaling|8 min"
-    "threeband_dimer|threeband_kanamori_realtime_oca_vs_ed|160 min"
-    "threeband_dimer|threeband_kanamori_realtime_xca_oca_vs_ed|80 min (twin)"
-    "ppsc_ref|oca_realtime_matches_reference|30-60 min"
-    "ppsc_ref|xca_oca_realtime_matches_reference|30-60 min (twin)"
-    "ppsc_ref|two_band_oca_matches_reference|13 min"
-    "ppsc_ref|three_band_oca_matches_reference|85 min"
-    "ppsc_ref|two_band_bz_delta_oca_matches_reference|13 min"
-    "ppsc_ref|two_band_hop_quench_oca_matches_reference|13 min"
-    "ppsc_ref|three_band_bz_delta_oca_matches_reference|85 min"
-    "ppsc_ref|three_band_hop_quench_oca_matches_reference|85 min"
-    "ppsc_ref|three_band_xca_refined_grid_matches_native|1 min (Xca(1) vs native)"
-)
+# The gate list is shared with scripts/heavy_gates_par.sh.
+source "$(dirname "$self")/heavy_gates.list"
 
 log_dir="target/heavy_gates"
 latest_log="$log_dir/latest.log"
