@@ -4,9 +4,9 @@
 //           the real-time grid: the general-bath route of the order-1
 //           and order-2 real-time XCA kernels.
 //
-//           The exponential-sum route (`fit.rs`) reconstructs every
-//           component of a line from one sample column and therefore
-//           needs a time-translation invariant bath; self-consistent
+//           An exponential-sum reconstruction of every
+//           component of a line from one sample column needs a
+//           time-translation invariant bath; self-consistent
 //           non-equilibrium DMFT does not provide one (after a quench
 //           the Bethe bath deviates from time translation invariance at
 //           the percent level). Here each component is factorized
@@ -28,11 +28,40 @@
 //           approximation ([`factorize`]) and the truncated singular
 //           value decomposition ([`factorize_svd`]), which reaches the
 //           optimal rank of the data ([`TwoTimeLine::new_svd`]).
+//
+//           The solver keeps the decompositions of one step to
+//           complete those of the next by its new row ([`LineCache`]):
+//           the appended row is written over the conjugated right
+//           singular basis, and the small coupling matrix of the old
+//           singular values, the new coefficients and the out-of-span
+//           remainder is decomposed to rotate both bases.
 
-use super::line::RtLine;
 use super::{gtr_c, les_c, tv_c};
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::ContourGreen;
+
+/// Point reads of one hybridization line on the window `0..=n1` of a
+/// real-time step, in the conventions of the reference NCA / OCA
+/// kernels (`sgtr`, `stv`, `svt`, `sles`); implemented by
+/// [`TwoTimeLine`].
+pub(crate) trait RtLine {
+    /// Greater `sgtr(n, j)`: `ret - les^dag` in the triangle, the
+    /// equal-time contact, the Hermitian continuation out of it.
+    fn gtr(&self, n: i64, j: i64) -> Complex;
+    /// Mixed `stv(n, m)` (the lmix component).
+    fn tv(&self, n: i64, m: i64) -> Complex;
+    /// Conjugated mixed `svt(tau, t) = -sign lmix(t, ntau - tau)^dag`.
+    fn vt(&self, tau: i64, t: i64) -> Complex;
+    /// Lesser `sles(j, n)`: `less(j, n)` in the triangle, the
+    /// Hermitian continuation out of it.
+    fn les(&self, j: i64, n: i64) -> Complex;
+    /// Number of separable terms of the conjugated mixed component.
+    fn vt_nterms(&self) -> usize;
+    /// Term `q` of the conjugated mixed component: `(profile over the
+    /// Matsubara axis m = 0..=ntau, factor over t = 0..=n1)` with
+    /// `vt(m, t) = sum_q factor[q][t] * profile[q][m]`.
+    fn vt_term(&self, q: usize) -> (Vec<Complex>, Vec<Complex>);
+}
 
 /// Alternating-least-squares polishing sweeps of a nearly converged
 /// fit.
@@ -43,7 +72,9 @@ const POLISH_FACTOR: f64 = 100.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Support {
-    /// entry (i, j) belongs to the fit if `i >= j` (square data)
+    /// entry (i, j) belongs to the fit if `i >= j` (square data); the
+    /// equal-time entries are not part of the residual the fits are held
+    /// to: the line reads them from the data
     Lower,
     /// every entry belongs to the fit
     Full,
@@ -96,11 +127,15 @@ impl<'a> Masked<'a> {
     }
 
     /// Largest residual magnitude `|data - sum_q a[q][i] b[q][j]|` on
-    /// the support.
+    /// the support, the equal-time entries of a triangle aside (see
+    /// [`Support::Lower`]).
     fn residual(&self, a: &[Vec<Complex>], b: &[Vec<Complex>]) -> f64 {
         let mut worst = 0.0f64;
         for i in 0..self.rows {
             for j in self.row_cols(i) {
+                if self.support == Support::Lower && j == i {
+                    continue;
+                }
                 let mut acc = self.data[i * self.cols + j];
                 for (aq, bq) in a.iter().zip(b) {
                     acc -= aq[i] * bq[j];
@@ -554,32 +589,121 @@ fn report_unmet_twotime_tol(rel: [f64; 3], tol_rel: f64, ranks: [usize; 3]) {
     }
 }
 
-/// The same separable form from a truncated singular value
-/// decomposition: a triangle is completed by its Hermitian mirror
+/// One component of a line in singular value form on its window:
+/// `M[i, j] = sum_q u[q][i] s[q] conj(v[q][j])` with the columns `u[q]`
+/// orthonormal over the rows and `v[q]` orthonormal over the columns,
+/// `s` in descending order. This is the form the incremental update of
+/// [`LineCache`] works in; the separable terms of [`LowRank`] are
+/// `u[q] sqrt(s[q])` and `conj(v[q]) sqrt(s[q])`.
+#[derive(Clone)]
+struct Svd {
+    rows: usize,
+    cols: usize,
+    /// only the entries `j <= i` are fitted (a triangle); the rest of
+    /// the matrix is its Hermitian mirror
+    lower: bool,
+    u: Vec<Vec<Complex>>,
+    s: Vec<f64>,
+    v: Vec<Vec<Complex>>,
+}
+
+impl Svd {
+    #[inline]
+    fn rank(&self) -> usize {
+        self.s.len()
+    }
+
+    /// The separable form of the kernels, whose largest residual on the
+    /// support is `max_abs`.
+    fn low_rank(&self, max_abs: f64) -> LowRank {
+        LowRank {
+            a: self
+                .u
+                .iter()
+                .zip(&self.s)
+                .map(|(u, s)| u.iter().map(|x| *x * s.sqrt()).collect())
+                .collect(),
+            b: self
+                .v
+                .iter()
+                .zip(&self.s)
+                .map(|(v, s)| v.iter().map(|x| x.conj() * s.sqrt()).collect())
+                .collect(),
+            max_abs,
+        }
+    }
+
+    /// Largest deviation `|data[i, j] - M[i, j]|` over the support of
+    /// the window (row `i` of `data` starts at `i * stride`), the
+    /// equal-time entries of a triangle aside: the line reads those from
+    /// the data.
+    fn deviation(&self, data: &[Complex], stride: usize) -> f64 {
+        let mut worst = 0.0f64;
+        for i in 0..self.rows {
+            let width = if self.lower { i + 1 } else { self.cols };
+            for j in 0..width {
+                if self.lower && j == i {
+                    continue;
+                }
+                let mut acc = data[i * stride + j];
+                for q in 0..self.s.len() {
+                    acc -= self.u[q][i] * self.v[q][j].conj() * self.s[q];
+                }
+                worst = worst.max(acc.abs());
+            }
+        }
+        worst
+    }
+
+    /// Keep the first `k` singular values.
+    fn truncate(&mut self, k: usize) {
+        self.u.truncate(k);
+        self.s.truncate(k);
+        self.v.truncate(k);
+    }
+}
+
+/// Singular value decomposition of the masked data, truncated to the
+/// tolerance. A triangle is completed by its Hermitian mirror
 /// (`K(j, i) = -K(i, j)^*`, the continuation the line reads use out of
-/// the triangle), the full matrix is decomposed, and the terms are
-/// taken in descending order of the singular values until the
-/// residual on the support is within `tol_abs` (at most `max_rank`).
-/// Unlike the cross approximation this reaches the optimal rank of the
-/// data: a kernel of `p` exact exponentials is recovered at rank `p`,
-/// a smooth kernel at a rank far below the grid size. The completion
-/// is the smooth continuation of the data for the greater and lesser
+/// the triangle) and the full matrix is decomposed; the terms are
+/// taken in descending order of the singular values until the residual
+/// on the support (the equal-time entries of a triangle aside: the line
+/// reads them from the data) is within `tol_abs` (at most `max_rank`).
+/// Unlike the
+/// cross approximation this reaches the optimal rank of the data: a
+/// kernel of `p` exact exponentials is recovered at rank `p`, a smooth
+/// kernel at a rank far below the grid size. The completion is the
+/// smooth continuation of the data for the greater and lesser
 /// components of a physical bath (a purely imaginary equal-time value);
 /// data without that symmetry carries a kink along the diagonal and
-/// needs a higher rank.
-fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
+/// needs a higher rank. A phonon bath (`boson.rs`) read the same way
+/// obeys the same relation: the free oscillator is recovered at rank 2
+/// in every component (`phonon_bath_is_factorized_at_rank_two`).
+///
+/// The largest residual is updated term by term (a fresh product of
+/// all terms at every rank would cost one pass over the support per
+/// term). Errors when the Jacobi iteration does not converge.
+fn decompose(m: &Masked, tol_abs: f64, max_rank: usize) -> Result<(Svd, f64), String> {
     let (rows, cols) = (m.rows, m.cols);
+    let lower = matches!(m.support, Support::Lower);
     let mut a = vec![Complex::ZERO; rows * cols];
     for i in 0..rows {
         for j in m.row_cols(i) {
             a[i * cols + j] = m.data[i * cols + j];
         }
     }
-    if matches!(m.support, Support::Lower) && rows == cols {
+    if lower && rows == cols {
         for i in 0..rows {
             for j in i + 1..cols {
                 a[i * cols + j] = -m.data[j * cols + i].conj();
             }
+        }
+        // the completed matrix is Hermitian: its diagonal is the
+        // imaginary part of the equal-time data (a real part there, which
+        // the completion cannot carry, is not read by the line either)
+        for i in 0..rows {
+            a[i * cols + i] = Complex::new(0.0, a[i * cols + i].im);
         }
     }
     // one-sided Jacobi needs at least as many rows as columns: a wide
@@ -594,46 +718,41 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
             .map(|j| (0..rows).map(|i| a[i * cols + j]).collect())
             .collect()
     };
-    let (sigma, u, v) = match svd_columns(columns) {
-        Ok(svd) => svd,
-        Err(_) => {
-            report_svd_fallback(m);
-            return factorize(m, tol_abs, max_rank);
-        }
-    };
+    let (sigma, u, v) = svd_columns(columns)?;
     // A = U Sigma V^dag; for the transposed input (A^dag = U' Sigma
     // V'^dag) the left factors come from V' and the right ones from U',
-    // and the conjugation moves to the left
-    let limit = sigma.len();
-    // residual on the support, `data - sum_q a[q] b[q]^dag`, updated
-    // term by term: every new term costs one pass over the support (a
-    // fresh product of all terms at every rank would cost one pass per
-    // term, quadratic in the rank)
+    // with the conjugation moved to the other side; the sum below is
+    // `u[i] s conj(v[j])` in both cases
+    let mut sv = Svd {
+        rows,
+        cols,
+        lower,
+        u: Vec::new(),
+        s: Vec::new(),
+        v: Vec::new(),
+    };
     let mut res: Vec<Complex> = m.data.to_vec();
-    let mut a_f: Vec<Vec<Complex>> = Vec::new();
-    let mut b_f: Vec<Vec<Complex>> = Vec::new();
     let mut err = m.max_abs();
-    for k in 0..max_rank.min(limit) {
+    for k in 0..max_rank.min(sigma.len()) {
         if !(sigma[k] > 0.0) {
             break;
         }
-        let root = sigma[k].sqrt();
-        let (a_k, b_k): (Vec<Complex>, Vec<Complex>) = if transposed {
+        let (u_k, v_k): (Vec<Complex>, Vec<Complex>) = if transposed {
             (
-                v[k].iter().map(|x| x.conj() * root).collect(),
-                u[k].iter().map(|x| *x * root).collect(),
+                v[k].iter().map(|x| x.conj()).collect(),
+                u[k].iter().map(|x| x.conj()).collect(),
             )
         } else {
-            (
-                u[k].iter().map(|x| *x * root).collect(),
-                v[k].iter().map(|x| x.conj() * root).collect(),
-            )
+            (u[k].clone(), v[k].clone())
         };
         let mut worst = 0.0f64;
         for i in 0..rows {
             for j in m.row_cols(i) {
+                if lower && j == i {
+                    continue;
+                }
                 let r = &mut res[i * cols + j];
-                *r -= a_k[i] * b_k[j];
+                *r -= u_k[i] * v_k[j].conj() * sigma[k];
                 let v = r.abs_sqr();
                 // a non-finite residual stays non-finite (it is never
                 // within the tolerance, so the terms are not cut short)
@@ -642,17 +761,836 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
                 }
             }
         }
-        a_f.push(a_k);
-        b_f.push(b_k);
+        sv.u.push(u_k);
+        sv.s.push(sigma[k]);
+        sv.v.push(v_k);
         err = worst.sqrt();
         if err <= tol_abs {
             break;
         }
     }
-    LowRank {
-        a: a_f,
-        b: b_f,
-        max_abs: err,
+    Ok((sv, err))
+}
+
+/// The truncated singular value decomposition as a separable form, for
+/// the tests of the fitter ([`decompose`], or the cross approximation
+/// at the same tolerance when the Jacobi iteration does not converge).
+#[cfg(test)]
+fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
+    match decompose(m, tol_abs, max_rank) {
+        Ok((sv, err)) => sv.low_rank(err),
+        Err(_) => {
+            report_svd_fallback(m);
+            factorize(m, tol_abs, max_rank)
+        }
+    }
+}
+
+/// The three components of a channel on the window `0..=n` as the line
+/// reads them, with their largest magnitudes: greater and lesser in the
+/// lower triangle (`size x size`), mixed in full (`size x ntau`).
+struct Components {
+    size: usize,
+    ntau: usize,
+    gtr: Vec<Complex>,
+    les: Vec<Complex>,
+    tv: Vec<Complex>,
+    scale: [f64; 3],
+}
+
+impl Components {
+    fn read(lam: &ContourGreen, n: usize) -> Self {
+        let size = n + 1;
+        let ntau = lam.ntau as usize + 1;
+        let mut gtr = vec![Complex::ZERO; size * size];
+        let mut les = vec![Complex::ZERO; size * size];
+        for i in 0..size {
+            for j in 0..=i {
+                gtr[i * size + j] = gtr_c(lam, i as i64, j as i64);
+                les[i * size + j] = les_c(lam, j as i64, i as i64);
+            }
+        }
+        let mut tv = vec![Complex::ZERO; size * ntau];
+        for i in 0..size {
+            for m in 0..ntau {
+                tv[i * ntau + m] = tv_c(lam, i as i64, m as i64);
+            }
+        }
+        let mut comp = Components {
+            size,
+            ntau,
+            gtr,
+            les,
+            tv,
+            scale: [0.0; 3],
+        };
+        for c in 0..3 {
+            let scale = comp.masked(c).max_abs();
+            comp.scale[c] = scale;
+        }
+        comp
+    }
+
+    /// Component `c` (`0` greater, `1` lesser, `2` mixed) as masked data.
+    fn masked(&self, c: usize) -> Masked<'_> {
+        match c {
+            0 => Masked::new(self.size, self.size, &self.gtr, Support::Lower),
+            1 => Masked::new(self.size, self.size, &self.les, Support::Lower),
+            _ => Masked::new(self.size, self.ntau, &self.tv, Support::Full),
+        }
+    }
+
+    /// The relative tolerance `tol_rel` of a line per component, of the
+    /// largest magnitude on its support.
+    fn tolerances(&self, tol_rel: f64) -> [f64; 3] {
+        [
+            tol_rel * self.scale[0],
+            tol_rel * self.scale[1],
+            tol_rel * self.scale[2],
+        ]
+    }
+
+    /// Row `i` of component `c` over its support.
+    fn row(&self, c: usize, i: usize) -> &[Complex] {
+        match c {
+            0 => &self.gtr[i * self.size..i * self.size + i + 1],
+            1 => &self.les[i * self.size..i * self.size + i + 1],
+            _ => &self.tv[i * self.ntau..(i + 1) * self.ntau],
+        }
+    }
+}
+
+/// The outcome of a decomposition from scratch.
+struct Scratch {
+    low: [LowRank; 3],
+    /// the singular value forms when every component converged
+    states: Option<[Svd; 3]>,
+    /// largest residuals of the components, absolute and relative
+    dev: [f64; 3],
+    rel: [f64; 3],
+    scale: [f64; 3],
+}
+
+/// Decompose the three components of `lam` on `0..=n` from scratch to
+/// the relative tolerance `tol_rel`, up to the rank `max_rank`. A
+/// component whose Jacobi iteration does not converge keeps the cross
+/// approximation, which has no singular value form: such a window is
+/// not cached.
+fn from_scratch(lam: &ContourGreen, n: usize, tol_rel: f64, max_rank: usize) -> Scratch {
+    let comp = Components::read(lam, n);
+    let tol = comp.tolerances(tol_rel);
+    let done: Vec<Result<(Svd, f64), LowRank>> = (0..3)
+        .map(|c| {
+            let m = comp.masked(c);
+            if m.max_abs() == 0.0 {
+                return Ok((
+                    Svd {
+                        rows: m.rows,
+                        cols: m.cols,
+                        lower: matches!(m.support, Support::Lower),
+                        u: Vec::new(),
+                        s: Vec::new(),
+                        v: Vec::new(),
+                    },
+                    0.0,
+                ));
+            }
+            decompose(&m, tol[c], max_rank)
+                .map_err(|_| ())
+                .or_else(|()| {
+                    report_svd_fallback(&m);
+                    Err(factorize(&m, tol[c], max_rank))
+                })
+        })
+        .collect();
+    let mut low: Vec<LowRank> = Vec::with_capacity(3);
+    let mut states: [Option<Svd>; 3] = [None, None, None];
+    let mut dev = [0.0f64; 3];
+    for (c, r) in done.into_iter().enumerate() {
+        match r {
+            Ok((sv, err)) => {
+                dev[c] = err;
+                low.push(sv.low_rank(err));
+                states[c] = Some(sv);
+            }
+            Err(fit) => {
+                dev[c] = fit.max_abs;
+                low.push(fit);
+            }
+        }
+    }
+    let rel = rel_of(&dev, &comp.scale);
+    let ranks = [low[0].rank(), low[1].rank(), low[2].rank()];
+    if rel.iter().any(|r| *r > tol_rel) {
+        report_unmet_twotime_tol(rel, tol_rel, ranks);
+    }
+    let mut fits = low.into_iter();
+    let low = [
+        fits.next().expect("three components"),
+        fits.next().expect("three components"),
+        fits.next().expect("three components"),
+    ];
+    let states = match states {
+        [Some(a), Some(b), Some(c)] => Some([a, b, c]),
+        _ => None,
+    };
+    Scratch {
+        low,
+        states,
+        dev,
+        rel,
+        scale: comp.scale,
+    }
+}
+
+/// The smallest prefix of the singular values of `sv` whose largest
+/// residual on the support of `m` (the equal-time entries of a triangle
+/// aside, see [`decompose`]) is within `tol_abs`, and that
+/// residual; `None` when the prefix allowed (at most `max_rank` terms)
+/// is not within the tolerance.
+fn truncate_to_tolerance(
+    sv: &Svd,
+    m: &Masked,
+    tol_abs: f64,
+    max_rank: usize,
+) -> Option<(usize, f64)> {
+    let mut res: Vec<Complex> = m.data.to_vec();
+    let lower = matches!(m.support, Support::Lower);
+    let (cols, mut err) = (m.cols, m.max_abs());
+    for k in 0..sv.rank().min(max_rank) {
+        let mut worst = 0.0f64;
+        for i in 0..m.rows {
+            for j in m.row_cols(i) {
+                if lower && j == i {
+                    continue;
+                }
+                let r = &mut res[i * cols + j];
+                *r -= sv.u[k][i] * sv.v[k][j].conj() * sv.s[k];
+                let v = r.abs_sqr();
+                if v > worst || v.is_nan() {
+                    worst = v;
+                }
+            }
+        }
+        err = worst.sqrt();
+        if err <= tol_abs {
+            return Some((k + 1, err));
+        }
+    }
+    let k = sv.rank().min(max_rank);
+    (err <= tol_abs).then_some((k, err))
+}
+
+/// The separable form of one component with a row appended,
+/// `M' = [[M], [d]]`. A zero row adds no term. Below [`FOLD_MAX_RANK`]
+/// the row is folded into the kept terms: projected onto their right
+/// factors, what lies beyond their span a term of its own, and the terms
+/// rotated back to singular vectors ([`canonicalize`]), so that a row
+/// within the span adds no term and the smallest prefix within the
+/// tolerance can drop what became redundant. At a larger rank the
+/// rotation would cost more than it saves and the row is a term of its
+/// own (the unit vector of the row as its left factor, its conjugate as
+/// its right one): nothing of the kept terms is touched and no
+/// decomposition is made; such terms are exact rows rather than singular
+/// vectors and the next decomposition from scratch replaces them.
+fn append_row(sv: &Svd, d: &[Complex]) -> Result<Svd, String> {
+    debug_assert_eq!(d.len(), sv.cols);
+    let grown = |mut base: Svd| {
+        for u in &mut base.u {
+            u.push(Complex::ZERO);
+        }
+        base.rows += 1;
+        base
+    };
+    if d.iter().all(|x| *x == Complex::ZERO) {
+        return Ok(grown(sv.clone()));
+    }
+    if sv.rank() >= FOLD_MAX_RANK {
+        let mut out = grown(sv.clone());
+        // the terms read `u[i] s conj(v[j])`: the conjugate right factor carries the row
+        let mut e = vec![Complex::ZERO; out.rows];
+        e[sv.rows] = Complex::new(1.0, 0.0);
+        out.u.push(e);
+        out.s.push(1.0);
+        out.v.push(d.iter().map(|x| x.conj()).collect());
+        return Ok(out);
+    }
+    // the projection needs orthonormal right factors: the kept terms may
+    // have been appended as they were
+    let mut out = grown(canonicalize(sv)?);
+    let norm = |x: &[Complex]| x.iter().map(|z| z.abs_sqr()).sum::<f64>().sqrt();
+    let mut rest = d.to_vec();
+    for q in 0..out.rank() {
+        // d = sum_q x_q conj(v_q) + rest over the span of the right factors
+        let x: Complex = d.iter().zip(&out.v[q]).map(|(a, b)| *a * *b).sum();
+        out.u[q][sv.rows] = x / out.s[q];
+        for j in 0..out.cols {
+            rest[j] -= x * out.v[q][j].conj();
+        }
+    }
+    let rho = norm(&rest);
+    if rho > 64.0 * f64::EPSILON * norm(d) {
+        let mut u = vec![Complex::ZERO; out.rows];
+        u[sv.rows] = Complex::ONE;
+        out.u.push(u);
+        out.s.push(rho);
+        out.v.push(rest.iter().map(|z| z.conj() / rho).collect());
+    }
+    canonicalize(&out)
+}
+
+/// Rank up to which a new row is folded into the kept terms of a line
+/// ([`append_row`]): projected onto their right factors and the terms
+/// rotated back to singular vectors by one Jacobi decomposition of a
+/// (rank + 1) x (rank + 1) matrix, which keeps the rank at the optimal
+/// one (a bath of `p` poles stays at rank `p` however many rows are
+/// appended). The rotation grows as the cube of the rank and would cost
+/// more than the terms it saves at a larger rank; there the terms
+/// appended as they are wait for the periodic decomposition from
+/// scratch.
+const FOLD_MAX_RANK: usize = 32;
+
+/// Modified Gram–Schmidt on the columns of a matrix, in place: the
+/// columns come out orthonormal and the returned upper triangle `r` the
+/// coefficients, `column q = sum_{p <= q} new column p r[p][q]` (two
+/// passes keep the columns orthogonal down to rounding level). A column
+/// within the rounding level of the span of the ones before it has no
+/// direction of its own: it comes out zero with a zero diagonal
+/// coefficient, its coefficients onto the earlier columns kept.
+fn gram_schmidt(cols: &mut [Vec<Complex>]) -> Vec<Vec<Complex>> {
+    let k = cols.len();
+    let m = cols.first().map_or(0, |c| c.len());
+    let mut r = vec![vec![Complex::ZERO; k]; k];
+    for q in 0..k {
+        let before: f64 = cols[q].iter().map(|x| x.abs_sqr()).sum();
+        if before == 0.0 {
+            continue;
+        }
+        for _ in 0..2 {
+            for p in 0..q {
+                let a: Complex = cols[p]
+                    .iter()
+                    .zip(&cols[q])
+                    .map(|(x, y)| x.conj() * *y)
+                    .sum();
+                if a == Complex::ZERO {
+                    continue;
+                }
+                r[p][q] += a;
+                for i in 0..m {
+                    let t = a * cols[p][i];
+                    cols[q][i] -= t;
+                }
+            }
+        }
+        let after: f64 = cols[q].iter().map(|x| x.abs_sqr()).sum();
+        let norm = after.sqrt();
+        if norm <= 64.0 * f64::EPSILON * before.sqrt() {
+            for x in &mut cols[q] {
+                *x = Complex::ZERO;
+            }
+            continue;
+        }
+        r[q][q] = Complex::new(norm, 0.0);
+        for x in &mut cols[q] {
+            *x = *x / norm;
+        }
+    }
+    r
+}
+
+/// The singular value form of a separable state whose factors are no
+/// longer orthonormal singular vectors (terms appended as they were, or
+/// the entries of a removed row taken off them): the columns of each
+/// factor are orthonormalized ([`gram_schmidt`]), which leaves a
+/// (rank x rank) coupling matrix between the two new bases, and that
+/// matrix is decomposed ([`svd_columns`]). Errors when the Jacobi
+/// iteration does not converge.
+fn canonicalize(sv: &Svd) -> Result<Svd, String> {
+    let k = sv.rank();
+    let (mut qa, mut qb) = (sv.u.clone(), sv.v.clone());
+    let mut out = Svd {
+        rows: sv.rows,
+        cols: sv.cols,
+        lower: sv.lower,
+        u: Vec::new(),
+        s: Vec::new(),
+        v: Vec::new(),
+    };
+    if k == 0 {
+        return Ok(out);
+    }
+    let ra = gram_schmidt(&mut qa);
+    let rb = gram_schmidt(&mut qb);
+    // coupling[i][j] = sum_p ra[i][p] s[p] conj(rb[j][p])
+    let coupling: Vec<Vec<Complex>> = (0..k)
+        .map(|j| {
+            (0..k)
+                .map(|i| (0..k).map(|p| ra[i][p] * sv.s[p] * rb[j][p].conj()).sum())
+                .collect()
+        })
+        .collect();
+    let (sigma, left, right) = svd_columns(coupling)?;
+    for q in 0..sigma.len() {
+        if !(sigma[q] > 0.0) {
+            break;
+        }
+        let fold = |basis: &[Vec<Complex>], w: &[Complex]| -> Vec<Complex> {
+            (0..basis[0].len())
+                .map(|i| (0..k).map(|p| basis[p][i] * w[p]).sum())
+                .collect()
+        };
+        out.u.push(fold(&qa, &left[q]));
+        out.v.push(fold(&qb, &right[q]));
+        out.s.push(sigma[q]);
+    }
+    Ok(out)
+}
+
+/// The decompositions `states` of a window with their last row (a
+/// triangle also the column of its Hermitian mirror) removed: those of
+/// the window with one row less. The terms that carried the removed row
+/// alone are empty and dropped; the surviving terms of a rotated state
+/// ([`append_row`]) are brought back to singular vectors, since taking
+/// entries off their factors spoils their orthogonality
+/// ([`canonicalize`]); when that fails they are left as they are and the
+/// deviation checked at the next use decides.
+fn trimmed(states: &[Svd; 3]) -> [Svd; 3] {
+    let mut out = states.clone();
+    for s in &mut out {
+        let cols = if s.lower { s.cols - 1 } else { s.cols };
+        s.rows -= 1;
+        s.cols = cols;
+        for u in &mut s.u {
+            u.truncate(s.rows);
+        }
+        for v in &mut s.v {
+            v.truncate(cols);
+        }
+    }
+    // the terms that carried the removed row (or column) alone are empty now
+    for s in &mut out {
+        let mut u = Vec::with_capacity(s.rank());
+        let mut w = Vec::with_capacity(s.rank());
+        let mut v = Vec::with_capacity(s.rank());
+        for q in 0..s.rank() {
+            let live = s.u[q].iter().any(|x| *x != Complex::ZERO)
+                && s.v[q].iter().any(|x| *x != Complex::ZERO);
+            if live {
+                u.push(std::mem::take(&mut s.u[q]));
+                w.push(s.s[q]);
+                v.push(std::mem::take(&mut s.v[q]));
+            }
+        }
+        s.u = u;
+        s.s = w;
+        s.v = v;
+        if s.rank() < FOLD_MAX_RANK {
+            if let Ok(renewed) = canonicalize(s) {
+                *s = renewed;
+            }
+        }
+    }
+    out
+}
+
+/// The separable forms of the window of `comp` from those `prev` of a
+/// smaller window: every component takes its rows from the one `prev`
+/// ends at, one at a time, each as a term of its own ([`append_row`]; a
+/// triangle also the column of its Hermitian mirror, so that the
+/// completed matrix is the one the decomposition from scratch
+/// decomposes) and keeps the smallest prefix of terms within the
+/// tolerance; `None` when a component has no such prefix. The
+/// returned deviations are absolute.
+fn extend(
+    prev: &[Svd; 3],
+    comp: &Components,
+    tol: &[f64; 3],
+    max_rank: usize,
+) -> Option<([Svd; 3], [f64; 3])> {
+    let conjugated = |x: &[Vec<Complex>]| -> Vec<Vec<Complex>> {
+        x.iter()
+            .map(|v| v.iter().map(|y| y.conj()).collect())
+            .collect()
+    };
+    let size = comp.size;
+    let first = prev[0].rows;
+    let mut states = Vec::with_capacity(3);
+    let mut dev = [0.0f64; 3];
+    for c in 0..3 {
+        let m = comp.masked(c);
+        let triangle = m.support == Support::Lower;
+        let mut sv = prev[c].clone();
+        for r in first..size {
+            let last = comp.row(c, r);
+            // the new row of a triangle without its equal-time entry, which
+            // is the entry of the column appended below
+            let row = if triangle { &last[..r] } else { last };
+            sv = append_row(&sv, row).ok()?;
+            if triangle {
+                // the last column of the completed square is the mirror of
+                // the new row, `-K(new, i)^*` above its diagonal entry:
+                // append it as a row of the (plain) transpose
+                let mirror: Vec<Complex> = (0..r)
+                    .map(|i| -last[i].conj())
+                    .chain(std::iter::once(last[r]))
+                    .collect();
+                let flipped = Svd {
+                    rows: sv.cols,
+                    cols: sv.rows,
+                    lower: false,
+                    u: conjugated(&sv.v),
+                    s: sv.s.clone(),
+                    v: conjugated(&sv.u),
+                };
+                let grown = append_row(&flipped, &mirror).ok()?;
+                // back to the matrix (the plain transpose of the grown
+                // state): the factors swap and are conjugated
+                let (rows, cols) = (grown.cols, grown.rows);
+                let Svd { u, s, v, .. } = grown;
+                sv = Svd {
+                    rows,
+                    cols,
+                    lower: true,
+                    u: conjugated(&v),
+                    s,
+                    v: conjugated(&u),
+                };
+            }
+        }
+        let (k, err) = truncate_to_tolerance(&sv, &m, tol[c], max_rank)?;
+        sv.truncate(k);
+        dev[c] = err;
+        states.push(sv);
+    }
+    let states: [Svd; 3] = states.try_into().ok()?;
+    Some((states, dev))
+}
+
+/// Largest deviation of the decompositions of a window from the data
+/// of `comp` (whose window contains it), per component.
+/// The decompositions of the backward channel of a fermion bath from
+/// those `fwd` of its forward channel: the driver keeps the backward
+/// channel the adjoint mirror of the forward one
+/// (`crate::dmft::set_bwd_from_fwd_tstp`), so the greater component of
+/// the backward channel is the lesser one of the forward channel and vice
+/// versa, and its mixed component is the conjugate of the forward one
+/// along the reversed Matsubara axis.
+fn mirrored(fwd: &[Svd; 3]) -> [Svd; 3] {
+    let flip = |sv: &Svd| Svd {
+        rows: sv.rows,
+        cols: sv.cols,
+        lower: sv.lower,
+        u: sv
+            .u
+            .iter()
+            .map(|c| c.iter().map(|x| x.conj()).collect())
+            .collect(),
+        s: sv.s.clone(),
+        v: sv
+            .v
+            .iter()
+            .map(|c| c.iter().rev().map(|x| x.conj()).collect())
+            .collect(),
+    };
+    [fwd[1].clone(), fwd[0].clone(), flip(&fwd[2])]
+}
+
+fn deviations(states: &[Svd; 3], comp: &Components) -> [f64; 3] {
+    let mut out = [0.0f64; 3];
+    for c in 0..3 {
+        let (data, stride) = match c {
+            0 => (&comp.gtr[..], comp.size),
+            1 => (&comp.les[..], comp.size),
+            _ => (&comp.tv[..], comp.ntau),
+        };
+        out[c] = states[c].deviation(data, stride);
+    }
+    out
+}
+
+/// Relative deviations `dev / scale` per component.
+fn rel_of(dev: &[f64; 3], scale: &[f64; 3]) -> [f64; 3] {
+    let mut out = [0.0f64; 3];
+    for c in 0..3 {
+        out[c] = if scale[c] > 0.0 {
+            dev[c] / scale[c]
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+/// Windows completed between two decompositions from scratch of a
+/// channel: the incremental update is exact up to rounding, this bounds
+/// the rounding and the truncation inherited from one window to the
+/// next.
+const REBUILD_EVERY: usize = 32;
+
+/// The decompositions of the lines of one channel across the real-time
+/// steps: those of the window `n` are completed from those of `n - 1`
+/// by their new row instead of being made again from the stored data.
+struct Cached {
+    /// address of the channel's data, its Matsubara points, and the
+    /// tolerance and rank cap the lines are made for
+    key: (usize, usize, u64, usize),
+    /// decompositions of a smaller window (while kept) and `n`
+    prev: Option<Box<[Svd; 3]>>,
+    cur: [Svd; 3],
+    /// largest residuals of the components of `cur`, absolute
+    dev: [f64; 3],
+    n: usize,
+    /// windows completed since the last decomposition from scratch
+    since_full: usize,
+}
+
+/// The lines of the solver's channels across the real-time steps, so
+/// that the self-energy and the Green's functions of a step share them
+/// and that a step completes the lines of the previous one by its new
+/// row (an incremental singular value decomposition) instead of
+/// decomposing the stored data again.
+#[derive(Default)]
+pub(crate) struct LineCache {
+    entries: Vec<Cached>,
+    /// decompositions from scratch (a diagnostic of the tests).
+    #[cfg(test)]
+    pub from_scratch: usize,
+    /// uses of the kept window, completed windows, failed completions
+    /// and rebuilds forced by [`REBUILD_EVERY`] (diagnostics of the
+    /// tests).
+    #[cfg(test)]
+    pub reused: usize,
+    #[cfg(test)]
+    pub extended: usize,
+    #[cfg(test)]
+    pub extend_failed: usize,
+    #[cfg(test)]
+    pub periodic: usize,
+    /// lines of backward channels made from their forward ones (a
+    /// diagnostic of the tests).
+    #[cfg(test)]
+    pub mirrored: usize,
+}
+
+impl LineCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The line of `lam` on `0..=n` to the relative tolerance `tol_rel`
+    /// (of the largest magnitude on each support), up to the rank
+    /// `max_rank`.
+    ///
+    /// The kept decompositions are used only when they reproduce the
+    /// stored data of their window within the tolerance (checked over
+    /// the whole support at every use), so data rewritten under the
+    /// same address is never read through a stale line. A window is
+    /// completed from the one before it, or made from scratch when
+    /// none applies, every [`REBUILD_EVERY`] completed windows, and
+    /// when the completed decompositions do not reach the tolerance.
+    /// A kept window whose data changed in its last row alone (the
+    /// driver rewrites that row after the last line of a step was made)
+    /// is used with that row aside, as the window before it.
+    pub fn line<'a>(
+        &mut self,
+        lam: &'a ContourGreen,
+        n: usize,
+        tol_rel: f64,
+        max_rank: usize,
+    ) -> TwoTimeLine<'a> {
+        let comp = Components::read(lam, n);
+        let tol = comp.tolerances(tol_rel);
+        let key = (
+            lam as *const ContourGreen as usize,
+            comp.ntau,
+            tol_rel.to_bits(),
+            max_rank,
+        );
+        let pos = self.entries.iter().position(|e| e.key == key);
+        // the kept decompositions that reproduce the data: the states,
+        // their window, their deviations and the number of windows
+        // completed since the last decomposition from scratch. The last
+        // row of the kept window is set aside when the data changed
+        // there: the driver's inner iterations of a step keep rewriting
+        // the row of that step, the last one after its line was made, so
+        // the line of the next step finds the kept window changed in
+        // that row alone; it is then the decomposition of the window
+        // before that row.
+        let mut base: Option<([Svd; 3], usize, [f64; 3], usize)> = None;
+        if let Some(p) = pos {
+            let e = &self.entries[p];
+            let reproduces = |s: &[Svd; 3]| {
+                if s[0].rows > comp.size {
+                    return (false, [f64::INFINITY; 3]);
+                }
+                let dev = deviations(s, &comp);
+                (dev.iter().zip(tol).all(|(d, t)| *d <= t), dev)
+            };
+            let (ok, dev) = reproduces(&e.cur);
+            if ok && e.since_full <= REBUILD_EVERY {
+                base = Some((e.cur.clone(), e.n, dev, e.since_full));
+            } else if e.cur[0].rows >= 2 && e.since_full <= REBUILD_EVERY {
+                let cut = trimmed(&e.cur);
+                let (ok, dev) = reproduces(&cut);
+                if ok {
+                    base = Some((cut, e.cur[0].rows - 2, dev, e.since_full));
+                }
+            }
+            if base.is_none() && e.since_full <= REBUILD_EVERY {
+                if let Some(prev) = e.prev.as_deref() {
+                    let (ok, dev) = reproduces(prev);
+                    if ok {
+                        base = Some((prev.clone(), prev[0].rows - 1, dev, e.since_full));
+                    }
+                }
+            }
+        }
+        // whether a decomposition from scratch here is the periodic one
+        #[cfg(test)]
+        let periodic = pos
+            .map(|p| self.entries[p].since_full > REBUILD_EVERY)
+            .unwrap_or(false);
+        // the line's decompositions and deviations, and whether the
+        // window was completed from a smaller one
+        let kept: Option<([Svd; 3], [f64; 3], bool)> = match &base {
+            Some((s, nb, dev, _)) if *nb == n => {
+                #[cfg(test)]
+                {
+                    self.reused += 1;
+                }
+                Some((s.clone(), *dev, false))
+            }
+            Some((s, nb, _, _)) if *nb < n => {
+                let done = extend(s, &comp, &tol, max_rank);
+                #[cfg(test)]
+                {
+                    if done.is_some() {
+                        self.extended += 1;
+                    } else {
+                        self.extend_failed += 1;
+                    }
+                }
+                done.map(|(cur, dev)| (cur, dev, true))
+            }
+            _ => None,
+        };
+        let (states, dev, scale) = match kept {
+            Some((cur, dev, completed)) => {
+                let e = &mut self.entries[pos.expect("the kept channel")];
+                if completed {
+                    let (prev, _, _, since) = base.take().expect("completed from a kept window");
+                    e.prev = Some(Box::new(prev));
+                    e.since_full = since + 1;
+                }
+                e.n = n;
+                e.cur = cur;
+                e.dev = dev;
+                (e.cur.clone(), e.dev, comp.scale)
+            }
+            None => {
+                // the START window is decomposed again whenever the outer
+                // loop rewrites the bath: only a real-time window that is
+                // not the periodic rebuild is reported
+                #[cfg(test)]
+                if let Some(p) = pos {
+                    let e = &self.entries[p];
+                    if !periodic && e.n > comp.ntau {
+                        eprintln!(
+                            "line cache: window {n} decomposed from scratch (kept window {}, {} windows since the last one from scratch; deviations {:?}, its last row aside {:?}, tolerances {:?})",
+                            e.n,
+                            e.since_full,
+                            deviations(&e.cur, &comp),
+                            deviations(&trimmed(&e.cur), &comp),
+                            tol
+                        );
+                    }
+                }
+                let s = from_scratch(lam, n, tol_rel, max_rank);
+                #[cfg(test)]
+                {
+                    self.from_scratch += 1;
+                    if periodic {
+                        self.periodic += 1;
+                    }
+                }
+                let states = match s.states {
+                    Some(states) => states,
+                    None => {
+                        // no singular value form: nothing to keep
+                        self.entries.retain(|e| e.key != key);
+                        return TwoTimeLine::from_low_rank(lam, s.low, s.rel);
+                    }
+                };
+                let entry = Cached {
+                    key,
+                    prev: None,
+                    cur: states.clone(),
+                    dev: s.dev,
+                    n,
+                    since_full: 0,
+                };
+                match pos {
+                    Some(p) => self.entries[p] = entry,
+                    None => self.entries.push(entry),
+                }
+                (states, s.dev, s.scale)
+            }
+        };
+        TwoTimeLine::from_states(lam, &states, dev, &scale)
+    }
+
+    /// The line of the backward channel `lam` on `0..=n` (the
+    /// tolerance and the rank cap as in [`Self::line`]): the mirror of the
+    /// line the cache holds for the forward channel `fwd` of the same
+    /// bath function on the same window ([`mirrored`]) when it reproduces
+    /// the stored data of `lam` within the tolerance, checked over the
+    /// whole support; otherwise the line made of `lam` itself.
+    pub fn mirror_line<'a>(
+        &mut self,
+        lam: &'a ContourGreen,
+        fwd: &'a ContourGreen,
+        n: usize,
+        tol_rel: f64,
+        max_rank: usize,
+    ) -> TwoTimeLine<'a> {
+        let comp = Components::read(lam, n);
+        let tol = comp.tolerances(tol_rel);
+        let key_of = |g: &ContourGreen| {
+            (
+                g as *const ContourGreen as usize,
+                comp.ntau,
+                tol_rel.to_bits(),
+                max_rank,
+            )
+        };
+        let within = |dev: &[f64; 3]| dev.iter().zip(tol).all(|(d, t)| *d <= t);
+        if let Some(e) = self.entries.iter().find(|e| e.key == key_of(lam)) {
+            if e.n == n {
+                let dev = deviations(&e.cur, &comp);
+                if within(&dev) {
+                    return TwoTimeLine::from_states(lam, &e.cur, dev, &comp.scale);
+                }
+            }
+        }
+        let forward = self
+            .entries
+            .iter()
+            .find(|e| e.key == key_of(fwd) && e.n == n)
+            .map(|e| mirrored(&e.cur));
+        if let Some((states, dev)) = forward
+            .as_ref()
+            .map(|states| (states, deviations(states, &comp)))
+        {
+            if within(&dev) {
+                #[cfg(test)]
+                {
+                    self.mirrored += 1;
+                }
+                return TwoTimeLine::from_states(lam, states, dev, &comp.scale);
+            }
+        }
+        self.line(lam, n, tol_rel, max_rank)
     }
 }
 
@@ -663,7 +1601,9 @@ pub(crate) struct TwoTimeLine<'a> {
     gtr: LowRank,
     les: LowRank,
     tv: LowRank,
-    /// relative residuals `(gtr, les, tv)` of the three fits
+    /// Relative residuals `(gtr, les, tv)` of the three fits; read by
+    /// the tests only.
+    #[cfg(test)]
     rel: [f64; 3],
     ntau: usize,
     sign: f64,
@@ -672,18 +1612,30 @@ pub(crate) struct TwoTimeLine<'a> {
 impl<'a> TwoTimeLine<'a> {
     /// Factorize the three components of `lam` on `0..=n` to the
     /// relative tolerance `tol_rel` (of the largest magnitude on each
-    /// support), up to the rank `max_rank`, by the cross approximation.
+    /// support), up to the rank `max_rank`, by the cross approximation
+    /// ([`factorize`]): the test route of that fitter (the kernels take
+    /// the singular value decomposition; the cross approximation is
+    /// reached in production only as its fallback).
+    #[cfg(test)]
     pub fn new(lam: &'a ContourGreen, n: usize, tol_rel: f64, max_rank: usize) -> Self {
         Self::build(lam, n, tol_rel, max_rank, factorize)
     }
 
-    /// [`Self::new`] with the factors from the truncated singular value
-    /// decomposition ([`factorize_svd`]): the optimal rank of the data,
-    /// for any bath.
+    /// The line of the kernels decomposed from scratch (the tests'
+    /// route; the solver completes its lines from one window to the
+    /// next through [`LineCache`]): the factors come from the truncated
+    /// singular value decomposition, the optimal rank of the data for
+    /// any bath.
+    #[cfg(test)]
     pub fn new_svd(lam: &'a ContourGreen, n: usize, tol_rel: f64, max_rank: usize) -> Self {
-        Self::build(lam, n, tol_rel, max_rank, factorize_svd)
+        let s = from_scratch(lam, n, tol_rel, max_rank);
+        match s.states {
+            Some(states) => Self::from_states(lam, &states, s.dev, &s.scale),
+            None => Self::from_low_rank(lam, s.low, s.rel),
+        }
     }
 
+    #[cfg(test)]
     fn build(
         lam: &'a ContourGreen,
         n: usize,
@@ -717,42 +1669,63 @@ impl<'a> TwoTimeLine<'a> {
         let (gtr_fit, rel_gtr) = fit(&gtr, size, size, Support::Lower);
         let (les_fit, rel_les) = fit(&les, size, size, Support::Lower);
         let (tv_fit, rel_tv) = fit(&tv, size, ntau, Support::Full);
-        let rel = [rel_gtr, rel_les, rel_tv];
-        if rel.iter().any(|r| *r > tol_rel) {
-            report_unmet_twotime_tol(
-                rel,
-                tol_rel,
-                [gtr_fit.rank(), les_fit.rank(), tv_fit.rank()],
-            );
-        }
-        let sign = lam.sign.as_i64() as f64;
+        Self::from_low_rank(lam, [gtr_fit, les_fit, tv_fit], [rel_gtr, rel_les, rel_tv])
+    }
+
+    fn from_low_rank(lam: &'a ContourGreen, [gtr, les, tv]: [LowRank; 3], rel: [f64; 3]) -> Self {
+        #[cfg(not(test))]
+        let _ = rel;
         TwoTimeLine {
             lam,
-            gtr: gtr_fit,
-            les: les_fit,
-            tv: tv_fit,
+            gtr,
+            les,
+            tv,
+            #[cfg(test)]
             rel,
-            ntau: ntau - 1,
-            sign,
+            ntau: lam.ntau as usize,
+            sign: lam.sign.as_i64() as f64,
         }
     }
 
-    /// Ranks `(gtr, les, tv)`.
+    /// The line of singular value forms whose largest residuals are the
+    /// absolute `dev`.
+    fn from_states(
+        lam: &'a ContourGreen,
+        states: &[Svd; 3],
+        dev: [f64; 3],
+        scale: &[f64; 3],
+    ) -> Self {
+        Self::from_low_rank(
+            lam,
+            [
+                states[0].low_rank(dev[0]),
+                states[1].low_rank(dev[1]),
+                states[2].low_rank(dev[2]),
+            ],
+            rel_of(&dev, scale),
+        )
+    }
+
+    /// Ranks `(gtr, les, tv)` (a diagnostic of the tests).
+    #[cfg(test)]
     pub fn ranks(&self) -> (usize, usize, usize) {
         (self.gtr.rank(), self.les.rank(), self.tv.rank())
     }
 
     /// Relative residuals `(gtr, les, tv)` of the three fits; the
     /// tolerance is met when every entry is at most the `tol_rel` the
-    /// line was built with.
+    /// line was built with (a diagnostic of the tests).
+    #[cfg(test)]
     pub fn relative_residuals(&self) -> [f64; 3] {
         self.rel
     }
 }
 
 impl RtLine for TwoTimeLine<'_> {
+    /// The greater component: the separable form inside the triangle,
+    /// the data at equal times (the fit does not cover those entries).
     fn gtr(&self, n: i64, j: i64) -> Complex {
-        if j <= n {
+        if j < n {
             self.gtr.at(n as usize, j as usize)
         } else {
             gtr_c(self.lam, n, j)
@@ -768,9 +1741,13 @@ impl RtLine for TwoTimeLine<'_> {
         -Complex::new(self.sign, 0.0) * self.tv(t, self.ntau as i64 - tau).conj()
     }
 
+    /// The lesser component: the separable form inside the triangle,
+    /// the data at equal times (the fit does not cover those entries).
     fn les(&self, j: i64, n: i64) -> Complex {
-        if j <= n {
+        if j < n {
             self.les.at(n as usize, j as usize)
+        } else if j == n {
+            les_c(self.lam, n, n)
         } else {
             -self.les.at(j as usize, n as usize).conj()
         }
@@ -829,6 +1806,54 @@ mod tests {
         factorize(&m, tol * m.max_abs(), rows.max(cols))
     }
 
+    /// A phonon bath read with the conventions of the line (`gtr = ret -
+    /// les^dag`, `les`, `tv`) is a smooth kernel: the free oscillator,
+    /// forward and backward channel, with a time-dependent coupling, is
+    /// a sum of two exponentials in every component, so the truncated
+    /// singular value decomposition recovers it at rank 2 and the line
+    /// reproduces the direct reads.
+    #[test]
+    fn phonon_bath_is_factorized_at_rank_two() {
+        use crate::xca_rt::{gtr_c, les_c, tv_c, vt_c};
+        let (nt, ntau, beta, h, omega) = (40usize, 16usize, 5.0, 0.1, 1.0);
+        let mut fwd = crate::boson::green_from_eps_phonon(nt, ntau, beta, h, omega);
+        // coupling quench 0.3 -> 0.2 for t > 2: the bath is not
+        // translation invariant
+        let gvec: Vec<f64> = (0..=nt + 1)
+            .map(|k| if k > 21 { 0.2 } else { 0.3 })
+            .collect();
+        crate::boson::scale_phonon(&mut fwd, &gvec);
+        let mut bwd = crate::boson::green_from_eps_phonon(nt, ntau, beta, h, omega);
+        for t in 0..=nt as i64 {
+            crate::boson::set_bwd_from_fwd_boson_tstp(t, &mut bwd, &fwd);
+        }
+        for bath in [&fwd, &bwd] {
+            let line = TwoTimeLine::new_svd(bath, nt, 1e-12, 48);
+            let (ranks, res) = (line.ranks(), line.relative_residuals());
+            eprintln!("phonon bath: ranks {ranks:?}, residuals {res:?}");
+            assert_eq!(ranks, (2, 2, 2), "two exponentials per component");
+            assert!(res.iter().all(|r| *r < 1e-12), "residuals {res:?}");
+            let (mut scale, mut worst) = (0.0f64, 0.0f64);
+            let mut check = |a: Complex, b: Complex| {
+                scale = scale.max(b.abs());
+                worst = worst.max((a - b).abs());
+            };
+            for i in 0..=nt as i64 {
+                for j in 0..=i {
+                    check(line.gtr(i, j), gtr_c(bath, i, j));
+                    check(line.les(j, i), les_c(bath, j, i));
+                }
+                for m in 0..=ntau as i64 {
+                    check(line.tv(i, m), tv_c(bath, i, m));
+                    check(line.vt(m, i), vt_c(bath, m, i));
+                }
+            }
+            let rel = worst / scale;
+            eprintln!("phonon bath: line reads vs direct reads, worst rel dev {rel:.3e}");
+            assert!(rel < 1e-12, "line reads deviate by {rel:.3e}");
+        }
+    }
+
     #[test]
     fn exact_low_rank_is_recovered() {
         let n = 12usize;
@@ -881,7 +1906,6 @@ mod tests {
     /// Two-pole time-translation invariant bath on a real-time grid.
     struct Bath {
         nt: usize,
-        contour: Contour,
         lam: ContourGreen,
     }
 
@@ -921,11 +1945,7 @@ mod tests {
                             .sum::<Complex>();
                 }
             }
-            Bath {
-                nt,
-                contour,
-                lam,
-            }
+            Bath { nt, lam }
         }
     }
 
@@ -958,9 +1978,304 @@ mod tests {
                     let (profile, factor) = line.vt_term(q);
                     acc += factor[t] * profile[m as usize];
                 }
-                assert!((acc - line.vt(m, t as i64)).abs() < 1e-12, "vt term {t} {m}");
+                assert!(
+                    (acc - line.vt(m, t as i64)).abs() < 1e-12,
+                    "vt term {t} {m}"
+                );
             }
         }
+    }
+
+    /// A smooth channel that is not translation invariant: greater and
+    /// lesser `-i` times a smooth symmetric kernel (so that the
+    /// completed triangles are smooth and of an intermediate rank),
+    /// mixed `-i` times a smooth function of the two times, stored as
+    /// the line reads them (`gtr = ret - les^dag` in the triangle, the
+    /// contact `ret + les`): `ret = -0.7 i K` and `less = -0.3 i K`
+    /// give `gtr = -i K` and `les = -0.3 i K` everywhere.
+    fn smooth_channel(nt: usize, ntau: usize) -> ContourGreen {
+        let (h, beta) = (0.1f64, 5.0f64);
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+        let mut lam = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        // a Gaussian ridge times a smooth symmetric factor: smooth, not
+        // a finite sum of separable terms, of an intermediate rank
+        let kernel = |ti: f64, tj: f64| (-(ti - tj).powi(2) / 0.3).exp() * (1.0 + ti * tj / 4.0);
+        for i in 0..=nt {
+            for j in 0..=i {
+                let (ti, tj) = (0.1 * i as f64, 0.1 * j as f64);
+                let k = kernel(ti, tj);
+                lam.ret.raw_block_at_mut(i as i64, j as i64)[0] = -Complex::I * 0.7 * k;
+                lam.less.raw_block_at_mut(j as i64, i as i64)[0] = -Complex::I * 0.3 * k;
+            }
+            for m in 0..=ntau {
+                let (ti, tau) = (0.1 * i as f64, beta * m as f64 / ntau as f64);
+                lam.lmix.raw_block_at_mut(i as i64, m as i64)[0] = -Complex::I
+                    * (-((0.7 * ti - tau).powi(2)) / 0.5).exp()
+                    * (1.0 + ti * tau / 8.0);
+            }
+        }
+        lam
+    }
+
+    /// Largest deviation of the reads of `line` from the direct reads
+    /// of `lam` over the window of the line, relative to the largest
+    /// magnitude read.
+    fn line_deviation(lam: &ContourGreen, line: &TwoTimeLine<'_>, n: usize) -> f64 {
+        let ntau = lam.ntau as usize;
+        let (mut scale, mut worst) = (0.0f64, 0.0f64);
+        let mut check = |a: Complex, b: Complex| {
+            scale = scale.max(b.abs());
+            worst = worst.max((a - b).abs());
+        };
+        for i in 0..=n as i64 {
+            for j in 0..=i {
+                check(line.gtr(i, j), gtr_c(lam, i, j));
+                check(line.les(j, i), les_c(lam, j, i));
+            }
+            for m in 0..=ntau as i64 {
+                check(line.tv(i, m), tv_c(lam, i, m));
+                check(line.vt(m, i), super::super::vt_c(lam, m, i));
+            }
+        }
+        worst / scale
+    }
+
+    /// The backward channel the driver builds from a forward one
+    /// (`dmft::set_bwd_from_fwd_tstp`) reads through the mirror of the
+    /// forward line: within the tolerance of its own data, at the ranks
+    /// of the forward line, without a decomposition from scratch. The
+    /// equal-time entries are no exception when the greater component of
+    /// the forward channel has a real part at equal times (as the solver's
+    /// does, at the 1e-8 level): the mirror differs there, by twice that
+    /// real part, and the line reads those entries from the data.
+    #[test]
+    fn backward_line_is_the_mirror_of_the_forward_one() {
+        let (nt, ntau, n, tol) = (30usize, 16usize, 20usize, 1e-10f64);
+        let mut fwd = smooth_channel(nt, ntau);
+        for i in 0..=nt {
+            fwd.ret.raw_block_at_mut(i as i64, i as i64)[0] +=
+                Complex::new(1.0e-8 * (i as f64 + 1.0), 0.0);
+        }
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, 0.1 * nt as f64, 5.0);
+        let mut bwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        for t in 0..=nt as i64 {
+            crate::dmft::set_bwd_from_fwd_tstp(t, &mut bwd, &fwd);
+        }
+        let mut cache = LineCache::new();
+        let f = cache.line(&fwd, n, tol, usize::MAX);
+        let b = cache.mirror_line(&bwd, &fwd, n, tol, usize::MAX);
+        eprintln!(
+            "forward: ranks {:?}, rel {:?}, dev {:.3e}; backward: rel {:?}, dev {:.3e}",
+            f.ranks(),
+            f.relative_residuals(),
+            line_deviation(&fwd, &f, n),
+            b.relative_residuals(),
+            line_deviation(&bwd, &b, n)
+        );
+        assert_eq!(cache.mirrored, 1, "the backward line is mirrored");
+        assert_eq!(cache.from_scratch, 1, "only the forward line is decomposed");
+        // the greater and the lesser components are swapped
+        assert_eq!(b.ranks(), (f.ranks().1, f.ranks().0, f.ranks().2));
+        assert!(line_deviation(&bwd, &b, n) <= tol);
+        // the equal-time entries are the data themselves, on either line
+        for i in 0..=n as i64 {
+            assert_eq!(b.gtr(i, i), gtr_c(&bwd, i, i));
+            assert_eq!(b.les(i, i), les_c(&bwd, i, i));
+            assert_eq!(f.gtr(i, i), gtr_c(&fwd, i, i));
+            assert_eq!(f.les(i, i), les_c(&fwd, i, i));
+        }
+    }
+
+    /// Rewrite the real-time row `t` of the channel (its greater and
+    /// lesser components), as the driver's inner iterations of a step do.
+    fn rewrite_row(lam: &mut ContourGreen, t: usize) {
+        let d = Complex::new(3.0e-3, -1.0e-3);
+        for j in 0..=t {
+            lam.ret.raw_block_at_mut(t as i64, j as i64)[0] += d;
+            lam.less.raw_block_at_mut(j as i64, t as i64)[0] -= d;
+        }
+    }
+
+    /// A channel whose last row is rewritten after its line was made (the
+    /// driver's last inner iteration of a step writes that row once more):
+    /// the lines that follow are completed from the kept decompositions
+    /// with that row aside, without a decomposition from scratch.
+    #[test]
+    fn a_rewritten_last_row_costs_no_decomposition_from_scratch() {
+        let (nt, ntau, n, tol) = (30usize, 16usize, 20usize, 1e-10f64);
+        let mut lam = smooth_channel(nt, ntau);
+        let mut cache = LineCache::new();
+        let _ = cache.line(&lam, n - 2, tol, usize::MAX);
+        let _ = cache.line(&lam, n - 1, tol, usize::MAX);
+        rewrite_row(&mut lam, n - 1);
+        let before = cache.from_scratch;
+        // the first inner iteration of the next step
+        let l = cache.line(&lam, n, tol, usize::MAX);
+        assert_eq!(
+            cache.from_scratch, before,
+            "the next window is completed from the kept one, its last row aside"
+        );
+        assert!(line_deviation(&lam, &l, n) <= tol);
+        // the second inner iteration of that step: its row is rewritten
+        rewrite_row(&mut lam, n);
+        let l = cache.line(&lam, n, tol, usize::MAX);
+        assert_eq!(
+            cache.from_scratch, before,
+            "the same window is completed from its own line, its last row aside"
+        );
+        assert!(line_deviation(&lam, &l, n) <= tol);
+    }
+
+    /// A channel whose window grows one row at a time (fewer windows
+    /// than the periodic rebuild): the line of every window is completed
+    /// from the one before it, stays within the tolerance like a
+    /// decomposition from scratch, and keeps a rank close to the optimal
+    /// one.
+    #[test]
+    fn completed_lines_track_the_lines_decomposed_from_scratch() {
+        let (nt, ntau, tol) = (30usize, 16usize, 1e-10f64);
+        let lam = smooth_channel(nt, ntau);
+        let mut cache = LineCache::new();
+        let (mut worst_rank_excess, mut worst_rel) = (0isize, 0.0f64);
+        for n in 2..=nt {
+            let kept = cache.line(&lam, n, tol, 64);
+            let fresh = TwoTimeLine::new_svd(&lam, n, tol, 64);
+            let (rk, rs) = (kept.ranks(), fresh.ranks());
+            let rel = kept.relative_residuals();
+            eprintln!("window {n}: ranks kept {rk:?} vs from scratch {rs:?}, rel {rel:?}");
+            assert!(rel.iter().all(|r| *r <= tol), "window {n}: rel {rel:?}");
+            let dev = line_deviation(&lam, &kept, n);
+            assert!(dev <= tol, "window {n}: line reads deviate by {dev:.3e}");
+            for (k, s) in [rk.0, rk.1, rk.2].iter().zip([rs.0, rs.1, rs.2]) {
+                worst_rank_excess = worst_rank_excess.max(*k as isize - s as isize);
+            }
+            worst_rel = worst_rel.max(rel[0].max(rel[1]).max(rel[2]));
+        }
+        eprintln!("worst rank excess {worst_rank_excess}, worst rel {worst_rel:.3e}");
+        assert_eq!(
+            cache.from_scratch, 1,
+            "only the first window is decomposed from scratch"
+        );
+        assert!(
+            worst_rank_excess <= 2,
+            "the completed lines keep at most two more terms: {worst_rank_excess}"
+        );
+    }
+
+    /// The inner iterations of a time step rewrite the new row of the
+    /// bath (zero at the first one): the line of the step follows it
+    /// from the kept window of the step before, at the rank of the bath.
+    #[test]
+    fn cache_follows_the_inner_iterations_of_a_time_step() {
+        let tol = 1e-10f64;
+        let mut b = Bath::new(20, 40);
+        let mut cache = LineCache::new();
+        let _ = cache.line(&b.lam, 19, tol, 32);
+        // first inner iteration of step 20: its row is still zero
+        for j in 0..=20 {
+            b.lam.ret.raw_block_at_mut(20, j)[0] = Complex::ZERO;
+            b.lam.less.raw_block_at_mut(j, 20)[0] = Complex::ZERO;
+        }
+        for m in 0..=40 {
+            b.lam.lmix.raw_block_at_mut(20, m)[0] = Complex::ZERO;
+        }
+        let line = cache.line(&b.lam, 20, tol, 32);
+        assert_eq!(line.ranks(), (2, 2, 2), "a zero row adds no term");
+        assert!(line_deviation(&b.lam, &line, 20) <= tol);
+        // the bath writes the row of step 20
+        let fresh = Bath::new(20, 40);
+        for j in 0..=20 {
+            b.lam.ret.raw_block_at_mut(20, j)[0] = fresh.lam.ret.raw_block_at(20, j)[0];
+            b.lam.less.raw_block_at_mut(j, 20)[0] = fresh.lam.less.raw_block_at(j, 20)[0];
+        }
+        for m in 0..=40 {
+            b.lam.lmix.raw_block_at_mut(20, m)[0] = fresh.lam.lmix.raw_block_at(20, m)[0];
+        }
+        let line = cache.line(&b.lam, 20, tol, 32);
+        assert_eq!(line.ranks(), (2, 2, 2), "the rank of the two-pole bath");
+        assert!(line_deviation(&b.lam, &line, 20) <= tol);
+        assert_eq!(
+            cache.from_scratch, 1,
+            "no decomposition from scratch behind the kept window"
+        );
+    }
+
+    /// Data rewritten under the address of a kept channel (a new DMFT
+    /// iteration) is never read through the kept decompositions: the
+    /// whole window is checked against the data at every use.
+    #[test]
+    fn cache_does_not_read_rewritten_data_through_a_kept_line() {
+        let tol = 1e-10f64;
+        let mut b = Bath::new(20, 40);
+        let mut cache = LineCache::new();
+        let _ = cache.line(&b.lam, 20, tol, 32);
+        for i in 0..=20 {
+            for j in 0..=i {
+                for z in b.lam.ret.raw_block_at_mut(i, j) {
+                    *z = *z * 1.1;
+                }
+                for z in b.lam.less.raw_block_at_mut(j, i) {
+                    *z = *z * 1.1;
+                }
+            }
+            for m in 0..=40 {
+                for z in b.lam.lmix.raw_block_at_mut(i, m) {
+                    *z = *z * 1.1;
+                }
+            }
+        }
+        let line = cache.line(&b.lam, 20, tol, 32);
+        assert!(
+            line_deviation(&b.lam, &line, 20) <= tol,
+            "the line follows the rewritten data"
+        );
+        assert_eq!(
+            cache.from_scratch, 2,
+            "the rewritten window is decomposed from scratch"
+        );
+    }
+
+    /// The lines of a bath without hybridization are empty on every
+    /// window.
+    #[test]
+    fn zero_bath_lines_stay_empty_across_the_windows() {
+        let contour = Contour::new(6, 8, 1, 1, 0.6, 5.0);
+        let lam = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        let mut cache = LineCache::new();
+        for n in 1..=6 {
+            let line = cache.line(&lam, n, 1e-9, 16);
+            assert_eq!(line.ranks(), (0, 0, 0), "window {n}");
+        }
+        assert_eq!(cache.from_scratch, 1);
+    }
+
+    /// Cost of the completed lines against decompositions from scratch
+    /// on a large window.
+    #[test]
+    #[ignore = "timing diagnostic"]
+    fn completed_lines_against_decompositions_from_scratch_in_time() {
+        let (nt, ntau, tol) = (300usize, 250usize, 1e-9f64);
+        let lam = smooth_channel(nt, ntau);
+        let mut cache = LineCache::new();
+        let start = std::time::Instant::now();
+        let mut ranks = (0, 0, 0);
+        for n in 2..=nt {
+            // the self-energy and the Green's functions of a step share
+            // the line of its window
+            ranks = cache.line(&lam, n, tol, usize::MAX).ranks();
+            let _ = cache.line(&lam, n, tol, usize::MAX);
+        }
+        let completed = start.elapsed();
+        let start = std::time::Instant::now();
+        for n in (nt - 8)..=nt {
+            let _ = TwoTimeLine::new_svd(&lam, n, tol, usize::MAX);
+        }
+        let scratch = start.elapsed() / 9;
+        eprintln!(
+            "window {nt}: ranks {ranks:?}; completed lines for the windows 2..={nt} (twice each): {completed:?}; one decomposition from scratch near window {nt}: {scratch:?}"
+        );
+        assert!(cache.from_scratch <= nt / REBUILD_EVERY + 1);
+        assert!(completed < scratch * nt as u32);
     }
 
     fn fit_svd(data: &[Complex], rows: usize, cols: usize, support: Support, tol: f64) -> LowRank {

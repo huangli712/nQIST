@@ -3,79 +3,38 @@
 // Purpose : order-2 real-time XCA evaluator for MATRIX blocks
 //           (norb >= 2): the ten component families of the scalar
 //           `eval2` (ret1, vt1, les1, vt2, les2, vt3, les3..les6)
-//           mirrored line-for-line onto the stock OCA matrix
-//           primitives (sandwich / psc / pls / ptv / ptv_dir blocks,
-//           gregory_blk / conv2b_blk / lowside_blk quadrature,
-//           sigma_mat_core_blk), with every raw hybridization read
-//           (sgtr / svt / sles / stv) replaced by the LineSep
-//           pole-separated reconstruction. The line factors are
-//           SCALAR (the deltas are scalar per flavor channel); only
-//           the assembly is matrix-valued.
+//           assembled with matrix propagator blocks (sandwich /
+//           greater / lesser / tv / vt block reads, the block
+//           quadrature of `quad.rs`), with every hybridization read
+//           taken from the two-time separable line of the channel.
+//           The line factors are SCALAR (the deltas are scalar per
+//           flavor channel); only the assembly is matrix-valued.
 //
-//           Anchored by `xca2_matches_oca_realtime_twoband` against
-//           `oca::add_sigma_tstp_oca_matrix` (the PPSC-gated stock);
-//           the scalar eval2 stays the single-band production route,
-//           bit-identical (this file is reached only through the
-//           size dispatch in `add_sigma_tstp_xca2`).
+//           Reached through the size dispatch of
+//           `eval2::add_sigma_tstp_xca2_twotime_line`; anchored by
+//           the two-band tests against `oca::add_sigma_tstp_oca`.
 
 use super::eval2::{
     FAM_LES1, FAM_LES2, FAM_LES3, FAM_LES4, FAM_LES5, FAM_LES6, FAM_RET1, FAM_VT1, FAM_VT2,
-    FAM_VT3, LineRead, LineSep,
+    FAM_VT3, LineRead,
 };
-
-/// Full-family entry (all ten families; see `_fam` for the bitmask).
-pub(crate) fn add_sigma_tstp_xca2m(
-    n: i64,
-    d: &OcaSigmaDiagram,
-    pp_g: &[PseudoGreen],
-    beta: f64,
-    h: f64,
-    kt: i64,
-    integ: &Integrator,
-    fit1: &CsoeFit,
-    fit2: &CsoeFit,
-    pp_sigma: &mut [PseudoGreen],
-) {
-    add_sigma_tstp_xca2m_fam(n, d, pp_g, beta, h, kt, integ, fit1, fit2, pp_sigma, !0u32)
-}
-use super::fit::CsoeFit;
-use super::tv_c;
-use crate::oca::OcaSigmaDiagram;
-use crate::oca::{
+use super::quad::{
     conv2b_blk, gregory_blk, lowside_blk, pls_blk_into, psc_blk_into, ptv_blk_into, ptv_dir_blk,
-    sandwich, sigma_mat_core_blk,
+    sandwich,
 };
+use super::skeleton::Sigma2;
+use super::tv_c;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;
 
-/// Order-2 separated evaluator, matrix path. Adds the ret / lmix /
-/// less blocks of `pp_sigma` for one diagram at timestep `n`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn add_sigma_tstp_xca2m_fam(
-    n: i64,
-    d: &OcaSigmaDiagram,
-    pp_g: &[PseudoGreen],
-    beta: f64,
-    h: f64,
-    kt: i64,
-    integ: &Integrator,
-    fit1: &CsoeFit,
-    fit2: &CsoeFit,
-    pp_sigma: &mut [PseudoGreen],
-    fam: u32,
-) {
-    let ls1 = LineSep::new(d.lam1, fit1, h);
-    let ls2 = LineSep::new(d.lam2, fit2, h);
-    add_sigma_tstp_xca2m_lines(n, d, pp_g, beta, h, kt, integ, &ls1, &ls2, pp_sigma, fam);
-}
-
-/// [`add_sigma_tstp_xca2m_fam`] over any pair of lines providing
-/// [`LineRead`].
+/// Order-2 real-time XCA evaluator for matrix blocks over any pair of
+/// lines providing [`LineRead`]. Adds the ret / lmix / less blocks of
+/// `pp_sigma` for one diagram at timestep `n`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
     n: i64,
-    d: &OcaSigmaDiagram,
+    d: &Sigma2,
     pp_g: &[PseudoGreen],
     beta: f64,
     h: f64,
@@ -470,12 +429,15 @@ pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
                 ptv_blk_into(gc, tau, n, cdim, &mut pv);
                 gc_vt[(tau as usize) * nc..(tau as usize + 1) * nc].copy_from_slice(&pv);
             }
+            // the per-tau vt coefficients of line 2 of every term, once
+            let profiles: Vec<Vec<Complex>> = (0..ls2.vt_nterms())
+                .map(|l| ls2.vt_profile(l, mmax as usize, nsamp))
+                .collect();
             for m in 0..=mmax {
                 let mut acc = vec![Complex::ZERO; nss];
                 for l in 0..ls2.vt_nterms() {
-                    // per-tau vt coefficients of line 2 at this term
-                    let prof = ls2.vt_profile(l, mmax as usize, nsamp);
-                    let core = sigma_mat_core_blk(
+                    let prof = &profiles[l];
+                    let core = super::quad::mat_core_blk(
                         m as usize,
                         kt as usize,
                         mmax as usize,
@@ -483,12 +445,15 @@ pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
                         gb.mat.raw(),
                         &gc_vt,
                         lam1.mat.raw(),
-                        &prof,
+                        prof,
                         adim,
                         bdim,
                         cdim,
                         sdim,
-                        d,
+                        d.op1.raw(),
+                        d.op2.raw(),
+                        d.op3.raw(),
+                        d.op4.raw(),
                         integ,
                         &mut scratch,
                     );
@@ -512,6 +477,8 @@ pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
         // ---- les (3): two-level real-time gregory with les reads of both lines
         for j in (0..=n).rev() {
             let i1max = j.max(kt);
+            // the reads of line 1 at the fixed time j, once each
+            let les1_j: Vec<Complex> = (0..=n1).map(|i2| ls1.les(j, i2, nsamp)).collect();
             for i1 in 0..=i1max {
                 let mut f_bc = vec![Complex::ZERO; n11 * nbc];
                 for i2 in 0..=n1 {
@@ -528,7 +495,7 @@ pub(crate) fn add_sigma_tstp_xca2m_lines<L: LineRead>(
                         &mut t_bc,
                         &mut scratch,
                     );
-                    let s = ls1.les(j, i2, nsamp);
+                    let s = les1_j[i2 as usize];
                     let base = (i2 as usize) * nbc;
                     f_bc[base..base + nbc].copy_from_slice(&t_bc);
                     for q in 0..nbc {
