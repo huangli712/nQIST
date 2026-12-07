@@ -11,9 +11,7 @@
 //!
 //! Usage: `cargo run --release --example ed_crosscheck -- > nqist.txt`
 
-use nqist::ed::{
-    BathCoupling, EdEvolution, EdReference, PhononCoupling, PhononSpec,
-};
+use nqist::ed::{BathCoupling, EdEvolution, EdReference, PhononCoupling, PhononSpec};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hilbert::{SectorClass, build};
 
@@ -295,14 +293,7 @@ fn dump(spec: &Spec) {
     }
 
     // ---- equilibrium reference (Lehmann) ----
-    let ed = EdReference::build_with_phonon(
-        &ham_eq,
-        &hs,
-        &spec.bath,
-        &[],
-        BETA,
-        ph_eq.as_ref(),
-    );
+    let ed = EdReference::build_with_phonon(&ham_eq, &hs, &spec.bath, &[], BETA, ph_eq.as_ref());
     let emin = ed
         .eigenvalues()
         .iter()
@@ -357,7 +348,10 @@ fn dump(spec: &Spec) {
                     "les" => ed.greens_les(mode, t),
                     _ => ed.greens_gtr(mode, t),
                 };
-                println!("RTEQ {name} {kind} {mode} {t:.16e} {:.16e} {:.16e}", g.re, g.im);
+                println!(
+                    "RTEQ {name} {kind} {mode} {t:.16e} {:.16e} {:.16e}",
+                    g.re, g.im
+                );
             }
         }
     }

@@ -34,7 +34,7 @@ use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::{
     SingleBand, ThreeBand, ThreeBandKanamori, TwoBand, TwoBandKanamori,
 };
-use nqist::hilbert::{build, HilbertSpace, SectorClass};
+use nqist::hilbert::{HilbertSpace, SectorClass, build};
 use nqist::nca::{BosonBath, GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
@@ -388,7 +388,13 @@ fn run(f: &Fixture, solver: Solver, order: usize, scale: f64) -> (Outcome, Vec<f
                     .join(" ")
             })
             .collect();
-        println!("PROFILE {:?} order {} scale {}: {}", solver, order, scale, prof.join(" | "));
+        println!(
+            "PROFILE {:?} order {} scale {}: {}",
+            solver,
+            order,
+            scale,
+            prof.join(" | ")
+        );
     }
     let mut nerr = Vec::new();
     let mut derr = Vec::new();
