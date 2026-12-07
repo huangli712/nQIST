@@ -14,10 +14,10 @@
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 use nqist::dmft::set_bwd_from_fwd_mat;
-use nqist::ed::{hamiltonian_at, BathCoupling, EdEvolution, EdReference};
+use nqist::ed::{BathCoupling, EdEvolution, EdReference, hamiltonian_at};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
-use nqist::hilbert::{build, HilbertSpace, SectorClass};
+use nqist::hilbert::{HilbertSpace, SectorClass, build};
 use nqist::nca::{GfVertex, Hybridization};
 use nqist::observable;
 use nqist::solver::{ImpuritySolver, Solver};
@@ -347,12 +347,6 @@ fn check_singleband_dimer_realtime(
             hs.clone(),
             ham.clone(),
         );
-        // the real-time XCA route: the dimer bath is static (time
-        // translation invariant)
-        if solver_kind == Solver::Xca {
-            solver.rt_xca_m1 = true;
-            solver.rt_xca_m2 = order >= 2;
-        }
         solver.solve_atomic();
         let zero = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         let pairs: Vec<(ContourGreen, ContourGreen)> = (0..2)

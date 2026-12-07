@@ -128,8 +128,7 @@ fn solve_threeband(
         let mut d = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         for m in 0..=ntau {
             let t = dtau * m as f64;
-            d.mat.block_mut(m)[0] =
-                Complex::new((V[o] * vscale).powi(2) * k_tau(t, EPS_B[o]), 0.0);
+            d.mat.block_mut(m)[0] = Complex::new((V[o] * vscale).powi(2) * k_tau(t, EPS_B[o]), 0.0);
         }
         let mut c = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         set_bwd_from_fwd_mat(&mut c, &d);
@@ -160,7 +159,10 @@ fn solve_threeband(
         }
         solver.pp_step(-1, &ints);
         let g = solver.get_spgf_mat(&verts, &ints);
-        let cur: Vec<Vec<f64>> = g.iter().map(|row| row.iter().map(|z| z.re).collect()).collect();
+        let cur: Vec<Vec<f64>> = g
+            .iter()
+            .map(|row| row.iter().map(|z| z.re).collect())
+            .collect();
         if it == 0 || it % 10 == 0 {
             eprintln!(
                 "threeband-o{order} pp iter {it:3} (t {:>7.1?}): G(0) = {:.6} {:.6} {:.6}",
@@ -202,7 +204,13 @@ fn threeband_diag_profile() {
     let hs = build(3, SectorClass::SpinResolved);
     let ham = mk_ham(U_HUB, J_HUND, CRYSTAL, NT + 2);
     let dtau = BETA / NTAU as f64;
-    for (vscale, ntau) in [(1.0f64, NTAU), (0.5, NTAU), (0.25, NTAU), (0.1, NTAU), (1.0, 128)] {
+    for (vscale, ntau) in [
+        (1.0f64, NTAU),
+        (0.5, NTAU),
+        (0.25, NTAU),
+        (0.1, NTAU),
+        (1.0, 128),
+    ] {
         let ed = EdReference::build(&ham, &hs, &bath_scaled(vscale), &[], BETA);
         let g = solve_threeband(&ham, Solver::Ppsc, 1, 200, vscale, ntau);
         let step = ntau / 16;
@@ -216,10 +224,17 @@ fn threeband_diag_profile() {
             }
             let mut line = String::new();
             for m in (0..=ntau).step_by(step) {
-                let tau = if ntau == NTAU { dtau * m as f64 } else { BETA * m as f64 / ntau as f64 };
+                let tau = if ntau == NTAU {
+                    dtau * m as f64
+                } else {
+                    BETA * m as f64 / ntau as f64
+                };
                 line.push_str(&format!(" {:+.5}/{:+.5}", g[o][m], ed.greens_tau(o, tau)));
             }
-            println!("vscale {vscale} ntau {ntau} orb {o}: worst {:+.3e} at m {} | solver/ed:{}", worst.0, worst.1, line);
+            println!(
+                "vscale {vscale} ntau {ntau} orb {o}: worst {:+.3e} at m {} | solver/ed:{}",
+                worst.0, worst.1, line
+            );
         }
     }
 }
@@ -279,7 +294,10 @@ fn threeband_ed_selfchecks() {
     for m in [1usize, 16, 32, 63] {
         let tau = BETA * m as f64 / 64.0;
         let (g1, g3) = (ed_ph.greens_tau(0, tau), ed_ph.greens_tau(2, tau));
-        assert!((g1 - g3).abs() < 1e-10, "PH: G1 vs G3 at tau {tau}: {g1} vs {g3}");
+        assert!(
+            (g1 - g3).abs() < 1e-10,
+            "PH: G1 vs G3 at tau {tau}: {g1} vs {g3}"
+        );
     }
 }
 
@@ -772,7 +790,9 @@ fn check_threeband_dimer_realtime_full(
         );
         kadanoffbaym::dyson::dyson_start(&mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64);
         for tstp in (kt as i64 + 1)..=(nt_rt as i64) {
-            kadanoffbaym::dyson::dyson_timestep(tstp, &mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64);
+            kadanoffbaym::dyson::dyson_timestep(
+                tstp, &mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64,
+            );
         }
         g
     };
@@ -853,8 +873,8 @@ fn check_threeband_dimer_realtime_full(
             solver.pp_step(-1, &pp_ints);
             let g = solver.get_spgf_mat(&verts, &pp_ints);
             let cur: Vec<f64> = g.iter().flatten().map(|z| z.re).collect();
-            let converged = !last.is_empty()
-                && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
+            let converged =
+                !last.is_empty() && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
             if iter == 1 || iter % 10 == 0 || converged {
                 eprintln!(
                     "[threeband m={order} {case}] equilibrium iteration {iter}/200 finished, converged={converged}, elapsed={:.2?}",
@@ -903,8 +923,15 @@ fn check_threeband_dimer_realtime_full(
                 (obs.e_int - obs0.e_int).abs(),
                 (obs.q - obs0.q).abs(),
             ];
-            eprintln!("atomic TTI tstp {tstp}: n1 {:+.3e} n2 {:+.3e} n3 {:+.3e} e_int {:+.3e} Q {:+.3e}", parts[0], parts[1], parts[2], parts[3], parts[4]);
-            drift = drift.max(parts[0]).max(parts[1]).max(parts[2]).max(parts[3]);
+            eprintln!(
+                "atomic TTI tstp {tstp}: n1 {:+.3e} n2 {:+.3e} n3 {:+.3e} e_int {:+.3e} Q {:+.3e}",
+                parts[0], parts[1], parts[2], parts[3], parts[4]
+            );
+            drift = drift
+                .max(parts[0])
+                .max(parts[1])
+                .max(parts[2])
+                .max(parts[3]);
         }
         println!("realtime TTI drift [three-band, v=0]: {drift:.3e}");
         assert!(drift < 1e-8, "atomic leg must be stationary: {drift:.3e}");

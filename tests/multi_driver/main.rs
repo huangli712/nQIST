@@ -13,7 +13,7 @@
 use kadanoffbaym::complex::Complex;
 use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_multi};
 use nqist::hamilton::LocalHamiltonian::SingleBand;
-use nqist::hilbert::{build, SectorClass};
+use nqist::hilbert::{SectorClass, build};
 use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
 
 const BETA: f64 = 5.0;

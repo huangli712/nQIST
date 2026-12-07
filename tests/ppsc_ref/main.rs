@@ -69,9 +69,9 @@ impl Sel {
     ) -> ImpuritySolver {
         match self {
             Sel::Ppsc => ImpuritySolver::new(nt, ntau, beta, h, kt, order, hs, ham),
-            Sel::Xca => ImpuritySolver::with_solver(
-                nt, ntau, beta, h, kt, Solver::Xca, order, hs, ham,
-            ),
+            Sel::Xca => {
+                ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Xca, order, hs, ham)
+            }
         }
     }
 
@@ -172,7 +172,10 @@ impl Tol {
     /// modes, reported in the reference mode.
     fn count(self, tag: &str, got: usize, want: usize) {
         if self.trajectory {
-            assert!(self.iters(got, want), "{tag}: {got} against the reference {want}");
+            assert!(
+                self.iters(got, want),
+                "{tag}: {got} against the reference {want}"
+            );
         } else if got != want {
             eprintln!("reference only, {tag}: {got} against the reference {want}");
         }
@@ -611,7 +614,12 @@ fn check_realtime_vs_golden(mut solver: ImpuritySolver, tol: Tol) {
 
     // -- gate: obs table, all 295 rows vs run.log (<= 1e-6)
     let ref_obs: Vec<&str> = CASE.lines().filter(|l| l.starts_with("obs:")).collect();
-    assert!(tol.iters(obs_lines.len(), ref_obs.len()), concat!("obs row count", ": {} vs {}"), obs_lines.len(), ref_obs.len());
+    assert!(
+        tol.iters(obs_lines.len(), ref_obs.len()),
+        concat!("obs row count", ": {} vs {}"),
+        obs_lines.len(),
+        ref_obs.len()
+    );
     let mut max_obs_diff = 0.0f64;
     for (a, b) in obs_lines.iter().zip(&ref_obs) {
         let av: Vec<&str> = a.split_whitespace().collect();
@@ -858,8 +866,7 @@ fn oca_realtime_tiny_matches_reference() {
     check_oca_realtime_tiny(Sel::Ppsc, Tol::EXACT, GOLDEN_TINY, 40, &[0, 1, 2, 5]);
 }
 
-const GOLDEN_TINY_FINE: &str =
-    include_str!("../../data/ppsc/oca_tiny_fine/golden_tiny_fine.txt");
+const GOLDEN_TINY_FINE: &str = include_str!("../../data/ppsc/oca_tiny_fine/golden_tiny_fine.txt");
 /// Matsubara samples of the mixed component in the fine tiny dump.
 const TV_MS_FINE: [i64; 8] = [0, 1, 2, 5, 125, 248, 249, 250];
 
@@ -883,13 +890,7 @@ fn xca_oca_realtime_tiny_fine_matches_reference() {
 /// OCA real-time gate on a tiny-grid probe dump (`golden_dump`,
 /// Matsubara grid `ntau`, mixed-component samples `tv_ms`) for a solver
 /// selection.
-fn check_oca_realtime_tiny(
-    sel: Sel,
-    tol: Tol,
-    golden_dump: &str,
-    ntau: usize,
-    tv_ms: &[i64],
-) {
+fn check_oca_realtime_tiny(sel: Sel, tol: Tol, golden_dump: &str, ntau: usize, tv_ms: &[i64]) {
     use kadanoffbaym::types::{ContourGreen, GreenTimeStep, PseudoGreen};
     use nqist::dmft::{
         get_gf_verts, get_pp_ints, run_equilibrium, run_realtime, run_start_window_probe,
@@ -963,7 +964,11 @@ fn check_oca_realtime_tiny(
     let mut solver = sel.make(nt, ntau, 5.0, 0.02, kt, 2, hs, ham);
 
     let (log, mut gloc, mut delta, mut delta_cc) = run_equilibrium(&mut solver, 0.5, 1e-8, 300);
-    tol.count("equilibrium iteration count", log.iter_lines.len(), eqconv.0);
+    tol.count(
+        "equilibrium iteration count",
+        log.iter_lines.len(),
+        eqconv.0,
+    );
     assert!(
         (solver.pp_mu - eqconv.1).abs() < tol.limit(1e-10),
         "pp_mu {} vs {}",
@@ -1276,7 +1281,12 @@ fn check_oca_realtime_full(sel: Sel, tol: Tol) {
         .filter(|l| l.starts_with("obs:"))
         .collect();
     assert_eq!(ref_obs.len(), 295, "reference obs lines");
-    assert!(tol.iters(obs_lines.len(), 295), concat!("our obs lines", ": {} vs {}"), obs_lines.len(), 295);
+    assert!(
+        tol.iters(obs_lines.len(), 295),
+        concat!("our obs lines", ": {} vs {}"),
+        obs_lines.len(),
+        295
+    );
     for (a, b) in obs_lines.iter().zip(&ref_obs) {
         let av: Vec<&str> = a.split_whitespace().collect();
         let bv: Vec<&str> = b.split_whitespace().collect();
@@ -1406,7 +1416,12 @@ fn check_two_band_nca(sel: Sel, tol: Tol) {
         |_, _| {},
     );
     let ref_obs: Vec<&str> = REF.lines().filter(|l| l.starts_with("obs:")).collect();
-    assert!(tol.iters(obs_lines.len(), ref_obs.len()), concat!("obs table length", ": {} vs {}"), obs_lines.len(), ref_obs.len());
+    assert!(
+        tol.iters(obs_lines.len(), ref_obs.len()),
+        concat!("obs table length", ": {} vs {}"),
+        obs_lines.len(),
+        ref_obs.len()
+    );
     for (a, b) in obs_lines.iter().zip(&ref_obs) {
         let (av, bv): (Vec<&str>, Vec<&str>) = (
             a.split_whitespace().collect(),
@@ -1656,7 +1671,11 @@ fn check_two_band_case(sel: Sel, tol: Tol, case: &TwoBandCase) {
     let (log, mut gloc, mut delta, mut delta_cc) =
         run_equilibrium_multi(&mut solver, &tvec, &[0, 1, 2, 3], 0.5, 1e-8, 100);
     let ref_iters: Vec<&str> = REF.lines().filter(|l| l.starts_with("iter:")).collect();
-    tol.count("equilibrium iteration count", log.iter_lines.len(), ref_iters.len());
+    tol.count(
+        "equilibrium iteration count",
+        log.iter_lines.len(),
+        ref_iters.len(),
+    );
     let ref_ppmu = REF
         .lines()
         .find(|l| l.starts_with("pp_dens"))
@@ -1669,15 +1688,11 @@ fn check_two_band_case(sel: Sel, tol: Tol, case: &TwoBandCase) {
     }
 
     let obs = update_exp_vals_two_band(&solver, -1);
-    let ours_eqobs = [
-        obs.q,
-        obs.n1 + obs.n2,
-        obs.m,
-        obs.n1,
-        obs.n2,
-        obs.e_int,
-    ];
-    let ref_eqobs_line = REF.lines().find(|l| l.starts_with("eqobs:")).expect("eqobs line");
+    let ours_eqobs = [obs.q, obs.n1 + obs.n2, obs.m, obs.n1, obs.n2, obs.e_int];
+    let ref_eqobs_line = REF
+        .lines()
+        .find(|l| l.starts_with("eqobs:"))
+        .expect("eqobs line");
     let ref_eqobs: Vec<f64> = ref_eqobs_line
         .split_whitespace()
         .skip(1)
@@ -1692,7 +1707,10 @@ fn check_two_band_case(sel: Sel, tol: Tol, case: &TwoBandCase) {
         ("n2", ours_eqobs[4], ref_eqobs[4]),
         ("Eint", ours_eqobs[5], ref_eqobs[5]),
     ] {
-        eprintln!("eqobs {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})", a - b);
+        eprintln!(
+            "eqobs {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})",
+            a - b
+        );
         assert!(close(a, b), "eqobs {name}: {a} vs {b}");
     }
     if case.half_filled {
@@ -1730,7 +1748,12 @@ fn check_two_band_case(sel: Sel, tol: Tol, case: &TwoBandCase) {
         |_, _| {},
     );
     let ref_obs: Vec<&str> = REF.lines().filter(|l| l.starts_with("obs:")).collect();
-    assert!(tol.iters(obs_lines.len(), ref_obs.len()), concat!("obs table length", ": {} vs {}"), obs_lines.len(), ref_obs.len());
+    assert!(
+        tol.iters(obs_lines.len(), ref_obs.len()),
+        concat!("obs table length", ": {} vs {}"),
+        obs_lines.len(),
+        ref_obs.len()
+    );
     let mut bad = 0usize;
     for (a, b) in obs_lines.iter().zip(&ref_obs) {
         let (av, bv): (Vec<&str>, Vec<&str>) = (
@@ -1740,7 +1763,11 @@ fn check_two_band_case(sel: Sel, tol: Tol, case: &TwoBandCase) {
         assert_eq!(av[1], bv[1], "tstp mismatch");
         for q in 3..10 {
             let (ea, eb) = (av[q].parse::<f64>().unwrap(), bv[q].parse::<f64>().unwrap());
-            eprintln!("obs tstp {} col {q}: {ea:+.9e} against the reference {eb:+.9e} (diff {:+.3e})", av[1], ea - eb);
+            eprintln!(
+                "obs tstp {} col {q}: {ea:+.9e} against the reference {eb:+.9e} (diff {:+.3e})",
+                av[1],
+                ea - eb
+            );
             if !close(ea, eb) {
                 bad += 1;
             }
@@ -1909,7 +1936,10 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
             ("m", o.m, r[5]),
             ("Q", o.q, r[6]),
         ] {
-            eprintln!("{tag} {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})", a - b);
+            eprintln!(
+                "{tag} {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})",
+                a - b
+            );
             assert!(row_close(a, b), "{tag} {name}: {a} vs {b}");
         }
     };
@@ -1919,7 +1949,11 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
     let (log, mut gloc, mut delta, mut delta_cc) =
         run_equilibrium_multi(&mut solver, &tvec, &bath_map, 0.5, 1e-8, 100);
     let ref_iters: Vec<&str> = ref_log.lines().filter(|l| l.starts_with("iter:")).collect();
-    tol.count("equilibrium iteration count", log.iter_lines.len(), ref_iters.len());
+    tol.count(
+        "equilibrium iteration count",
+        log.iter_lines.len(),
+        ref_iters.len(),
+    );
     assert_eq!(ref_eq.len(), ref_iters.len(), "equilibrium observable rows");
     let ref_ppmu = ref_log
         .lines()
@@ -1951,8 +1985,15 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
         1e-8,
         100,
     );
-    let ref_start_iters: Vec<&str> = ref_log.lines().filter(|l| l.starts_with("WARMUP:")).collect();
-    tol.count("START iterations", start.start_lines.len(), ref_start_iters.len());
+    let ref_start_iters: Vec<&str> = ref_log
+        .lines()
+        .filter(|l| l.starts_with("WARMUP:"))
+        .collect();
+    tol.count(
+        "START iterations",
+        start.start_lines.len(),
+        ref_start_iters.len(),
+    );
     assert_eq!(ref_start.len(), kt + 1, "START observable rows");
     if tol.trajectory {
         for (our, r) in start.start_lines.iter().zip(&ref_start_iters) {
@@ -1962,7 +2003,11 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
     for n in 0..=kt as i64 {
         solver.update_density_matrix(n);
         let tag = format!("START tstp {n}");
-        row_ok(&tag, &update_exp_vals_three_band(&solver, n), &ref_start[n as usize]);
+        row_ok(
+            &tag,
+            &update_exp_vals_three_band(&solver, n),
+            &ref_start[n as usize],
+        );
     }
 
     // -- real-time stage (converged row of every step)
@@ -1983,9 +2028,19 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
         assert_eq!(r[0], n as f64, "real-time tstp order");
         // obs: tstp t n d1 d2 d3 m Q
         let v: Vec<&str> = our.split_whitespace().collect();
-        for (k, name, b) in [(3usize, "n", r[1]), (4, "d1", r[2]), (5, "d2", r[3]), (6, "d3", r[4]), (7, "m", r[5]), (8, "Q", r[6])] {
+        for (k, name, b) in [
+            (3usize, "n", r[1]),
+            (4, "d1", r[2]),
+            (5, "d2", r[3]),
+            (6, "d3", r[4]),
+            (7, "m", r[5]),
+            (8, "Q", r[6]),
+        ] {
             let a = v[k].parse::<f64>().unwrap();
-            eprintln!("real-time tstp {n} {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})", a - b);
+            eprintln!(
+                "real-time tstp {n} {name}: {a:+.9e} against the reference {b:+.9e} (diff {:+.3e})",
+                a - b
+            );
             assert!(close(a, b), "real-time tstp {n} {name}: {a} vs {b}");
         }
     }
@@ -2423,7 +2478,14 @@ fn holstein_sector_densities(solver: &ImpuritySolver) -> Vec<f64> {
         .collect()
 }
 
-fn check_holstein_reference(sel: Sel, tol: Tol, ref_log: &str, nt: usize, ntau: usize, order: usize) {
+fn check_holstein_reference(
+    sel: Sel,
+    tol: Tol,
+    ref_log: &str,
+    nt: usize,
+    ntau: usize,
+    order: usize,
+) {
     use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign};
     use nqist::dmft::{
         get_gf_verts, get_pp_ints, set_bwd_from_fwd_mat, set_bwd_from_fwd_tstp, set_gloc_row,
@@ -2459,17 +2521,28 @@ fn check_holstein_reference(sel: Sel, tol: Tol, ref_log: &str, nt: usize, ntau: 
                 continue;
             } else if l.starts_with("START time:") {
                 let t: Vec<&str> = l.split_whitespace().collect();
-                ref_start.push((t[2].parse().unwrap(), t[4].parse().unwrap(), t[6].parse().unwrap()));
+                ref_start.push((
+                    t[2].parse().unwrap(),
+                    t[4].parse().unwrap(),
+                    t[6].parse().unwrap(),
+                ));
             } else if l.starts_with("time: ") {
                 let t: Vec<&str> = l.split_whitespace().collect();
-                ref_rt.push((t[1].parse().unwrap(), t[3].parse().unwrap(), t[5].parse().unwrap()));
+                ref_rt.push((
+                    t[1].parse().unwrap(),
+                    t[3].parse().unwrap(),
+                    t[5].parse().unwrap(),
+                ));
             } else if l.starts_with("AT TIME") {
                 ref_not_converged += 1;
             }
             i += 1;
         }
     }
-    assert!(!ref_eq.is_empty() && !ref_rt.is_empty(), "reference sections");
+    assert!(
+        !ref_eq.is_empty() && !ref_rt.is_empty(),
+        "reference sections"
+    );
 
     // -- solver in the PPSC driver flow (plain iteration, no mixing)
     let hs = build(1, SectorClass::SpinResolved);
@@ -2630,7 +2703,10 @@ fn check_holstein_reference(sel: Sel, tol: Tol, ref_log: &str, nt: usize, ntau: 
     if tol.trajectory {
         for ((t, it, e), (rt, rit, re)) in our_rt.iter().zip(&ref_rt) {
             assert_eq!((t, it), (rt, rit), "real-time row order");
-            assert!(close(*e, *re), "real-time tstp {t} iter {it} err {e} vs {re}");
+            assert!(
+                close(*e, *re),
+                "real-time tstp {t} iter {it} err {e} vs {re}"
+            );
         }
     }
 }
@@ -2798,7 +2874,12 @@ fn check_prb96_photodoping(sel: Sel, tol: Tol) {
         |_, _| {},
     );
     let ref_obs: Vec<&str> = REF.lines().filter(|l| l.starts_with("obs:")).collect();
-    assert!(tol.iters(obs_lines.len(), ref_obs.len()), concat!("obs table length", ": {} vs {}"), obs_lines.len(), ref_obs.len());
+    assert!(
+        tol.iters(obs_lines.len(), ref_obs.len()),
+        concat!("obs table length", ": {} vs {}"),
+        obs_lines.len(),
+        ref_obs.len()
+    );
     let mut bad = 0usize;
     for (a, b) in obs_lines.iter().zip(&ref_obs) {
         let (av, bv): (Vec<&str>, Vec<&str>) = (

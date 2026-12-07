@@ -85,8 +85,7 @@ fn solve_dimer_sel(kind: Solver, order: usize, pp_iters: usize) -> Vec<f64> {
         eps_up: vec![EPS_D; NT + 2],
         eps_do: vec![0.0; NT + 2],
     };
-    let mut solver =
-        ImpuritySolver::with_solver(NT, NTAU, BETA, 0.02, 5, kind, order, hs, ham);
+    let mut solver = ImpuritySolver::with_solver(NT, NTAU, BETA, 0.02, 5, kind, order, hs, ham);
     solver.solve_atomic();
 
     let contour = Contour::new(NT as i64, NTAU as i64, 1, 1, 0.12, BETA);

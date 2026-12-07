@@ -7,18 +7,18 @@
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 use nqist::dmft::set_bwd_from_fwd_mat;
-use nqist::ed::{hamiltonian_at, BathCoupling, EdEvolution, EdReference};
+use nqist::ed::{BathCoupling, EdEvolution, EdReference, hamiltonian_at};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
-use nqist::hilbert::{build, HilbertSpace, SectorClass};
+use nqist::hilbert::{HilbertSpace, SectorClass, build};
 use nqist::nca::{GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 use nqist::spectral::{
-    integrate_spectrum, omega_grid, spectral_from_gf, spectral_from_gf_windowed,
+    Window, integrate_spectrum, omega_grid, spectral_from_gf, spectral_from_gf_windowed,
     spectral_from_greater, spectral_from_less, spectral_from_ret, spectral_from_ret_windowed,
     wigner_greater_from_gf, wigner_less_from_gf, wigner_spectral_at, wigner_spectral_from_gf,
     wigner_spectral_from_greater, wigner_spectral_from_less, wigner_spectral_from_ret,
-    wigner_spectral_series, Window,
+    wigner_spectral_series,
 };
 
 const BUDGET_LESS: f64 = 1.0e-1;
@@ -155,17 +155,8 @@ fn check_spectral_dimer_vs_ed(sel: Solver) {
         (fwd, cc)
     };
     let vts = verts(&hs);
-    let mut solver = ImpuritySolver::with_solver(
-        NT_RT,
-        NTAU,
-        BETA,
-        H_RT,
-        KT,
-        sel,
-        1,
-        hs.clone(),
-        ham.clone(),
-    );
+    let mut solver =
+        ImpuritySolver::with_solver(NT_RT, NTAU, BETA, H_RT, KT, sel, 1, hs.clone(), ham.clone());
     solver.solve_atomic();
     let pairs: Vec<(ContourGreen, ContourGreen)> =
         (0..2).map(|spin| mk_pair(&lvl[spin], V[spin])).collect();
@@ -267,14 +258,8 @@ fn check_spectral_dimer_vs_ed(sel: Solver) {
         }
         // Windowed transform: the solver's Hann spectrum is compared
         // with the exact ED ret transformed with the SAME window.
-        let a_hann = spectral_from_gf_windowed(
-            &gf[mode],
-            NT_RT as i64,
-            H_RT,
-            &omega,
-            eta,
-            Window::Hann,
-        );
+        let a_hann =
+            spectral_from_gf_windowed(&gf[mode], NT_RT as i64, H_RT, &omega, eta, Window::Hann);
         let a_hann_e = spectral_from_ret_windowed(&samples, H_RT, &omega, eta, Window::Hann);
         let mut wh = 0.0f64;
         for (&om, (&x, &y)) in omega.iter().zip(a_hann.iter().zip(&a_hann_e)) {
@@ -367,17 +352,8 @@ fn run_solver(sel: Solver, ham: &LocalHamiltonian) -> ImpuritySolver {
         (fwd, cc)
     };
     let vts = verts(&hs);
-    let mut solver = ImpuritySolver::with_solver(
-        NT_RT,
-        NTAU,
-        BETA,
-        H_RT,
-        KT,
-        sel,
-        1,
-        hs.clone(),
-        ham.clone(),
-    );
+    let mut solver =
+        ImpuritySolver::with_solver(NT_RT, NTAU, BETA, H_RT, KT, sel, 1, hs.clone(), ham.clone());
     solver.solve_atomic();
     let pairs: Vec<(ContourGreen, ContourGreen)> =
         (0..2).map(|spin| mk_pair(&lvl[spin], V[spin])).collect();

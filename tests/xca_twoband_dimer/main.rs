@@ -32,27 +32,6 @@ const EPS_B1: f64 = 0.5;
 const V2: f64 = 0.35;
 const EPS_B2: f64 = -0.8;
 
-/// Initialize the `t = 0` row (ret/les/lmix) of a pseudo-particle
-/// green from its Matsubara component. Local copy of the KB
-/// `variants::pseudo::set_t0_from_mat_pseudo` kernel, which the KB
-/// module-surface narrowing made crate-private (identical body).
-fn set_t0_from_mat_pseudo(g: &mut kadanoffbaym::types::PseudoGreen) {
-    let ntau = g.ntau;
-    let s = Complex::new(0.0, g.sign.as_i64() as f64);
-    for m in 0..=ntau {
-        let src = g.mat.block(ntau - m).to_vec();
-        for (d, x) in g.lmix.raw_block_at_mut(0, m as i64).iter_mut().zip(src) {
-            *d = s * x;
-        }
-    }
-    let l00 = g.lmix.raw_block_at(0, 0).to_vec();
-    g.less.raw_block_at_mut(0, 0).copy_from_slice(&l00);
-    let m0 = g.mat.block(0).to_vec();
-    for (d, x) in g.ret.raw_block_at_mut(0, 0).iter_mut().zip(m0) {
-        *d = Complex::I * x;
-    }
-}
-
 fn k_tau(tau: f64, w: f64) -> f64 {
     -(-w * tau).exp() / (1.0 + (-BETA * w).exp())
 }
@@ -378,15 +357,11 @@ fn kanamori_dimer_realtime_delta_quench_oca_vs_ed() {
 }
 
 /// Tier 2 gate: two-band real-time XCA(3) vs the exact 64-state
-/// unitary evolution. Measured 2026-11-24: worst |G - G_ed| =
-/// 1.625e-2 (density) / 1.371e-2 (Kanamori), budget 7e-2, in
-/// 2716 s. HEAVY - ignored for the default suite; run with
+/// unitary evolution. Measured 2026-11-24 with the retired pole-sum
+/// route: worst |G - G_ed| = 1.625e-2 (density) / 1.371e-2
+/// (Kanamori), budget 7e-2, in 2716 s. HEAVY - ignored for the
+/// default suite; run with
 /// `cargo test --release --test xca_twoband_dimer -- --ignored`.
-/// PROFILED (same date): >99.7% of the cost is inside
-/// `evalfam2m::eval_cut_m` (`update_sigma(0)` 27.06 s with cuts vs
-/// 0.087 s with `XCA_MCUT=fam:all` at nt=6/ntau=8), so caching the
-/// chain builds (~0.3%) is not the lever; anchor-level parallelism
-/// is.
 #[test]
 #[ignore = "heavy: 2716 s (nt=6, ntau=24) ED re-baseline gate; run manually"]
 fn kanamori_dimer_realtime_xca3_vs_ed() {
@@ -459,7 +434,11 @@ fn quench_series(value_eq: f64, value_q: f64, len: usize) -> Vec<f64> {
 fn check_kanamori_dimer_realtime(order: usize, nt_rt: usize, ntau: usize, checks: RealtimeChecks) {
     // `ImpuritySolver::new` semantics: the PPSC-like kernels at orders
     // 1 and 2, the XCA series from order 3
-    let sel = if order >= 3 { Solver::Xca } else { Solver::Ppsc };
+    let sel = if order >= 3 {
+        Solver::Xca
+    } else {
+        Solver::Ppsc
+    };
     check_kanamori_dimer_realtime_sel(sel, order, nt_rt, ntau, checks);
 }
 
@@ -560,7 +539,10 @@ fn check_kanamori_dimer_realtime_quench(
             hf.block_mut(tstp)[0] = Complex::new(eps, 0.0);
         }
         // NQIST_KT: diagnostic override of the Gregory order / start window
-        let kt = std::env::var("NQIST_KT").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(5);
+        let kt = std::env::var("NQIST_KT")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(5);
         kadanoffbaym::dyson::dyson_mat(
             &mut g,
             &sig,
@@ -583,7 +565,10 @@ fn check_kanamori_dimer_realtime_quench(
     eprintln!("[dimer m={order}] building bath propagators, nt={nt_rt}, ntau={ntau}");
     let lvl1 = mk_level(EPS_B1);
     let lvl2 = mk_level(EPS_B2);
-    eprintln!("[dimer m={order}] bath ready in {:.2?}", bath_start.elapsed());
+    eprintln!(
+        "[dimer m={order}] bath ready in {:.2?}",
+        bath_start.elapsed()
+    );
     let scale_green = |g: &ContourGreen, w: f64| -> ContourGreen {
         let wc = Complex::new(w, 0.0);
         let mut out = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
@@ -668,13 +653,26 @@ fn check_kanamori_dimer_realtime_quench(
         },
     ];
 
-    let run = |case: &str, ham: &nqist::hamilton::LocalHamiltonian, vscale: f64| -> ImpuritySolver {
+    let run = |case: &str,
+               ham: &nqist::hamilton::LocalHamiltonian,
+               vscale: f64|
+     -> ImpuritySolver {
         let started = Instant::now();
         eprintln!("[dimer m={order} {case}] starting equilibrium");
-        let mut solver =
-            ImpuritySolver::with_solver(nt_rt, ntau, BETA, H_RT, std::env::var("NQIST_KT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5), sel, order, hs.clone(), ham.clone());
-        solver.rt_xca_m3 = order == 3;
-        solver.rt_xca_poles = 2;
+        let mut solver = ImpuritySolver::with_solver(
+            nt_rt,
+            ntau,
+            BETA,
+            H_RT,
+            std::env::var("NQIST_KT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5),
+            sel,
+            order,
+            hs.clone(),
+            ham.clone(),
+        );
         solver.solve_atomic();
         let zero = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         let (d1, d1c) = if vscale == 0.0 {
@@ -695,452 +693,48 @@ fn check_kanamori_dimer_realtime_quench(
                 eprintln!("[dimer m={order} {case}] equilibrium iteration {iter}/200 started");
             }
             solver.pp_step(-1, &pp_ints);
-            // per-iteration mirror-sector audit of the Matsubara
-            // propagator (NOTE: the model is up-only hybridization -
-            // mirror sectors are PHYSICALLY inequivalent; this dump
-            // measures the MODEL's asymmetry, not a defect)
-            if std::env::var_os("NQIST_TTI_FIRST_ROW").is_some() && (iter <= 3 || iter % 10 == 0) {
-                for &(sa, sb) in &[(1usize, 3usize), (2usize, 6usize), (5usize, 7usize)] {
-                    let va = solver.pp_g[sa].mat.raw();
-                    let vb = solver.pp_g[sb].mat.raw();
-                    let d = va
-                        .iter()
-                        .zip(vb)
-                        .map(|(x, y)| (*x - *y).abs())
-                        .fold(0.0f64, f64::max);
-                    eprintln!(
-                        "[dimer m={order} {case}] iter {iter} mat mirror ({sa},{sb}) diff {d:.3e}"
-                    );
-                }
-            }
             let g = solver.get_spgf_mat(&verts, &pp_ints);
             let cur: Vec<f64> = g.iter().flatten().map(|z| z.re).collect();
-            let converged = !last.is_empty() && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
+            let converged =
+                !last.is_empty() && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
             if iter == 1 || iter % 10 == 0 || converged {
-                eprintln!("[dimer m={order} {case}] equilibrium iteration {iter}/200 finished in {:.2?}, converged={converged}, elapsed={:.2?}", iter_start.elapsed(), started.elapsed());
+                eprintln!(
+                    "[dimer m={order} {case}] equilibrium iteration {iter}/200 finished in {:.2?}, converged={converged}, elapsed={:.2?}",
+                    iter_start.elapsed(),
+                    started.elapsed()
+                );
             }
             if converged {
                 break;
             }
             last = cur;
         }
-        eprintln!("[dimer m={order} {case}] starting real-time propagation after {:.2?}", started.elapsed());
+        eprintln!(
+            "[dimer m={order} {case}] starting real-time propagation after {:.2?}",
+            started.elapsed()
+        );
         solver.set_t0();
-        // t=0 mirror audit BEFORE any real-time propagation (the
-        // model's up-only hybridization makes mirror sectors
-        // physically inequivalent - this measures the MODEL's
-        // asymmetry, not a defect)
-        if std::env::var_os("NQIST_TTI_FIRST_ROW").is_some() {
-        for &(sa, sb) in &[(1usize, 3usize), (2usize, 6usize), (5usize, 7usize)] {
-            let ga = &solver.pp_g[sa];
-            let gb = &solver.pp_g[sb];
-            let mut dl = 0.0f64;
-            let mut dr = 0.0f64;
-            let mut dm = 0.0f64;
-            for (x, y) in ga
-                .less
-                .raw_block_at(0, 0)
-                .iter()
-                .zip(gb.less.raw_block_at(0, 0))
-            {
-                dl = dl.max((*x - *y).abs());
-            }
-            for (x, y) in ga.ret.raw_block_at(0, 0).iter().zip(gb.ret.raw_block_at(0, 0)) {
-                dr = dr.max((*x - *y).abs());
-            }
-            for mu in 0..=ntau as i64 {
-                for (x, y) in ga
-                    .lmix
-                    .raw_block_at(0, mu)
-                    .iter()
-                    .zip(gb.lmix.raw_block_at(0, mu))
-                {
-                    dm = dm.max((*x - *y).abs());
-                }
-            }
-            eprintln!(
-                "[dimer m={order} {case}] t0 mirror ({sa},{sb}): less {dl:.3e} ret {dr:.3e} lmix {dm:.3e}"
-            );
-        }
-        }
-        if std::env::var_os("NQIST_TTI_CONTACT").is_some() && vscale != 0.0 {
-            solver.update_sigma(-1, &pp_ints);
-            let mut reference = solver.pp_sigma.clone();
-            for sigma in &mut reference {
-                set_t0_from_mat_pseudo(sigma);
-            }
-            solver.update_sigma(0, &pp_ints);
-            let full = solver.pp_sigma.clone();
-            solver.order = 2;
-            solver.update_sigma(-1, &pp_ints);
-            for sigma in &mut solver.pp_sigma {
-                set_t0_from_mat_pseudo(sigma);
-            }
-            let baseline_reference = solver.pp_sigma.clone();
-            solver.update_sigma(0, &pp_ints);
-            solver.order = order;
-            let mut worst = (0.0_f64, 0, 0, 0);
-            let mut scale = 0.0_f64;
-            let mut increment_error = 0.0_f64;
-            let mut increment_scale = 0.0_f64;
-            let mut baseline_error = 0.0_f64;
-            let mut diagonal_error = [0.0_f64; 2];
-            let mut diagonal_scale = [0.0_f64; 2];
-            let mut diagonal_baseline = [0.0_f64; 2];
-            for (sector, (got, want)) in full.iter().zip(&reference).enumerate() {
-                let base = &solver.pp_sigma[sector];
-                let base_ref = &baseline_reference[sector];
-                for (component, (a, b, c, d)) in [
-                    (got.ret.raw_block_at(0, 0), want.ret.raw_block_at(0, 0), base.ret.raw_block_at(0, 0), base_ref.ret.raw_block_at(0, 0)),
-                    (got.less.raw_block_at(0, 0), want.less.raw_block_at(0, 0), base.less.raw_block_at(0, 0), base_ref.less.raw_block_at(0, 0)),
-                ].into_iter().enumerate() {
-                    for (((a, b), c), d) in a.iter().zip(b).zip(c).zip(d) {
-                        diagonal_error[component] = diagonal_error[component].max(((*a - *c) - (*b - *d)).abs());
-                        diagonal_scale[component] = diagonal_scale[component].max((*b - *d).abs());
-                        diagonal_baseline[component] = diagonal_baseline[component].max((*c - *d).abs());
-                    }
-                }
-                for tau in 0..=ntau as i64 {
-                    for (entry, (a, b)) in got.lmix.raw_block_at(0, tau).iter().zip(want.lmix.raw_block_at(0, tau)).enumerate() {
-                        let base = solver.pp_sigma[sector].lmix.raw_block_at(0, tau)[entry];
-                        let base_ref = baseline_reference[sector].lmix.raw_block_at(0, tau)[entry];
-                        baseline_error = baseline_error.max((base - base_ref).abs());
-                        increment_error = increment_error.max(((*a - base) - (*b - base_ref)).abs());
-                        increment_scale = increment_scale.max((*b - base_ref).abs());
-                        let error = (*a - *b).abs();
-                        scale = scale.max(b.abs());
-                        if error > worst.0 {
-                            worst = (error, sector, tau, entry);
-                        }
-                    }
-                }
-            }
-            eprintln!("[dimer m={order} {case}] contact lmix error={worst:?}, reference max={scale:.6e}, baseline error={baseline_error:.6e}, increment error={increment_error:.6e}, increment reference max={increment_scale:.6e}");
-            eprintln!("[dimer m={order} {case}] contact ret/less increment error={diagonal_error:?}, reference max={diagonal_scale:?}, baseline error={diagonal_baseline:?}");
-            solver.pp_sigma = full;
-        }
         let pp_ints = if vscale == 0.0 { &[][..] } else { &pp_ints[..] };
-        let row_profile = order == 3 && vscale != 0.0
-            && std::env::var_os("NQIST_TTI_ROWPROFILE").is_some();
-        let first_row_only = order == 3 && vscale != 0.0
-            && std::env::var_os("NQIST_TTI_FIRST_ROW").is_some();
-        if first_row_only || row_profile {
-            solver.order = 2;
-        }
         // start window (0..=kt) is solved in one shot by pp_step;
         // single steps beyond it need the extrapolated next row
         for tstp in 0..=(5i64) {
             let step_start = Instant::now();
             eprintln!("[dimer m={order} {case}] startup step {tstp}/5 started");
             solver.pp_step(tstp, pp_ints);
-            eprintln!("[dimer m={order} {case}] startup step {tstp}/5 finished in {:.2?}", step_start.elapsed());
-            if tstp <= 1 && row_profile {
-                let mut worst = [0.0f64; 4];
-                let im = Complex::new(0.0, 1.0);
-                for g in &solver.pp_g {
-                    let lm = g.lmix.raw_block_at(tstp, ntau as i64);
-                    let gt = g.ret.raw_block_at(tstp, 0);
-                    for (l, r) in lm.iter().zip(gt) {
-                        worst[0] = worst[0].max((*l + *r).abs());
-                        worst[1] = worst[1].max((*l - *r).abs());
-                        worst[2] = worst[2].max((*l - im * *r).abs());
-                        worst[3] = worst[3].max((*l + im * *r).abs());
-                    }
-                }
-                eprintln!(
-                    "[dimer m={order} {case}] junction k={tstp}: |lm+g| {:.3e} |lm-g| {:.3e} |lm-ig| {:.3e} |lm+ig| {:.3e}",
-                    worst[0], worst[1], worst[2], worst[3]
-                );
-            }
-            if tstp >= 2 && row_profile {
-                // junction audit: the lmix column head (index ntau = physical
-                // tau=0, the real/imaginary junction) versus the real-axis
-                // greater at (k, 0) - the exact static relation must hold at
-                // every row; a growing mismatch is the all-I seed's error source
-                let mut worst = [0.0f64; 4];
-                let im = Complex::new(0.0, 1.0);
-                for g in &solver.pp_g {
-                    let lm = g.lmix.raw_block_at(tstp, ntau as i64);
-                    let gt = g.ret.raw_block_at(tstp, 0);
-                    for (l, r) in lm.iter().zip(gt) {
-                        worst[0] = worst[0].max((*l + *r).abs());
-                        worst[1] = worst[1].max((*l - *r).abs());
-                        worst[2] = worst[2].max((*l - im * *r).abs());
-                        worst[3] = worst[3].max((*l + im * *r).abs());
-                    }
-                }
-                eprintln!(
-                    "[dimer m={order} {case}] junction k={tstp}: |lm+g| {:.3e} |lm-g| {:.3e} |lm-ig| {:.3e} |lm+ig| {:.3e}",
-                    worst[0], worst[1], worst[2], worst[3]
-                );
-                // PER-ROW injection profile: the m=3 increment's own TTI
-                // violation at rows k-1 vs k on order-2 (feedback-free)
-                // propagators - separates an intrinsic row-growing
-                // violation from the self-consistent feedback
-                let saved = solver.pp_sigma.clone();
-                solver.order = 2;
-                solver.update_sigma(tstp - 1, pp_ints);
-                solver.update_sigma(tstp, pp_ints);
-                let baseline = solver.pp_sigma.clone();
-                solver.order = order;
-                solver.update_sigma(tstp - 1, pp_ints);
-                solver.update_sigma(tstp, pp_ints);
-                let (mut diag, mut lag) = (0.0f64, 0.0f64);
-                for (sigma, base) in solver.pp_sigma.iter().zip(&baseline) {
-                    let (d0, d1) = (
-                        sigma.less.raw_block_at(tstp - 1, tstp - 1),
-                        sigma.less.raw_block_at(tstp, tstp),
-                    );
-                    let (e0, e1) = (
-                        base.less.raw_block_at(tstp - 1, tstp - 1),
-                        base.less.raw_block_at(tstp, tstp),
-                    );
-                    for (((a, b), c), d) in d0.iter().zip(d1).zip(e0).zip(e1) {
-                        diag = diag.max(((*a - *c) - (*b - *d)).abs());
-                    }
-                    let (l0, l1) = (
-                        sigma.less.raw_block_at(tstp - 2, tstp - 1),
-                        sigma.less.raw_block_at(tstp - 1, tstp),
-                    );
-                    let (m0, m1) = (
-                        base.less.raw_block_at(tstp - 2, tstp - 1),
-                        base.less.raw_block_at(tstp - 1, tstp),
-                    );
-                    for (((a, b), c), d) in l0.iter().zip(l1).zip(m0).zip(m1) {
-                        lag = lag.max(((*a - *c) - (*b - *d)).abs());
-                    }
-                }
-                eprintln!(
-                    "[dimer m={order} {case}] rowprofile k={tstp}: increment TTI violation diag {diag:.3e} lag {lag:.3e}"
-                );
-                {
-                    // complex diagonal of the increment per sector at this row
-                    let mut diag_txt = String::new();
-                    for (si, (sigma, base)) in solver.pp_sigma.iter().zip(&baseline).enumerate() {
-                        let a = sigma.less.raw_block_at(tstp, tstp);
-                        let b = base.less.raw_block_at(tstp, tstp);
-                        let ap = sigma.less.raw_block_at(tstp - 1, tstp - 1);
-                        let bp = base.less.raw_block_at(tstp - 1, tstp - 1);
-                        let mut mx = Complex::ZERO;
-                        let mut idx = 0usize;
-                        for (q, (x, y)) in a.iter().zip(b).enumerate() {
-                            if (*x - *y).abs() >= mx.abs() {
-                                mx = *x - *y;
-                                idx = q;
-                            }
-                        }
-                        let prev = ap[idx] - bp[idx];
-                        diag_txt.push_str(&format!(
-                            " s{si}[{idx}] cur({:+.3e},{:+.3e}) prev({:+.3e},{:+.3e})",
-                            mx.re, mx.im, prev.re, prev.im
-                        ));
-                    }
-                    eprintln!("[dimer m={order} {case}] diag k={tstp}:{diag_txt}");
-                }
-                solver.pp_sigma = saved;
-                if tstp == 5 {
-                    solver.order = order;
-                    return solver;
-                }
-            }
-            if tstp == 1 && first_row_only {
-                let saved = solver.pp_sigma.clone();
-                solver.order = 2;
-                solver.update_sigma(1, pp_ints);
-                solver.update_sigma(2, pp_ints);
-                let baseline = solver.pp_sigma.clone();
-                solver.order = order;
-                solver.update_sigma(1, pp_ints);
-                solver.update_sigma(2, pp_ints);
-                // Compare the third-order increments at fixed time separation.
-                // Both rows use the same populated OCA startup propagators.
-                let mut translation = [[0.0_f64; 2]; 4];
-                for (sigma, base) in solver.pp_sigma.iter().zip(&baseline) {
-                    for (index, (a, b, a0, b0)) in [
-                        (sigma.ret.raw_block_at(1, 0), sigma.ret.raw_block_at(2, 1), base.ret.raw_block_at(1, 0), base.ret.raw_block_at(2, 1)),
-                        (sigma.less.raw_block_at(0, 1), sigma.less.raw_block_at(1, 2), base.less.raw_block_at(0, 1), base.less.raw_block_at(1, 2)),
-                        (sigma.less.raw_block_at(1, 1), sigma.less.raw_block_at(2, 2), base.less.raw_block_at(1, 1), base.less.raw_block_at(2, 2)),
-                    ].into_iter().enumerate() {
-                        for (((a, b), a0), b0) in a.iter().zip(b).zip(a0).zip(b0) {
-                            translation[index][0] = translation[index][0].max((*a0 - *b0).abs());
-                            translation[index][1] = translation[index][1].max(((*a - *a0) - (*b - *b0)).abs());
-                        }
-                    }
-                    for tau in 0..=ntau as i64 {
-                        let a = sigma.lmix.raw_block_at(1, tau);
-                        let b = sigma.lmix.raw_block_at(2, tau);
-                        let a0 = base.lmix.raw_block_at(1, tau);
-                        let b0 = base.lmix.raw_block_at(2, tau);
-                        for (((a, b), a0), b0) in a.iter().zip(b).zip(a0).zip(b0) {
-                            translation[3][0] = translation[3][0].max((*a0 - *b0).abs());
-                            translation[3][1] = translation[3][1].max(((*a - *a0) - (*b - *b0)).abs());
-                        }
-                    }
-                }
-                eprintln!("[dimer m={order} {case}] row differences [OCA, XCA increment], greater lag, lesser lag, lesser diagonal, mixed: {translation:?}");
-                // per-sector decomposition of the les/mix increment
-                // residuals (the drift-driver localization
-                // instrument): [les_lag_resid, les_diag_resid,
-                // les_diag_scale, mix_resid, mix_scale]
-                let mut per_sector: Vec<[f64; 7]> = vec![[0.0; 7]; solver.pp_sigma.len()];
-                for (sector, (sigma, base)) in solver.pp_sigma.iter().zip(&baseline).enumerate() {
-                    let (a1, b1) = (sigma.less.raw_block_at(0, 1), sigma.less.raw_block_at(1, 2));
-                    let (a0, b0) = (base.less.raw_block_at(0, 1), base.less.raw_block_at(1, 2));
-                    let (d1, e1) = (sigma.less.raw_block_at(1, 1), sigma.less.raw_block_at(2, 2));
-                    let (d0, e0) = (base.less.raw_block_at(1, 1), base.less.raw_block_at(2, 2));
-                    for q in 0..a1.len() {
-                        per_sector[sector][0] = per_sector[sector][0]
-                            .max(((a1[q] - a0[q]) - (b1[q] - b0[q])).abs());
-                        per_sector[sector][1] = per_sector[sector][1]
-                            .max(((d1[q] - d0[q]) - (e1[q] - e0[q])).abs());
-                        per_sector[sector][2] = per_sector[sector][2].max((d1[q] - d0[q]).abs());
-                        per_sector[sector][5] = per_sector[sector][5].max((d0[q] - e0[q]).abs());
-                    }
-                    for tau in 0..=ntau as i64 {
-                        let m1 = sigma.lmix.raw_block_at(1, tau);
-                        let m2 = sigma.lmix.raw_block_at(2, tau);
-                        let m10 = base.lmix.raw_block_at(1, tau);
-                        let m20 = base.lmix.raw_block_at(2, tau);
-                        for q in 0..m1.len() {
-                            per_sector[sector][3] = per_sector[sector][3]
-                                .max(((m1[q] - m10[q]) - (m2[q] - m20[q])).abs());
-                            per_sector[sector][4] =
-                                per_sector[sector][4].max((m1[q] - m10[q]).abs());
-                            per_sector[sector][6] =
-                                per_sector[sector][6].max((m10[q] - m20[q]).abs());
-                        }
-                    }
-                }
-                eprintln!(
-                    "[dimer m={order} {case}] increment per-sector [les_lag_resid, les_diag_resid, les_diag_scale, mix_resid, mix_scale, oca_les_diag, oca_mix]: {per_sector:?}"
-                );
-                let labels: Vec<(u32, u32, usize)> = hs
-                    .sectors
-                    .iter()
-                    .map(|sec| {
-                        let psi = sec.states[0];
-                        let nup = (0..2).filter(|&o| psi >> o & 1 == 1).count() as u32;
-                        let ndn = (0..2).filter(|&o| psi >> (2 + o) & 1 == 1).count() as u32;
-                        (nup, ndn, sec.dim)
-                    })
-                    .collect();
-                eprintln!(
-                    "[dimer m={order} {case}] sector labels (Nup,Ndn,dim): {labels:?}"
-                );
-                // spin-mirror audit: up<->down mirror sector pairs
-                // must produce identical m=3 increments on symmetric
-                // propagators (the (0,2)/(2,0) residual asymmetry is
-                // 570x while the OCA baseline stays symmetric)
-                for &(sa, sb) in &[(1usize, 3usize), (2usize, 6usize), (5usize, 7usize)] {
-                    let mut pg = 0.0f64;
-                    for t in 0..=2i64 {
-                        let va = solver.pp_g[sa].less.raw_block_at(t, t).to_vec();
-                        let vb = solver.pp_g[sb].less.raw_block_at(t, t).to_vec();
-                        for q in 0..va.len() {
-                            pg = pg.max((va[q] - vb[q]).abs());
-                        }
-                    }
-                    let incmag = |s: usize| -> [f64; 4] {
-                        let mut out = [0.0f64; 4];
-                        let pts = [
-                            (solver.pp_sigma[s].less.raw_block_at(0, 1), baseline[s].less.raw_block_at(0, 1)),
-                            (solver.pp_sigma[s].less.raw_block_at(1, 2), baseline[s].less.raw_block_at(1, 2)),
-                            (solver.pp_sigma[s].less.raw_block_at(1, 1), baseline[s].less.raw_block_at(1, 1)),
-                            (solver.pp_sigma[s].less.raw_block_at(2, 2), baseline[s].less.raw_block_at(2, 2)),
-                        ];
-                        for (k, (a, b)) in pts.iter().enumerate() {
-                            for q in 0..a.len() {
-                                out[k] = out[k].max((a[q] - b[q]).abs());
-                            }
-                        }
-                        out
-                    };
-                    let va = incmag(sa);
-                    let vb = incmag(sb);
-                    eprintln!(
-                        "[dimer m={order} {case}] mirror ({sa},{sb}): pg_diff {pg:.3e} | inc s{sa} [lag1 {:.3e}, lag2 {:.3e}, diag1 {:.3e}, diag2 {:.3e}] vs s{sb} [lag1 {:.3e}, lag2 {:.3e}, diag1 {:.3e}, diag2 {:.3e}] | magdiff {:.3e}",
-                        va[0], va[1], va[2], va[3], vb[0], vb[1], vb[2], vb[3],
-                        (va[0] - vb[0]).abs().max((va[2] - vb[2]).abs())
-                    );
-                }
-                // argmax entry coordinates (row, col) within each
-                // sector block for the les diag/lag and mix residuals -
-                // diagonal vs off-diagonal discrimination
-                let mut argmax: Vec<[(usize, usize); 3]> = vec![[(0, 0); 3]; solver.pp_sigma.len()];
-                for (sector, (sigma, base)) in solver.pp_sigma.iter().zip(&baseline).enumerate() {
-                    let dim = (sigma.less.raw_block_at(1, 1).len() as f64).sqrt() as usize;
-                    let mut worst = [0.0f64; 3];
-                    let (a1, b1) = (sigma.less.raw_block_at(0, 1), sigma.less.raw_block_at(1, 2));
-                    let (a0, b0) = (base.less.raw_block_at(0, 1), base.less.raw_block_at(1, 2));
-                    let (d1, e1) = (sigma.less.raw_block_at(1, 1), sigma.less.raw_block_at(2, 2));
-                    let (d0, e0) = (base.less.raw_block_at(1, 1), base.less.raw_block_at(2, 2));
-                    for q in 0..d1.len() {
-                        let rl = ((a1[q] - a0[q]) - (b1[q] - b0[q])).abs();
-                        if rl > worst[0] {
-                            worst[0] = rl;
-                            argmax[sector][0] = (q / dim, q % dim);
-                        }
-                        let rd = ((d1[q] - d0[q]) - (e1[q] - e0[q])).abs();
-                        if rd > worst[1] {
-                            worst[1] = rd;
-                            argmax[sector][1] = (q / dim, q % dim);
-                        }
-                    }
-                    for tau in 0..=ntau as i64 {
-                        let m1 = sigma.lmix.raw_block_at(1, tau);
-                        let m2 = sigma.lmix.raw_block_at(2, tau);
-                        let m10 = base.lmix.raw_block_at(1, tau);
-                        let m20 = base.lmix.raw_block_at(2, tau);
-                        for q in 0..m1.len() {
-                            let rm = ((m1[q] - m10[q]) - (m2[q] - m20[q])).abs();
-                            if rm > worst[2] {
-                                worst[2] = rm;
-                                argmax[sector][2] = (q / dim, q % dim);
-                            }
-                        }
-                    }
-                }
-                eprintln!(
-                    "[dimer m={order} {case}] increment argmax entries (row,col) per sector [les_lag, les_diag, mix]: {argmax:?}"
-                );
-                let mut residual = [[0.0_f64; 2]; 2];
-                let mut increment_max = 0.0_f64;
-                for (sigma, base) in solver.pp_sigma.iter().zip(&baseline) {
-                    for (a, b) in sigma.less.raw_block_at(1, 1).iter().zip(base.less.raw_block_at(1, 1)) {
-                        increment_max = increment_max.max((*a - *b).abs());
-                    }
-                    for (index, (a, b)) in [(base, None), (sigma, Some(base))].into_iter().enumerate() {
-                        let component = |g: &kadanoffbaym::types::PseudoGreen, row: usize, col: usize| {
-                            let dim = g.size1;
-                            let q = row * dim + col;
-                            let qt = col * dim + row;
-                            [g.less.raw_block_at(0, 1)[q] + g.lmix.raw_block_at(1, 0)[qt].conj(),
-                             g.less.raw_block_at(1, 1)[q] + g.less.raw_block_at(1, 1)[qt].conj()]
-                        };
-                        for row in 0..a.size1 {
-                            for col in 0..a.size1 {
-                                let values = component(a, row, col);
-                                let subtract = b.map_or([Complex::ZERO; 2], |g| component(g, row, col));
-                                for q in 0..2 {
-                                    residual[index][q] = residual[index][q].max((values[q] - subtract[q]).abs());
-                                }
-                            }
-                        }
-                    }
-                }
-                eprintln!("[dimer m={order} {case}] first-row [boundary, diagonal] residual: OCA={:?}, XCA increment={:?}", residual[0], residual[1]);
-                eprintln!("[dimer m={order} {case}] first-row equal-time lesser increment max={increment_max:.6e}");
-                assert!(increment_max > 0.0, "first-row diagnostic requires a nonzero third-order increment");
-                solver.pp_sigma = saved;
-                return solver;
-            }
+            eprintln!(
+                "[dimer m={order} {case}] startup step {tstp}/5 finished in {:.2?}",
+                step_start.elapsed()
+            );
         }
         for tstp in 6..=(nt_rt as i64) {
             let step_start = Instant::now();
             eprintln!("[dimer m={order} {case}] propagation step {tstp}/{nt_rt} started");
             solver.extrapolate_timestep(tstp - 1);
             solver.pp_step(tstp, pp_ints);
-            eprintln!("[dimer m={order} {case}] propagation step {tstp}/{nt_rt} finished in {:.2?}", step_start.elapsed());
+            eprintln!(
+                "[dimer m={order} {case}] propagation step {tstp}/{nt_rt} finished in {:.2?}",
+                step_start.elapsed()
+            );
         }
         solver
     };
@@ -1167,9 +761,6 @@ fn check_kanamori_dimer_realtime_quench(
                 continue;
             }
             let solver = run(tag, h, 1.0);
-            if order == 3 && std::env::var_os("NQIST_TTI_FIRST_ROW").is_some() {
-                continue;
-            }
             let obs0 = nqist::observable::update_exp_vals_two_band(&solver, 0);
             let mut drift = 0.0f64;
             for tstp in 1..=nt_rt as i64 {
@@ -1179,7 +770,9 @@ fn check_kanamori_dimer_realtime_quench(
                     .max((obs.n2 - obs0.n2).abs())
                     .max((obs.e_int - obs0.e_int).abs());
                 drift = drift.max(row_drift);
-                eprintln!("[dimer m={order} {tag}] stationarity step {tstp}/{nt_rt}: drift={row_drift:.6e}");
+                eprintln!(
+                    "[dimer m={order} {tag}] stationarity step {tstp}/{nt_rt}: drift={row_drift:.6e}"
+                );
             }
             println!("realtime TTI drift [{tag}] (n1, n2, e_int): {drift:.3e}");
             // The third-order evaluation error itself floors at ~1e-2
@@ -1457,9 +1050,7 @@ fn ppsc_vs_xca_twoband_selection_matches() {
             ex[0] = ex[0].max((x0[i] - e0).abs());
             ex[1] = ex[1].max((x1[i] - e1).abs());
         }
-        println!(
-            "twoband order {order}: |Ppsc-Xca| {pair:.3e}, Ppsc-ED {ep:?}, Xca-ED {ex:?}"
-        );
+        println!("twoband order {order}: |Ppsc-Xca| {pair:.3e}, Ppsc-ED {ep:?}, Xca-ED {ex:?}");
         // Same approximation on both routes: XCA is the DLR engine
         // (grid-converged), so the pairwise spread is the convolution
         // quadrature of the native kernels on the grid of NTAU points
@@ -1503,8 +1094,16 @@ fn kanamori_dimer_order2_gf_spread_scaling() {
     let mut oca_err: Vec<f64> = Vec::new();
     for scale in [1.0f64, 0.5, 0.25] {
         let bath = [
-            BathCoupling { imp_mode: 0, eps: EPS_B1, v: V1 * scale },
-            BathCoupling { imp_mode: 1, eps: EPS_B2, v: V2 * scale },
+            BathCoupling {
+                imp_mode: 0,
+                eps: EPS_B1,
+                v: V1 * scale,
+            },
+            BathCoupling {
+                imp_mode: 1,
+                eps: EPS_B2,
+                v: V2 * scale,
+            },
         ];
         let ed = EdReference::build(&ham, &hs, &bath, &[], BETA);
         let (p0, p1) = solve_twoband_ham(&ham, Solver::Ppsc, 2, 200, V1 * scale, V2 * scale);
@@ -1515,7 +1114,11 @@ fn kanamori_dimer_order2_gf_spread_scaling() {
             let tau = dtau * i as f64;
             for o in 0..2 {
                 let e = ed.greens_tau(o, tau);
-                let (pv, xv, nv) = if o == 0 { (p0[i], x0[i], n0[i]) } else { (p1[i], x1[i], n1[i]) };
+                let (pv, xv, nv) = if o == 0 {
+                    (p0[i], x0[i], n0[i])
+                } else {
+                    (p1[i], x1[i], n1[i])
+                };
                 pair = pair.max((pv - xv).abs());
                 ep = ep.max((pv - e).abs());
                 ex = ex.max((xv - e).abs());
@@ -1969,15 +1572,25 @@ fn density_dimer_order2_gf_spread() {
         for i in 1..NTAU {
             let tau = dtau * i as f64;
             for o in 0..2 {
-                let e = if o == 0 { twoband_exact(&ham, &hs, 0, tau) } else { twoband_exact(&ham, &hs, 1, tau) };
-                let (pv, xv, nv) = if o == 0 { (p0[i], x0[i], n0[i]) } else { (p1[i], x1[i], n1[i]) };
+                let e = if o == 0 {
+                    twoband_exact(&ham, &hs, 0, tau)
+                } else {
+                    twoband_exact(&ham, &hs, 1, tau)
+                };
+                let (pv, xv, nv) = if o == 0 {
+                    (p0[i], x0[i], n0[i])
+                } else {
+                    (p1[i], x1[i], n1[i])
+                };
                 pair = pair.max((pv - xv).abs());
                 ep = ep.max((pv - e).abs());
                 ex = ex.max((xv - e).abs());
                 en = en.max((nv - e).abs());
             }
         }
-        println!("DENSITY2 scale {scale}: |Ppsc2-Xca2| {pair:.3e}, Ppsc2-ED {ep:.3e}, Xca2-ED {ex:.3e}, NCA-ED {en:.3e}");
+        println!(
+            "DENSITY2 scale {scale}: |Ppsc2-Xca2| {pair:.3e}, Ppsc2-ED {ep:.3e}, Xca2-ED {ex:.3e}, NCA-ED {en:.3e}"
+        );
         // the spread is the quadrature of the native OCA kernels (measured 4.1e-7)
         assert!(pair < 1.0e-6, "|Ppsc2 - Xca2| {pair:.3e}");
         assert!(ep < 0.1 * en, "order 2 {ep:.3e} vs NCA {en:.3e}");

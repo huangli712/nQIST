@@ -216,13 +216,7 @@ fn solve_holstein(
         ham.clone(),
     );
     solver.solve_atomic();
-    solver.set_boson_bath(Some(boson_bath(
-        &hs,
-        NT,
-        ntau,
-        0.02,
-        &vec![g; NT + 2],
-    )));
+    solver.set_boson_bath(Some(boson_bath(&hs, NT, ntau, 0.02, &vec![g; NT + 2])));
 
     let contour = Contour::new(NT as i64, ntau as i64, 1, 1, 0.1, BETA);
     let mut delta = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
@@ -240,7 +234,10 @@ fn solve_holstein(
     for it in 0..pp_iters {
         solver.pp_step(-1, &pp_ints);
         let g = solver.get_spgf_mat(&verts, &pp_ints);
-        let cur: Vec<Vec<f64>> = g.iter().map(|row| row.iter().map(|z| z.re).collect()).collect();
+        let cur: Vec<Vec<f64>> = g
+            .iter()
+            .map(|row| row.iter().map(|z| z.re).collect())
+            .collect();
         iters = it + 1;
         if !last.is_empty() {
             let diff = last
@@ -311,14 +308,8 @@ fn holstein_dimer_ed_selfchecks() {
     // doublon is an exact eigenstate projector): <n_ph> = n_B(omega0)
     // + P_d (g / omega0)^2 with the Boltzmann doublon weight P_d
     // (particle-hole form: E_0 = 0, E_s = -U/2, E_d = -g^2 / omega0)
-    let ed_at = EdReference::build_with_phonon(
-        &ham,
-        &hs,
-        &[],
-        &[],
-        BETA,
-        Some(&phonon(G_EP, NPH, NT + 2)),
-    );
+    let ed_at =
+        EdReference::build_with_phonon(&ham, &hs, &[], &[], BETA, Some(&phonon(G_EP, NPH, NT + 2)));
     let e_d = -G_EP * G_EP / OMEGA;
     let z = 1.0 + 2.0 * (BETA * U_HUB * 0.5).exp() + (-BETA * e_d).exp();
     let p_d = (-BETA * e_d).exp() / z;
@@ -331,7 +322,10 @@ fn holstein_dimer_ed_selfchecks() {
     println!(
         "holstein atomic <n_ph>: {got:.12} vs closed form {want:.12} (P_d {p_d:.6}, ED {p_d_ed:.6})"
     );
-    assert!((p_d_ed - p_d).abs() < 1e-8, "doublon weight {p_d_ed} vs {p_d}");
+    assert!(
+        (p_d_ed - p_d).abs() < 1e-8,
+        "doublon weight {p_d_ed} vs {p_d}"
+    );
     assert!((got - want).abs() < 1e-7, "{got} vs {want}");
     // truncation convergence of the exact Green's function
     let g = |nph: usize| -> Vec<f64> {
@@ -348,9 +342,7 @@ fn holstein_dimer_ed_selfchecks() {
             .fold(0.0f64, f64::max)
     };
     let (d69, d912) = (dist(&g6, &g9), dist(&g9, &g12));
-    println!(
-        "holstein dimer phonon truncation: |G6 - G9| {d69:.3e}, |G9 - G12| {d912:.3e}"
-    );
+    println!("holstein dimer phonon truncation: |G6 - G9| {d69:.3e}, |G9 - G12| {d912:.3e}");
     assert!(d912 < 1e-2 * d69 && d912 < 1e-7, "{d69:.3e} -> {d912:.3e}");
 }
 
@@ -450,9 +442,7 @@ fn check_holstein_coupling_normalization_scan(sel: Solver) {
     .iter()
     .map(|(name, lam)| (*name, error(*lam)))
     .collect();
-    println!(
-        "normalization scan: lambda = g err {right:.3e}; other candidates {wrong:?}"
-    );
+    println!("normalization scan: lambda = g err {right:.3e}; other candidates {wrong:?}");
     for (name, e) in &wrong {
         assert!(
             right < 0.2 * e,
@@ -473,9 +463,7 @@ fn holstein_dimer_nca_scaling() {
 fn check_holstein_dimer_nca_scaling(sel: Solver) {
     let full = dimer_error(sel, 1, 1.0);
     let half = dimer_error(sel, 1, 0.5);
-    println!(
-        "scaling [holstein]: NCA err {full:.6e} at V, {half:.6e} at V/2"
-    );
+    println!("scaling [holstein]: NCA err {full:.6e} at V, {half:.6e} at V/2");
     assert!(
         half < 0.5 * full,
         "errors must shrink with the hybridization: {full:.6e} vs {half:.6e}"
@@ -502,7 +490,8 @@ fn holstein_dimer_nca_oca_vs_ed() {
         let mut err = [0.0f64; 2];
         for o in 0..2 {
             for m in 1..NTAU {
-                err[o] = err[o].max((g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs());
+                err[o] =
+                    err[o].max((g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs());
             }
         }
         println!(
@@ -529,9 +518,8 @@ fn holstein_dimer_xca_nca_oca_vs_ed() {
         let mut err = [0.0f64; 2];
         for o in 0..2 {
             for m in 1..NTAU {
-                err[o] = err[o].max(
-                    (g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs(),
-                );
+                err[o] =
+                    err[o].max((g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs());
             }
         }
         println!(
@@ -575,14 +563,7 @@ fn run_realtime(
     let len = nt_rt + 2;
     let ham = mk_ham(U_HUB, len);
 
-    let contour = Contour::new(
-        nt_rt as i64,
-        ntau as i64,
-        1,
-        1,
-        h_rt * nt_rt as f64,
-        BETA,
-    );
+    let contour = Contour::new(nt_rt as i64, ntau as i64, 1, 1, h_rt * nt_rt as f64, BETA);
     // TTI single-level bath propagator from the KB dyson solvers
     let mk_level = |eps: f64| -> ContourGreen {
         let mut g = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
@@ -605,7 +586,9 @@ fn run_realtime(
         );
         kadanoffbaym::dyson::dyson_start(&mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64);
         for tstp in (kt as i64 + 1)..=(nt_rt as i64) {
-            kadanoffbaym::dyson::dyson_timestep(tstp, &mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64);
+            kadanoffbaym::dyson::dyson_timestep(
+                tstp, &mut g, 0.0, &hf, &sig, BETA, h_rt, kt as i64,
+            );
         }
         g
     };
@@ -615,8 +598,7 @@ fn run_realtime(
         let mut out = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         for n in 0..=(nt_rt as i64) {
             for jj in 0..=n {
-                out.ret.block_mut(out.ret.idx(n, jj))[0] =
-                    g.ret.block(g.ret.idx(n, jj))[0] * wc;
+                out.ret.block_mut(out.ret.idx(n, jj))[0] = g.ret.block(g.ret.idx(n, jj))[0] * wc;
                 out.less.block_mut(out.less.idx(jj, n))[0] =
                     g.less.block(g.less.idx(jj, n))[0] * wc;
             }
@@ -653,20 +635,8 @@ fn run_realtime(
         hs.clone(),
         ham,
     );
-    // the real-time XCA route: the dimer bath is static (time
-    // translation invariant)
-    if solver_kind == Solver::Xca {
-        solver.rt_xca_m1 = true;
-        solver.rt_xca_m2 = order >= 2;
-    }
     solver.solve_atomic();
-    solver.set_boson_bath(Some(boson_bath(
-        &hs,
-        nt_rt,
-        ntau,
-        h_rt,
-        gvec,
-    )));
+    solver.set_boson_bath(Some(boson_bath(&hs, nt_rt, ntau, h_rt, gvec)));
     let zero = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
     let (delta, delta_cc) = if vscale == 0.0 {
         (zero(), zero())
@@ -681,8 +651,8 @@ fn run_realtime(
         let g = solver.get_spgf_mat(&verts, &pp_ints);
         let cur: Vec<f64> = g.iter().flatten().map(|z| z.re).collect();
         iters = iter;
-        let converged = !last.is_empty()
-            && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
+        let converged =
+            !last.is_empty() && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
         if converged {
             break;
         }
@@ -748,16 +718,11 @@ fn check_holstein_dimer_realtime(solver_kind: Solver, order: usize, with_scaling
     let mut atomic = run_realtime(solver_kind, order, &gvec_eq, 0.0, nt_rt, ntau, h_rt);
     let drift = obs_drift(&mut atomic, nt_rt);
     println!("realtime TTI drift [holstein m={order}, v=0]: {drift:.3e}");
-    assert!(
-        drift < 1e-8,
-        "atomic leg must be stationary: {drift:.3e}"
-    );
+    assert!(drift < 1e-8, "atomic leg must be stationary: {drift:.3e}");
 
     let mut steady = run_realtime(solver_kind, order, &gvec_eq, 1.0, nt_rt, ntau, h_rt);
     let drift = obs_drift(&mut steady, nt_rt);
-    println!(
-        "realtime TTI drift [holstein m={order}] (n_up, n_dn, docc, e_int): {drift:.3e}"
-    );
+    println!("realtime TTI drift [holstein m={order}] (n_up, n_dn, docc, e_int): {drift:.3e}");
     assert!(
         drift < 1e-6,
         "TTI stationarity broken: {drift:.3e} (gate 1e-6)"
@@ -768,8 +733,22 @@ fn check_holstein_dimer_realtime(solver_kind: Solver, order: usize, with_scaling
     // scale `vscale` of the fermionic bath couplings (1.0: the gate;
     // 0.5: the OCA V/2 point)
     let quench_error = |vscale: f64, tag: &str| -> f64 {
-        let h0 = hamiltonian_at_phonon(&ham, &hs, &bath_scaled(vscale), &[], -1, &phonon_series(&gvec_eq));
-        let h1 = hamiltonian_at_phonon(&ham, &hs, &bath_scaled(vscale), &[], 0, &phonon_series(&gvec_q));
+        let h0 = hamiltonian_at_phonon(
+            &ham,
+            &hs,
+            &bath_scaled(vscale),
+            &[],
+            -1,
+            &phonon_series(&gvec_eq),
+        );
+        let h1 = hamiltonian_at_phonon(
+            &ham,
+            &hs,
+            &bath_scaled(vscale),
+            &[],
+            0,
+            &phonon_series(&gvec_q),
+        );
         let ev = EdEvolution::build_quench_with_layout(&h0, &h1, nt_rt, h_rt, BETA, &[0, 1], 4);
         let quench = run_realtime(solver_kind, order, &gvec_q, vscale, nt_rt, ntau, h_rt);
         let q_ints = spin_ints(&hs, &quench.bath.0, &quench.bath.1);
@@ -806,9 +785,7 @@ fn check_holstein_dimer_realtime(solver_kind: Solver, order: usize, with_scaling
         w
     };
     let w = quench_error(1.0, "V");
-    println!(
-        "realtime g-quench order {order} [holstein]: worst |G - G_ed| {w:.3e}"
-    );
+    println!("realtime g-quench order {order} [holstein]: worst |G - G_ed| {w:.3e}");
     // Measured: order 1 (NCA) 4.380e-2, order 2 (OCA with its
     // one-line vertex diagrams of G) 8.651e-3 (4.847e-2 while the
     // gate passed an empty hybridization list).
