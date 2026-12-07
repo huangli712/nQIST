@@ -579,40 +579,20 @@ pub fn kanamori_offdiag_terms_norb(norb: usize, j: f64) -> Vec<OpTerm> {
             // spin-flip: -J (c^dag_{a,u} c_{a,d}) (c^dag_{b,d} c_{b,u}) + h.c.
             out.push(OpTerm {
                 coeff: mj,
-                ops: vec![
-                    (a, true),
-                    (norb + a, false),
-                    (norb + b, true),
-                    (b, false),
-                ],
+                ops: vec![(a, true), (norb + a, false), (norb + b, true), (b, false)],
             });
             out.push(OpTerm {
                 coeff: mj,
-                ops: vec![
-                    (b, true),
-                    (norb + b, false),
-                    (norb + a, true),
-                    (a, false),
-                ],
+                ops: vec![(b, true), (norb + b, false), (norb + a, true), (a, false)],
             });
             // pair-hopping: +J c^dag_{a,u} c^dag_{a,d} c_{b,d} c_{b,u} + h.c.
             out.push(OpTerm {
                 coeff: pj,
-                ops: vec![
-                    (a, true),
-                    (norb + a, true),
-                    (norb + b, false),
-                    (b, false),
-                ],
+                ops: vec![(a, true), (norb + a, true), (norb + b, false), (b, false)],
             });
             out.push(OpTerm {
                 coeff: pj,
-                ops: vec![
-                    (b, true),
-                    (norb + b, true),
-                    (norb + a, false),
-                    (a, false),
-                ],
+                ops: vec![(b, true), (norb + b, true), (norb + a, false), (a, false)],
             });
         }
     }
@@ -943,15 +923,15 @@ mod tests {
             bz: series(0.1, 3),
         };
         for (psi, want) in [
-            (0b000000u64, 0.0),  // empty
-            (0b000001, -5.2),    // 1u: 0.4 - 0.2 - 5.5 + 0.1
-            (0b000010, -6.0),    // 2u: -0.4 - 0.2 - 5.5 + 0.1
-            (0b000100, -6.0),    // 3u
-            (0b001001, -7.6),    // 1u 1d: 0.8 - 0.4 - 11 + U
-            (0b000011, -9.4),    // 1u 2u: -0.4 - 11 + 0.2 + (U - 3J)
-            (0b010001, -9.2),    // 1u 2d: -0.4 - 11 + (U - 2J)
-            (0b000111, -11.8),   // 1u 2u 3u: -0.4 - 0.6 - 16.5 + 0.3 + 3(U - 2J) - 3J
-            (0b111111, -2.0),    // full: -0.8 - 1.2 - 33 + 15U - 30J
+            (0b000000u64, 0.0), // empty
+            (0b000001, -5.2),   // 1u: 0.4 - 0.2 - 5.5 + 0.1
+            (0b000010, -6.0),   // 2u: -0.4 - 0.2 - 5.5 + 0.1
+            (0b000100, -6.0),   // 3u
+            (0b001001, -7.6),   // 1u 1d: 0.8 - 0.4 - 11 + U
+            (0b000011, -9.4),   // 1u 2u: -0.4 - 11 + 0.2 + (U - 3J)
+            (0b010001, -9.2),   // 1u 2d: -0.4 - 11 + (U - 2J)
+            (0b000111, -11.8),  // 1u 2u 3u: -0.4 - 0.6 - 16.5 + 0.3 + 3(U - 2J) - 3J
+            (0b111111, -2.0),   // full: -0.8 - 1.2 - 33 + 15U - 30J
         ] {
             let e = three_band_energy(&ham, &hs, psi, -1);
             assert!((e - want).abs() < 1e-12, "pattern {psi:06b}: {e} vs {want}");
@@ -996,12 +976,15 @@ mod tests {
             bz: series(0.0, 3),
         };
         for (psi, e_eq, e_q) in [
-            (0b000001u64, -5.5, 0.4 - 6.75), // 1u
+            (0b000001u64, -5.5, 0.4 - 6.75),    // 1u
             (0b001001, -8.0, 0.8 - 13.5 + 3.5), // 1u 1d
         ] {
             let e0 = three_band_energy(&ham, &hs, psi, -1);
             let e1 = three_band_energy(&ham, &hs, psi, 0);
-            assert!((e0 - e_eq).abs() < 1e-12, "pattern {psi:06b}: {e0} vs {e_eq}");
+            assert!(
+                (e0 - e_eq).abs() < 1e-12,
+                "pattern {psi:06b}: {e0} vs {e_eq}"
+            );
             assert!((e1 - e_q).abs() < 1e-12, "pattern {psi:06b}: {e1} vs {e_q}");
         }
     }
