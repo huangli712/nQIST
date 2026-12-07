@@ -270,10 +270,7 @@ pub fn spectral_from_greater(
 
 /// Largest valid causal Wigner half-window at time `t`.
 fn wigner_jmax(t: i64, tau_max: i64, t_max: i64) -> i64 {
-    assert!(
-        0 <= t && t <= t_max,
-        "wigner: need 0 <= t <= t_max"
-    );
+    assert!(0 <= t && t <= t_max, "wigner: need 0 <= t <= t_max");
     assert!(tau_max >= 1, "wigner: tau_max must be >= 1");
     let jmax = tau_max.min(t).min(t_max - t);
     assert!(jmax >= 1, "wigner: no causal window at t = {t}");

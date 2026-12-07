@@ -10,7 +10,7 @@ use crate::nca::{self, GfVertex, Hybridization, adjoint_raw};
 use crate::oca;
 use crate::xca_dlr::solver::Normalization;
 use crate::xca_rt;
-use crate::xca_rt::twotime::TwoTimeLine;
+use crate::xca_rt::twotime::{LineCache, TwoTimeLine};
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::dyson::{pseudo_dyson_mat, pseudo_dyson_start, pseudo_dyson_timestep};
 use kadanoffbaym::linalg::{DenseMat, eigh};
@@ -61,11 +61,6 @@ fn extrapolation_weights(integ: &Integrator) -> Vec<f64> {
     p
 }
 
-/// Spectral cutoff of the bath fits of the real-time XCA route of
-/// orders >= 3 ([`ImpuritySolver::rt_xca_m3`]): the value its fits are
-/// calibrated at.
-const RT_XCA3_W_MAX: f64 = 12.0;
-
 /// PPSC impurity solver: per-sector pseudo-particle Green's functions
 /// and self-energies, the density matrix, and the atomic-limit
 /// initialization (blueprint `ppsc::solver`).
@@ -90,7 +85,7 @@ pub enum Solver {
     /// [`crate::xca_bridge`]); order 1 reproduces NCA and order 2 OCA
     /// up to the discretization of the imaginary-time grid, orders
     /// >= 3 add the crossing topologies. Real-time steps take the
-    /// native NCA/OCA kernels at orders 1 and 2 only.
+    /// xca_rt kernels at orders 1 and 2 only.
     Xca,
     /// IPT (weak-coupling second-order sunset on the Bethe lattice).
     /// Select it through [`crate::ipt::IptSolver`], not through
@@ -146,64 +141,17 @@ impl XcaSettings {
 pub struct ImpuritySolver {
     /// Solver-family selection; the meaning of `order` depends on it.
     pub solver: Solver,
-    /// Route the real-time order-2 self-energy through the XCA
-    /// backbones (`xca_rt::eval2`, the calibrated equivalent of the
-    /// OCA kernel). Plumbing/verification switch; default false.
-    pub rt_xca_m2: bool,
-    /// m=1 real-time Sigma through the real-time XCA route (`eval1`)
-    /// for both the fermion NCA diagrams and the Holstein boson
-    /// diagrams (anchored at machine precision against the native
-    /// kernels). Opt-in: the route reconstructs the hybridization
-    /// from its column `t' = 0` through an exponential sum in the time
-    /// difference, i.e. it assumes a time-translation invariant bath
-    /// (a static bath; gated by the dimer real-time tests).
-    /// Self-consistent non-equilibrium DMFT breaks the premise (the
-    /// U-quench Bethe bath deviates from time translation invariance
-    /// by 8e-3), so orders 1 and 2 default to the native kernels.
-    pub rt_xca_m1: bool,
-    /// Enable real-time XCA orders >= 3 through the validated
-    /// block-cut component families (xca_rt::evalfam2). Fermion and
-    /// mixed boson channels are routed through evalfam2/evalfam2m;
-    /// the mixed boson R-cut calibration is still open.
-    ///
-    /// PAUSED: not enabled by the constructors. In this version
-    /// `Solver::Xca` takes real-time steps at orders 1 and 2 only (the
-    /// native NCA/OCA kernels); orders >= 3 in real time need this
-    /// route enabled explicitly.
-    ///
-    /// KNOWN BOUNDARIES (see xca_rt::evalfam2 for details):
-    /// - Fit-resolvable grids: the fit window nt*h must resolve the
-    ///   bath structure. A too-short window returns garbage poles
-    ///   whose kernel factors e^{-w tau} are then extrapolated
-    ///   exponentially over the full Matsubara axis.
-    /// - The backward-channel greater component is genuinely
-    ///   TWO-pole structured; use rt_xca_poles >= 2 when the
-    ///   backward sectors dominate.
-    /// - The all-imaginary les cut's reversed vertex pairing is
-    ///   anchored against the reference kernel for TWO internal
-    ///   vertices (order 2). The order-3 all-I cut uses the FORWARD
-    ///   walk - ED-ADJUDICATED. XCA_M3_REV=1 selects the reversed
-    ///   variant for comparison studies.
-    pub rt_xca_m3: bool,
-    /// Pole budget for the real-time XCA fits of orders >= 3 (cost
-    /// knob: every pole costs poles^m in the diagram sums).
-    pub rt_xca_poles: usize,
-    /// Real-time XCA hybridization fit (orders 1 and 2): root-mean-
-    /// square error tolerance of each channel's complex-exponential
-    /// fit of the greater component on the real-time grid. The pole
-    /// count grows until the tolerance is met, up to `xca_max_poles`
-    /// inside the pole window `xca_w_max` (`xca_rt::fit::csoe_fit_tol`).
-    pub rt_xca_fit_tol: f64,
-    /// Orders 1 and 2 of the real-time self-energy through the
-    /// two-time separable lines of the channels
-    /// (`xca_rt::twotime::TwoTimeLine::new_svd`: a truncated singular
+    /// Real-time self-energy and single-particle Green's functions of
+    /// `Solver::Xca` (orders 1 and 2) through the two-time separable
+    /// lines of the bath components
+    /// (`xca_rt::twotime::TwoTimeLine`: a truncated singular
     /// value decomposition of the stored greater / lesser / mixed data
-    /// on the window of the step). Reads the bath as it is stored, so
+    /// on the window of the step, completed from the previous window
+    /// across the steps). Reads the bath as it is stored, so
     /// it does not need time-translation invariance: the route for
-    /// self-consistent non-equilibrium DMFT, where `rt_xca_m1` /
-    /// `rt_xca_m2` (and the orders >= 3 fits) lose their premise.
-    /// Fermion baths and orders 1 and 2 only; default false.
-    pub rt_xca_twotime: bool,
+    /// self-consistent non-equilibrium DMFT. Fermion channels and
+    /// boson lines alike.
+    ///
     /// Tolerance of those lines: largest entry-wise error of each
     /// component relative to its largest magnitude; the rank grows
     /// until it is met, up to `rt_twotime_max_rank`.
@@ -212,13 +160,14 @@ pub struct ImpuritySolver {
     /// does not reach `rt_twotime_tol` within the cap is used at the
     /// cap and reported on stderr.
     pub rt_twotime_max_rank: usize,
-    /// Real-time XCA routes ([`Self::rt_xca_m1`], [`Self::rt_xca_m2`],
-    /// [`Self::rt_xca_m3`]): pole-count upper bound of the bath fits
-    /// (default 32) and spectral cutoff of the fitted poles (default
-    /// `10`). The equilibrium engine of `Solver::Xca` takes `xca_w_max`
-    /// as the DLR cutoff; the imaginary-time grid must resolve its
-    /// basis, `ntau >= beta xca_w_max`.
-    pub xca_max_poles: usize,
+    /// The lines of the steps so far ([`LineCache`]): a step completes
+    /// them from the window of the previous one by the new row of the
+    /// bath instead of decomposing the stored data again, and the
+    /// self-energy and the Green's functions of a step share them.
+    rt_lines: std::cell::RefCell<LineCache>,
+    /// DLR cutoff of the equilibrium engine of `Solver::Xca`; the
+    /// imaginary-time grid must resolve its basis, `ntau >= beta
+    /// xca_w_max`.
     pub xca_w_max: f64,
     /// DLR accuracy of the hybridization expansion of `Solver::Xca`
     /// ([`crate::xca_bridge`]), of every order in equilibrium.
@@ -320,15 +269,9 @@ impl ImpuritySolver {
             })
             .collect();
         let mut solver = ImpuritySolver {
-            rt_xca_m2: false,
-            rt_xca_m1: false,
-            rt_xca_m3: false,
-            rt_xca_poles: 6,
-            rt_xca_fit_tol: 1e-9,
-            rt_xca_twotime: false,
             rt_twotime_tol: 1e-9,
             rt_twotime_max_rank: usize::MAX,
-            xca_max_poles: 32,
+            rt_lines: std::cell::RefCell::new(LineCache::new()),
             xca_w_max: XcaSettings::DEFAULT.w_max,
             xca_eps: XcaSettings::DEFAULT.eps,
             xca_compress: XcaSettings::DEFAULT.compress,
@@ -368,12 +311,10 @@ impl ImpuritySolver {
     /// [`Self::pp_step`]) every order is solved by the DLR engine
     /// ([`crate::xca_bridge::Engine`]) and the orders `1` and `2` agree
     /// with NCA and OCA up to the discretization of the grid. Real-time
-    /// steps: orders 1 and 2 take the native NCA/OCA kernels (the
-    /// real-time XCA routes [`Self::rt_xca_m1`], [`Self::rt_xca_m2`]
-    /// assume a time-translation invariant bath and are opt-in, so is
-    /// [`Self::rt_xca_twotime`], which reads any stored bath); orders
-    /// >= 3 are not supported (the paused route [`Self::rt_xca_m3`] is
-    /// not enabled here).
+    /// steps: orders 1 and 2 take the xca_rt kernels through the
+    /// two-time separable lines of the bath components (no
+    /// time-translation invariance needed); orders >= 3 are not
+    /// supported yet.
     pub fn with_solver(
         nt: usize,
         ntau: usize,
@@ -391,9 +332,9 @@ impl ImpuritySolver {
                 "PPSC solver supports order 1 (NCA) and 2 (OCA)"
             ),
             Solver::Xca => assert!(order >= 1, "XCA solver needs order >= 1"),
-            Solver::Ipt => panic!(
-                "the IPT solver is a separate type: use ipt::IptSolver::with_solver"
-            ),
+            Solver::Ipt => {
+                panic!("the IPT solver is a separate type: use ipt::IptSolver::with_solver")
+            }
         }
         let mut s = Self::new(nt, ntau, beta, h, kt, order, hs, ham);
         s.solver = solver;
@@ -431,6 +372,82 @@ impl ImpuritySolver {
     /// limit of the self-consistency and the normalization scheme take
     /// effect at the next Matsubara step. [`XcaSettings::DEFAULT`] is in
     /// place after construction.
+    /// The two-time lines of the distinct bath functions of `sk` on the
+    /// window `0..=n`, shared by the self-energy and the Green's functions
+    /// of a step: every forward line is decomposed
+    /// ([`LineCache::line`]); a backward fermion line is the mirror of the
+    /// forward line of the same bath function
+    /// ([`LineCache::mirror_line`]), which the driver keeps equal to its
+    /// adjoint mirror; a boson line is decomposed like a forward one.
+    fn rt_two_time_lines<'a>(
+        &self,
+        sk: &[xca_rt::skeleton::Line<'a>],
+        n: usize,
+    ) -> Vec<(&'a kadanoffbaym::types::ContourGreen, TwoTimeLine<'a>)> {
+        let flavor = |v: &xca_rt::skeleton::Vertex| match v {
+            xca_rt::skeleton::Vertex::Flavor(f) => Some(*f),
+            _ => None,
+        };
+        let mut lines: Vec<(&kadanoffbaym::types::ContourGreen, TwoTimeLine)> = Vec::new();
+        let mut cache = self.rt_lines.borrow_mut();
+        for line in sk.iter().filter(|l| !l.backward) {
+            if lines.iter().any(|(d, _)| std::ptr::eq(*d, line.delta)) {
+                continue;
+            }
+            lines.push((
+                line.delta,
+                cache.line(line.delta, n, self.rt_twotime_tol, self.rt_twotime_max_rank),
+            ));
+        }
+        for line in sk.iter().filter(|l| l.backward) {
+            if lines.iter().any(|(d, _)| std::ptr::eq(*d, line.delta)) {
+                continue;
+            }
+            // the forward line of the same bath function: the operators
+            // at the ends of the backward one, swapped
+            let forward = line
+                .fermion
+                .then(|| {
+                    sk.iter().find(|f| {
+                        !f.backward
+                            && f.fermion
+                            && flavor(&f.cre) == flavor(&line.ann)
+                            && flavor(&f.ann) == flavor(&line.cre)
+                    })
+                })
+                .flatten();
+            let made = match forward {
+                Some(f) => cache.mirror_line(
+                    line.delta,
+                    f.delta,
+                    n,
+                    self.rt_twotime_tol,
+                    self.rt_twotime_max_rank,
+                ),
+                None => cache.line(line.delta, n, self.rt_twotime_tol, self.rt_twotime_max_rank),
+            };
+            lines.push((line.delta, made));
+        }
+        lines
+    }
+
+    /// Counters of the lines of the real-time steps, in the order
+    /// decompositions from scratch, uses of a kept window, completed
+    /// windows, failed completions, periodic rebuilds and backward lines
+    /// made from their forward ones (the tests only).
+    #[cfg(test)]
+    pub(crate) fn rt_line_stats(&self) -> [usize; 6] {
+        let c = self.rt_lines.borrow();
+        [
+            c.from_scratch,
+            c.reused,
+            c.extended,
+            c.extend_failed,
+            c.periodic,
+            c.mirrored,
+        ]
+    }
+
     pub fn set_xca_settings(&mut self, settings: XcaSettings) {
         self.xca_w_max = settings.w_max;
         self.xca_eps = settings.eps;
@@ -499,9 +516,9 @@ impl ImpuritySolver {
     /// with `lambda = g`. The PPSC Holstein driver counts the line
     /// twice, so reproducing it requires `g = sqrt(2) g_ppsc`.
     pub fn set_boson_bath(&mut self, bath: Option<crate::nca::BosonBath>) {
-        // The real-time order >= 3 gate lives in `update_sigma`
-        // (`assert!(order <= 2 || rt_xca_m3)`); the equilibrium
-        // Matsubara path carries boson channels at every order.
+        // The real-time order gate lives in `update_sigma`
+        // (`set_sigma_tstp_xca`); the equilibrium Matsubara path
+        // carries boson channels at every order.
         self.boson = bath.map(|mut b| {
             crate::boson::scale_boson_propagator(&mut b.d0, 0.5);
             crate::boson::scale_boson_propagator(&mut b.d0_cc, 0.5);
@@ -701,12 +718,22 @@ impl ImpuritySolver {
         }
     }
 
-    /// Orders 1 and 2 of the real-time self-energy through the
-    /// two-time separable lines ([`Self::rt_xca_twotime`]): one
-    /// [`TwoTimeLine`] per distinct channel delta on the window
-    /// `0..=max(tstp, kt)` (the order-2 families sample up to `kt`),
-    /// shared by all the diagrams of that delta.
-    fn set_sigma_tstp_twotime(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
+    /// Real-time self-energy of `Solver::Xca` at `tstp`: orders 1 and
+    /// 2 through the two-time separable lines of the bath components
+    /// ([`TwoTimeLine`]), one line per distinct component on the
+    /// window `0..=max(tstp, kt)` (the order-2 families sample up to
+    /// `kt`), shared by all the diagrams of that component. Fermion
+    /// channels and boson lines are read as stored (no fit, no
+    /// time-translation invariance). The lines are kept across the
+    /// steps ([`LineCache`]): a step completes them from the window of
+    /// the previous one by the new row of the bath, and the
+    /// single-particle Green's functions of the step share them.
+    fn set_sigma_tstp_xca(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
+        assert!(
+            self.order <= 2,
+            "Solver::Xca: the real-time self-energy is available up to order 2 (got {})",
+            self.order
+        );
         // fresh timestep: zero the touched rows (the stock
         // set_sigma_tstp semantics; the evaluators accumulate only)
         for si in 0..self.hs.ns() {
@@ -725,38 +752,23 @@ impl ImpuritySolver {
             }
         }
         let n = tstp.max(self.kt as i64) as usize;
-        let mut lines: Vec<TwoTimeLine> = Vec::new();
-        let mut slots = Vec::with_capacity(pp_ints.len());
-        for (i, c) in pp_ints.iter().enumerate() {
-            let slot = match pp_ints[..i]
+        let sk = xca_rt::skeleton::lines(pp_ints, self.boson.as_ref());
+        let lines = self.rt_two_time_lines(&sk, n);
+        let line_of = |delta: &kadanoffbaym::types::ContourGreen| {
+            &lines
                 .iter()
-                .position(|p| std::ptr::eq(p.delta, c.delta))
-            {
-                Some(first) => slots[first],
-                None => {
-                    lines.push(TwoTimeLine::new_svd(
-                        c.delta,
-                        n,
-                        self.rt_twotime_tol,
-                        self.rt_twotime_max_rank,
-                    ));
-                    lines.len() - 1
-                }
-            };
-            slots.push(slot);
-        }
+                .find(|(d, _)| std::ptr::eq(*d, delta))
+                .expect("every skeleton line has a two-time line")
+                .1
+        };
         let pp_g = &self.pp_g;
         let h = self.h;
-        for d in &nca::build_sigma_diagrams(&self.hs, pp_ints) {
-            let i1 = pp_ints
-                .iter()
-                .position(|c| std::ptr::eq(c.delta, d.delta))
-                .unwrap_or(0);
+        for d in &xca_rt::skeleton::sigma1(&self.hs, &sk) {
             xca_rt::eval1::add_sigma_tstp_xca1_twotime_line(
                 tstp,
                 d,
                 pp_g,
-                &lines[slots[i1]],
+                line_of(d.delta),
                 &mut self.pp_sigma,
             );
         }
@@ -764,15 +776,7 @@ impl ImpuritySolver {
             let integ = Integrator::new(self.kt as i64);
             let beta = self.beta;
             let kt = self.kt as i64;
-            for d in &oca::build_sigma_diagrams_oca(&self.hs, pp_ints) {
-                let i1 = pp_ints
-                    .iter()
-                    .position(|c| std::ptr::eq(c.delta, d.lam1))
-                    .unwrap_or(0);
-                let i2 = pp_ints
-                    .iter()
-                    .position(|c| std::ptr::eq(c.delta, d.lam2))
-                    .unwrap_or(0);
+            for d in &xca_rt::skeleton::sigma2(&self.hs, &sk) {
                 xca_rt::eval2::add_sigma_tstp_xca2_twotime_line(
                     tstp,
                     d,
@@ -781,17 +785,19 @@ impl ImpuritySolver {
                     h,
                     kt,
                     &integ,
-                    &lines[slots[i1]],
-                    &lines[slots[i2]],
+                    line_of(d.lam1),
+                    line_of(d.lam2),
                     &mut self.pp_sigma,
                 );
             }
         }
     }
 
-    /// Refresh the pseudo-particle self-energies at `tstp` from the
-    /// NCA diagrams (blueprint `update_sigma`): Matsubara axis or
-    /// real-time kernels, dispatched on `tstp`.
+    /// Refresh the pseudo-particle self-energies at `tstp` (blueprint
+    /// `update_sigma`): Matsubara axis or real-time kernels, dispatched
+    /// on `tstp`; the real-time kernels are the NCA/OCA ones under
+    /// `Solver::Ppsc` and [`Self::set_sigma_tstp_xca`] under
+    /// `Solver::Xca`.
     pub fn update_sigma(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
         if tstp == MATSUBARA {
             match self.solver {
@@ -818,464 +824,46 @@ impl ImpuritySolver {
                 Solver::Ipt => panic!("ImpuritySolver cannot run the IPT solver"),
             }
         } else {
+            if matches!(self.solver, Solver::Xca) {
+                self.set_sigma_tstp_xca(tstp, pp_ints);
+                return;
+            }
             assert!(
-                self.order <= 2 || self.rt_xca_m3,
-                "update_sigma: real-time steps support NCA/OCA (orders 1 and 2); \
-                 real-time XCA of orders >= 3 needs the paused route rt_xca_m3 enabled explicitly"
+                self.order == 1 || self.order == 2,
+                "PPSC solver supports order 1 (NCA) and 2 (OCA)"
             );
-            if self.rt_xca_twotime {
-                // orders 1 and 2 through the two-time separable lines
-                // of the channels: the bath is read as stored (no fit,
-                // no time-translation invariance), see
-                // set_sigma_tstp_twotime
-                assert!(
-                    self.order <= 2,
-                    "rt_xca_twotime supports orders 1 and 2 (got {})",
-                    self.order
-                );
-                assert!(
-                    self.boson.is_none(),
-                    "rt_xca_twotime supports fermion baths only"
-                );
-                self.set_sigma_tstp_twotime(tstp, pp_ints);
-            } else if self.rt_xca_m1 {
-                // m=1 through the rt-XCA machinery: the fermion NCA
-                // diagrams and the Holstein boson diagrams BOTH
-                // through eval1 (fits per delta)
-                //
-                // fresh timestep: zero the touched rows (the
-                // stock set_sigma_tstp semantics; the xca
-                // evaluators accumulate only)
-                for si in 0..self.hs.ns() {
-                    for j in 0..=tstp {
-                        for z in self.pp_sigma[si].ret.raw_block_at_mut(tstp, j) {
-                            *z = Complex::ZERO;
-                        }
-                        for z in self.pp_sigma[si].less.raw_block_at_mut(j, tstp) {
-                            *z = Complex::ZERO;
-                        }
-                    }
-                    for m in 0..=(self.pp_sigma[si].ntau as i64) {
-                        for z in self.pp_sigma[si].lmix.raw_block_at_mut(tstp, m) {
-                            *z = Complex::ZERO;
-                        }
-                    }
-                }
-
-                let diagrams = nca::build_sigma_diagrams(&self.hs, pp_ints);
-                let fits = xca_rt::fit_channels_rt_tol(
-                    pp_ints,
-                    self.h,
-                    tstp.max(self.kt as i64) as usize,
-                    self.xca_max_poles,
-                    self.xca_w_max,
-                    self.rt_xca_fit_tol,
-                );
-                let pp_g = &self.pp_g;
-                let h = self.h;
-                for d in &diagrams {
-                    let i1 = pp_ints
-                        .iter()
-                        .position(|c| std::ptr::eq(c.delta, d.delta))
-                        .unwrap_or(0);
-                    xca_rt::eval1::add_sigma_tstp_xca1(
-                        tstp,
-                        d,
-                        pp_g,
-                        h,
-                        &fits[i1],
-                        &mut self.pp_sigma,
-                    );
-                }
-                if let Some(bath) = &self.boson {
-                    let mut d0_cc = bath.d0_cc.clone();
-                    for m in 0..=(self.ntau as i64) {
-                        let v = bath.d0.lmix.raw_block_at(0, m)[0];
-                        d0_cc.lmix.raw_block_at_mut(0, self.ntau as i64 - m)[0] = -v.conj();
-                    }
-                    d0_cc.less.block_mut(d0_cc.less.idx(0, 0))[0] = bath.d0.ret.raw_block_at(0, 0)
-                        [0]
-                        - bath.d0.less.raw_block_at(0, 0)[0].conj();
-                    let d0fit = xca_rt::fit_one_delta_tol(
-                        &bath.d0,
-                        self.h,
-                        tstp.max(self.kt as i64) as usize,
-                        self.xca_max_poles,
-                        self.xca_w_max,
-                        self.rt_xca_fit_tol,
-                    );
-                    // the boson diagrams reference the ORIGINAL
-                    // bath deltas; eval1 reads through the fit only,
-                    // so rebuild the diagram set against the FILLED
-                    // d0_cc by hand (the structure is trivial)
-                    for delta in [&bath.d0, &d0_cc] {
-                        for (sb, blk) in &bath.blocks {
-                            let d = nca::SigmaDiagram {
-                                out: *sb,
-                                sa: *sb,
-                                delta,
-                                op1: blk.clone(),
-                                op2: blk.clone(),
-                                prefactor: Complex::I,
-                            };
-                            xca_rt::eval1::add_sigma_tstp_xca1(
-                                tstp,
-                                &d,
-                                pp_g,
-                                h,
-                                &d0fit,
-                                &mut self.pp_sigma,
-                            );
-                        }
-                    }
-                }
-            } else {
-                nca::set_sigma_tstp(tstp, &self.hs, &self.pp_g, pp_ints, &mut self.pp_sigma);
-                if let Some(bath) = &self.boson {
-                    nca::add_boson_sigma_tstp(tstp, bath, &self.pp_g, &mut self.pp_sigma);
-                }
+            nca::set_sigma_tstp(tstp, &self.hs, &self.pp_g, pp_ints, &mut self.pp_sigma);
+            if let Some(bath) = &self.boson {
+                nca::add_boson_sigma_tstp(tstp, bath, &self.pp_g, &mut self.pp_sigma);
             }
-            if self.order >= 2 && !self.rt_xca_twotime {
-                if self.rt_xca_m2 && self.order == 2 {
-                    // NOTE: add-on-top semantics - the NCA base
-                    // (set_sigma_tstp with its own zeroing) runs
-                    // before this branch in the order>=2 flow; do
-                    // NOT zero here (that wipes the NCA base)
-                    //
-                    // order-2 through the real-time XCA backbones
-                    // (calibrated equivalent of the OCA kernel; see
-                    // xca_rt::eval2). With a boson bath the MIXED
-                    // diagram set (channels_with_bath) runs through
-                    // eval2 as well: the boson-walk diagrams are
-                    // machine-anchored against the stock
-                    // (rt_m2_holstein_anchor_vs_stock). The d0_cc's
-                    // t=0 row - left unfilled by the production
-                    // constructor - is filled locally per the same
-                    // convention (bwd^tv(0, N-m) = -fwd(0,m)^dag, the
-                    // (0,0) contact).
-                    let mut fits = xca_rt::fit_channels_rt_tol(
-                        pp_ints,
-                        self.h,
-                        tstp.max(self.kt as i64) as usize,
-                        self.xca_max_poles,
-                        self.xca_w_max,
-                        self.rt_xca_fit_tol,
-                    );
-                    if let Some(bath) = &self.boson {
-                        let mut d0_cc = bath.d0_cc.clone();
-                        for m in 0..=(self.ntau as i64) {
-                            let v = bath.d0.lmix.raw_block_at(0, m)[0];
-                            d0_cc.lmix.raw_block_at_mut(0, self.ntau as i64 - m)[0] = -v.conj();
-                        }
-                        d0_cc.less.block_mut(d0_cc.less.idx(0, 0))[0] =
-                            bath.d0.ret.raw_block_at(0, 0)[0]
-                                - bath.d0.less.raw_block_at(0, 0)[0].conj();
-                        let bfit = xca_rt::fit_one_delta_tol(
-                            &bath.d0,
-                            self.h,
-                            tstp.max(self.kt as i64) as usize,
-                            self.xca_max_poles,
-                            self.xca_w_max,
-                            self.rt_xca_fit_tol,
-                        );
-                        fits.push(bfit.clone());
-                        fits.push(bfit);
-                        let mut channels: Vec<oca::OcaChannel> = pp_ints
-                            .iter()
-                            .map(|h| oca::OcaChannel {
-                                delta: h.delta,
-                                fermion: true,
-                                backward: h.backward,
-                                ann: oca::VertSrc::Flavor(h.op_ann_fl),
-                                cre: oca::VertSrc::Flavor(h.op_cre_fl),
-                            })
-                            .collect();
-                        channels.push(oca::OcaChannel {
-                            delta: &bath.d0,
-                            fermion: false,
-                            backward: false,
-                            ann: oca::VertSrc::Diag(&bath.blocks),
-                            cre: oca::VertSrc::Diag(&bath.blocks),
-                        });
-                        channels.push(oca::OcaChannel {
-                            delta: &d0_cc,
-                            fermion: false,
-                            backward: true,
-                            ann: oca::VertSrc::Diag(&bath.blocks),
-                            cre: oca::VertSrc::Diag(&bath.blocks),
-                        });
-                        let diagrams = oca::build_sigma_diagrams_oca_channels(&self.hs, &channels);
-                        let integ = Integrator::new(self.kt as i64);
-                        let pp_g = &self.pp_g;
-                        let beta = self.beta;
-                        let h = self.h;
-                        let kt = self.kt as i64;
-                        for d in &diagrams {
-                            let i1 = channels
-                                .iter()
-                                .position(|c| std::ptr::eq(c.delta, d.lam1))
-                                .unwrap_or(0);
-                            let i2 = channels
-                                .iter()
-                                .position(|c| std::ptr::eq(c.delta, d.lam2))
-                                .unwrap_or(0);
-                            xca_rt::add_sigma_tstp_xca2(
-                                tstp,
-                                d,
-                                pp_g,
-                                beta,
-                                h,
-                                kt,
-                                &integ,
-                                &fits[i1.min(fits.len() - 1)],
-                                &fits[i2.min(fits.len() - 1)],
-                                &mut self.pp_sigma,
-                            );
-                        }
-                    } else {
-                        let diagrams = oca::build_sigma_diagrams_oca(&self.hs, pp_ints);
-                        let integ = Integrator::new(self.kt as i64);
-                        let pp_g = &self.pp_g;
-                        let beta = self.beta;
-                        let h = self.h;
-                        let kt = self.kt as i64;
-                        for d in &diagrams {
-                            let i1 = pp_ints
-                                .iter()
-                                .position(|c| std::ptr::eq(c.delta, d.lam1))
-                                .unwrap_or(0);
-                            let i2 = pp_ints
-                                .iter()
-                                .position(|c| std::ptr::eq(c.delta, d.lam2))
-                                .unwrap_or(0);
-                            xca_rt::add_sigma_tstp_xca2(
-                                tstp,
-                                d,
-                                pp_g,
-                                beta,
-                                h,
-                                kt,
-                                &integ,
-                                &fits[i1],
-                                &fits[i2],
-                                &mut self.pp_sigma,
-                            );
-                        }
-                    }
-                } else {
-                    let channels = oca::channels_with_bath(pp_ints, self.boson.as_ref());
-                    let diagrams = oca::build_sigma_diagrams_oca_channels(&self.hs, &channels);
-                    let integ = Integrator::new(self.kt as i64);
-                    let pp_g = &self.pp_g;
-                    let beta = self.beta;
-                    let h = self.h;
-                    let kt = self.kt as i64;
-                    if std::env::var("NQIST_SKIP_OCA_SIGMA").is_ok() {
-                        static WARNED: std::sync::Once = std::sync::Once::new();
-                        WARNED.call_once(|| {
-                            eprintln!(
-                                "warning: NQIST_SKIP_OCA_SIGMA is set: the real-time OCA self-energy kernel is disabled (diagnostic switch)"
-                            );
-                        });
-                    }
-                    for d in &diagrams {
-                        if std::env::var("NQIST_SKIP_OCA_SIGMA").is_err() {
-                            oca::add_sigma_tstp_oca(
-                                tstp,
-                                d,
-                                pp_g,
-                                beta,
-                                h,
-                                kt,
-                                &integ,
-                                &mut self.pp_sigma,
-                            );
-                        }
-                    }
-                }
-            }
-            if self.order >= 3 {
-                assert!(self.rt_xca_m3);
-                // real-time XCA orders 3..=order via the block-cut
-                // component families (greater/les/mix), all three
-                // output components per anchor point. With a boson
-                // bath the MIXED channels ride the same evaluator
-                // (anchored vs the stock at m=2; the m=3 anchors:
-                // separated==direct 5.4e-6, mixed greater 0.26%, les
-                // coupling classes 8/16/64 machine - memory #2575)
+            if self.order >= 2 {
+                let channels = oca::channels_with_bath(pp_ints, self.boson.as_ref());
+                let diagrams = oca::build_sigma_diagrams_oca_channels(&self.hs, &channels);
                 let integ = Integrator::new(self.kt as i64);
-                let mut fits = xca_rt::fit_channels_rt_ext(
-                    pp_ints,
-                    self.h,
-                    self.nt,
-                    self.rt_xca_poles,
-                    RT_XCA3_W_MAX,
-                );
-                // the boson channels (d0 fwd + the row-0-filled
-                // d0_cc) share the FORWARD d0 fit (the copy
-                // structure)
-                if let Some(bath) = &self.boson {
-                    let bfit = xca_rt::fit_one_delta_rt(
-                        &bath.d0,
-                        self.h,
-                        self.nt,
-                        self.rt_xca_poles,
-                        RT_XCA3_W_MAX,
-                    );
-                    fits.push(bfit.clone());
-                    fits.push(bfit);
-                }
+                let pp_g = &self.pp_g;
                 let beta = self.beta;
                 let h = self.h;
                 let kt = self.kt as i64;
-                let dtau = beta / self.ntau as f64;
-                let ntau = self.ntau as i64;
-                let ns = self.hs.ns();
-                let chan_deltas: Vec<&kadanoffbaym::types::ContourGreen> =
-                    if let Some(bath) = &self.boson {
-                        let nf = pp_ints.len();
-                        let mut v: Vec<&kadanoffbaym::types::ContourGreen> =
-                            (0..nf).map(|c| pp_ints[c].delta).collect();
-                        v.push(&bath.d0);
-                        v.push(&bath.d0_cc);
-                        v
-                    } else {
-                        (0..pp_ints.len()).map(|c| pp_ints[c].delta).collect()
-                    };
-                let proj: Vec<_> = (0..chan_deltas.len())
-                    .map(|c| {
-                        xca_rt::fit::csoe_project_all(
-                            chan_deltas[c],
-                            &fits[c],
-                            beta,
-                            dtau,
-                            h,
-                            self.nt,
-                            self.ntau,
-                        )
-                    })
-                    .collect();
-                use xca_rt::evalfam2::{Anchor, sigma_cuts_m};
-                if tstp == 1 && std::env::var_os("NQIST_TTI_FIRST_ROW").is_some() {
-                    for (c, (delta, p)) in chan_deltas.iter().zip(&proj).enumerate() {
-                        let mirrored = pp_ints.get(c).is_some_and(|line| line.backward)
-                            && xca_rt::evalfam2::mirrored_line(0, &proj, &[c]);
-                        let mut errors = [0.0_f64; 4];
-                        for left in 0..=tstp {
-                            for right in 0..=tstp {
-                                let expected = xca_rt::les_c(delta, left, right);
-                                for (i, coefficients) in [&p.c_les, &p.c_gtr].into_iter().enumerate() {
-                                    let actual: Complex = p.poles.iter().zip(coefficients)
-                                        .map(|(&w, &coefficient)| coefficient * (-Complex::I * w * h * (right - left) as f64).exp())
-                                        .fold(Complex::ZERO, |sum, value| sum + value);
-                                    errors[i] = errors[i].max((actual - expected).abs());
-                                }
-                            }
-                            for mu in 0..=ntau {
-                                let (mut tv, mut vt) = (Complex::ZERO, Complex::ZERO);
-                                for (&w, &coefficient) in p.poles.iter().zip(&p.c_tv) {
-                                    let thermal = if mirrored { -w } else { w };
-                                    // the projection basis convention (fit.rs doc):
-                                    // Delta^tv = c_tv e^{-i w t} e^{-w tau}; the legacy
-                                    // e^{+iwt} here was the CONJUGATED phase (the
-                                    // reconstruction-error red herring)
-                                    let phase = (-Complex::I * w * h * left as f64).exp();
-                                    tv += coefficient * phase * (-thermal * dtau * mu as f64).exp();
-                                    vt += coefficient.conj() * phase.conj() * (-thermal * dtau * (ntau - mu) as f64).exp();
-                                }
-                                errors[2] = errors[2].max((tv - xca_rt::tv_c(delta, left, mu)).abs());
-                                errors[3] = errors[3].max((vt - xca_rt::vt_c(delta, mu, left)).abs());
-                            }
-                        }
-                        eprintln!("bath reconstruction channel={c} poles={:?} mirrored={mirrored} errors [less, greater-as-less, tv, vt]={errors:?} c_tv={:?} c_les={:?}", p.poles, p.c_tv, p.c_les);
-                    }
+                if std::env::var("NQIST_SKIP_OCA_SIGMA").is_ok() {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        eprintln!(
+                            "warning: NQIST_SKIP_OCA_SIGMA is set: the real-time OCA self-energy kernel is disabled (diagnostic switch)"
+                        );
+                    });
                 }
-                let matrix = self.pp_g.iter().any(|g| g.size1 > 1);
-                let evaluate = |m, anchor: &Anchor| {
-                    if matrix {
-                        xca_rt::evalfam2m::sigma_cuts_m_mat(
-                            m, &self.hs, pp_ints, self.boson.as_ref(), &proj, &self.pp_g,
-                            anchor, tstp, h, beta, dtau, kt, &integ,
-                        )
-                        .into_iter().map(|block| block.raw().to_vec()).collect::<Vec<_>>()
-                    } else {
-                        sigma_cuts_m(
-                            m, &self.hs, pp_ints, self.boson.as_ref(), &proj, &self.pp_g,
-                            anchor, tstp, h, beta, dtau, kt, &integ,
-                        )
-                        .into_iter().map(|value| vec![value]).collect()
-                    }
-                };
-                // XCA_M3_COMPONENTS (diagnostic): restrict the m>=3
-                // increment write-back to a comma-separated subset of
-                // ret,less,lmix (default: all three) - drift decomposition
-                let comps = std::env::var("XCA_M3_COMPONENTS").unwrap_or_default();
-                let want = |c: &str| comps.is_empty() || comps.split(',').any(|x| x == c);
-                // XCA_M3_SCALE (diagnostic): multiply the whole m>=3
-                // increment by a real factor - linear vs superlinear drift
-                // scaling separates a fixed forcing from feedback
-                let xscale = Complex::new(
-                    std::env::var("XCA_M3_SCALE")
-                        .ok()
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .unwrap_or(1.0),
-                    0.0,
-                );
-                // XCA_M3_SCALE_LMIX (diagnostic): extra real factor on the
-                // m>=3 MIXED increment only. If the les increment is right
-                // and the mixed one merely too weak in the equation of
-                // motion, the drift crosses zero at some factor; a wrong
-                // mixed structure never does.
-                let xlmix = xscale
-                    * Complex::new(
-                        std::env::var("XCA_M3_SCALE_LMIX")
-                            .ok()
-                            .and_then(|v| v.parse::<f64>().ok())
-                            .unwrap_or(1.0),
-                        0.0,
-                    );
-                for m in 3..=self.order {
-                    let use_tau_boundary = matrix && m == 3 && self.boson.is_none()
-                        && std::env::var_os("XCA_M3_LESS_BOUNDARY").is_some();
-                    for j in 0..=tstp {
-                        let g = evaluate(m, &Anchor::JUpper(j));
-                        let l = if j == 0 && use_tau_boundary {
-                            let mut blocks = evaluate(m, &Anchor::Tau(ntau));
-                            for (si, block) in blocks.iter_mut().enumerate() {
-                                let dim = self.pp_g[si].size1;
-                                let source = block.clone();
-                                for row in 0..dim {
-                                    for col in 0..dim {
-                                        block[row * dim + col] = -source[col * dim + row].conj();
-                                    }
-                                }
-                            }
-                            blocks
-                        } else {
-                            evaluate(m, &Anchor::JLower(j))
-                        };
-                        for si in 0..ns {
-                            if want("ret") {
-                                for (dest, src) in self.pp_sigma[si].ret.raw_block_at_mut(tstp, j).iter_mut().zip(&g[si]) {
-                                    *dest += xscale * *src;
-                                }
-                            }
-                            if want("less") {
-                                for (dest, src) in self.pp_sigma[si].less.raw_block_at_mut(j, tstp).iter_mut().zip(&l[si]) {
-                                    *dest += xscale * *src;
-                                }
-                            }
-                        }
-                    }
-                    for mu in 0..=ntau {
-                        let mx = evaluate(m, &Anchor::Tau(mu));
-                        for si in 0..ns {
-                            if want("lmix") {
-                                for (dest, src) in self.pp_sigma[si].lmix.raw_block_at_mut(tstp, ntau - mu).iter_mut().zip(&mx[si]) {
-                                    *dest += xlmix * *src;
-                                }
-                            }
-                        }
+                for d in &diagrams {
+                    if std::env::var("NQIST_SKIP_OCA_SIGMA").is_err() {
+                        oca::add_sigma_tstp_oca(
+                            tstp,
+                            d,
+                            pp_g,
+                            beta,
+                            h,
+                            kt,
+                            &integ,
+                            &mut self.pp_sigma,
+                        );
                     }
                 }
             }
@@ -1385,8 +973,10 @@ impl ImpuritySolver {
             .collect())
     }
 
-    /// NCA single-particle Green's functions per GF vertex at
-    /// `tstp >= 0` (blueprint `get_spgf`, real-time kernels).
+    /// Real-time single-particle Green's functions per GF vertex at
+    /// `tstp >= 0` (blueprint `get_spgf`): the NCA/OCA kernels under
+    /// `Solver::Ppsc`, the xca_rt kernels under `Solver::Xca`
+    /// ([`Self::get_spgf_xca`]).
     pub fn get_spgf(
         &self,
         verts: &[GfVertex],
@@ -1403,6 +993,9 @@ impl ImpuritySolver {
             self.nt as f64 * self.h,
             self.beta,
         );
+        if matches!(self.solver, Solver::Xca) {
+            return self.get_spgf_xca(&contour, verts, tstp, pp_ints);
+        }
         let mut out = nca::gf_tstp(&contour, tstp, &self.hs, &self.pp_g, verts);
         // OCA vertex diagrams for every order >= 2. The m >= 3
         // single-particle diagrams are not implemented in real time,
@@ -1431,6 +1024,45 @@ impl ImpuritySolver {
             }
         }
         out
+    }
+
+    /// Real-time single-particle Green's functions per GF vertex of
+    /// `Solver::Xca` at `tstp >= 0`: the bare chains and, for
+    /// `order >= 2`, the vertex corrections of
+    /// `xca_rt::skeleton::green2`, each read through a two-time
+    /// separable line of its bath component on `0..=max(tstp, kt)`
+    /// (fermion and boson lines alike): the lines kept across the
+    /// steps ([`LineCache`]), shared with the self-energy of the step.
+    fn get_spgf_xca(
+        &self,
+        contour: &Contour,
+        verts: &[GfVertex],
+        tstp: i64,
+        pp_ints: &[Hybridization],
+    ) -> Vec<GreenTimeStep> {
+        assert!(
+            self.order <= 2,
+            "Solver::Xca: real-time single-particle Green's functions are available up to order 2 (got {})",
+            self.order
+        );
+        let sk = xca_rt::skeleton::lines(pp_ints, self.boson.as_ref());
+        let n = tstp.max(self.kt as i64) as usize;
+        let lines = self.rt_two_time_lines(&sk, n);
+        let integ = Integrator::new(self.kt as i64);
+        xca_rt::green::green_tstp(
+            contour,
+            tstp,
+            &self.hs,
+            &self.pp_g,
+            verts,
+            self.order,
+            &sk,
+            &lines,
+            self.beta,
+            self.h,
+            self.kt as i64,
+            &integ,
+        )
     }
 
     /// Full two-time single-particle Green's function on the real-time
@@ -1842,7 +1474,7 @@ mod tests {
         assert!((solver.pp_mu - pp_mu0).abs() < 1e-9);
     }
 
-        /// Equilibrium XCA(3) + Holstein: (1) the Matsubara G path must
+    /// Equilibrium XCA(3) + Holstein: (1) the Matsubara G path must
     /// accept the boson channels - the old plumbing fitted 4 fermion
     /// + 2 boson channels but passed the fermion-only slice into
     /// `add_gf_mat_xca`, whose `one SOE fit per channel` assertion
@@ -1879,8 +1511,7 @@ mod tests {
         let dtau = beta / ntau as f64;
         let mut delta = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         for m in 0..=ntau {
-            delta.mat.block_mut(m)[0] =
-                Complex::new(-0.4 * (-0.5 * dtau * m as f64).exp(), 0.0);
+            delta.mat.block_mut(m)[0] = Complex::new(-0.4 * (-0.5 * dtau * m as f64).exp(), 0.0);
         }
         let mut delta_cc = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
         crate::dmft::set_bwd_from_fwd_mat(&mut delta_cc, &delta);
@@ -1903,11 +1534,7 @@ mod tests {
                 .all(|z| z.re.is_finite() && z.im.is_finite()),
             "non-finite G"
         );
-        let max = g3b
-            .iter()
-            .flatten()
-            .map(|z| z.abs())
-            .fold(0.0f64, f64::max);
+        let max = g3b.iter().flatten().map(|z| z.abs()).fold(0.0f64, f64::max);
         assert!(max > 1e-6, "empty G");
 
         // same pp_g, bath removed: the XCA m >= 3 path without boson
@@ -1945,7 +1572,7 @@ mod tests {
     /// `order == 2` took the branch, so order 3 silently dropped the
     /// OCA GF that order 2 had.
     #[test]
-    #[ignore = "paused: real-time XCA of orders >= 3 (the route rt_xca_m3) is paused; the DLR engine needs ntau >= beta w_max"]
+    #[ignore = "paused: real-time XCA of orders >= 3 is not available yet (the real-time kernels reach order 2); the DLR engine needs ntau >= beta w_max"]
     fn realtime_gf_closure_same_for_order2_and_order3() {
         use kadanoffbaym::types::ContourGreen;
 
@@ -2079,10 +1706,20 @@ mod tests {
             let n = a.tstp as i64;
             let mut d = 0.0f64;
             for j in 0..=n {
-                for (x, y) in a.ret.raw_block_at(n, j).iter().zip(b.ret.raw_block_at(n, j)) {
+                for (x, y) in a
+                    .ret
+                    .raw_block_at(n, j)
+                    .iter()
+                    .zip(b.ret.raw_block_at(n, j))
+                {
                     d = d.max((*x - *y).abs());
                 }
-                for (x, y) in a.less.raw_block_at(j, n).iter().zip(b.less.raw_block_at(j, n)) {
+                for (x, y) in a
+                    .less
+                    .raw_block_at(j, n)
+                    .iter()
+                    .zip(b.less.raw_block_at(j, n))
+                {
                     d = d.max((*x - *y).abs());
                 }
             }

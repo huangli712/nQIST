@@ -2093,10 +2093,10 @@ mod tests {
     }
 
     /// Real-time steps of `Solver::Xca` at orders >= 3 are refused: the
-    /// equilibrium step of that order works, the real-time route is
-    /// paused.
+    /// equilibrium step of that order works, the real-time kernels
+    /// reach order 2.
     #[test]
-    #[should_panic(expected = "real-time XCA of orders >= 3 needs the paused route rt_xca_m3")]
+    #[should_panic(expected = "the real-time self-energy is available up to order 2 (got 3)")]
     fn solver_xca_refuses_real_time_steps_at_orders_ge_3() {
         let (nt, ntau, beta, h, kt) = (4, 128, 5.0, 0.02, 5);
         let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);

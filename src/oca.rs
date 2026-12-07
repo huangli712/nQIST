@@ -4155,14 +4155,7 @@ mod rt_mat_contact {
             kadanoffbaym::dyson::dyson_start(&mut g, 0.0, &hf, &sig, beta, h, kt as i64);
             for t in (kt + 1)..=nt {
                 kadanoffbaym::dyson::dyson_timestep(
-                    t as i64,
-                    &mut g,
-                    0.0,
-                    &hf,
-                    &sig,
-                    beta,
-                    h,
-                    kt as i64,
+                    t as i64, &mut g, 0.0, &hf, &sig, beta, h, kt as i64,
                 );
             }
             g
@@ -4204,14 +4197,44 @@ mod rt_mat_contact {
         let c1a = hs.flavor(1, 0, false);
         let c1c = hs.flavor(1, 0, true);
         let pp_ints = [
-            Hybridization { delta: &d1, op_cre_fl: c0c, op_ann_fl: c0a, fermion: true, backward: false },
-            Hybridization { delta: &d1c, op_cre_fl: c0a, op_ann_fl: c0c, fermion: true, backward: true },
-            Hybridization { delta: &d2, op_cre_fl: c1c, op_ann_fl: c1a, fermion: true, backward: false },
-            Hybridization { delta: &d2c, op_cre_fl: c1a, op_ann_fl: c1c, fermion: true, backward: true },
+            Hybridization {
+                delta: &d1,
+                op_cre_fl: c0c,
+                op_ann_fl: c0a,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d1c,
+                op_cre_fl: c0a,
+                op_ann_fl: c0c,
+                fermion: true,
+                backward: true,
+            },
+            Hybridization {
+                delta: &d2,
+                op_cre_fl: c1c,
+                op_ann_fl: c1a,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d2c,
+                op_cre_fl: c1a,
+                op_ann_fl: c1c,
+                fermion: true,
+                backward: true,
+            },
         ];
         let verts = [
-            GfVertex { op_ann_fl: c0a, op_cre_fl: c0c },
-            GfVertex { op_ann_fl: c1a, op_cre_fl: c1c },
+            GfVertex {
+                op_ann_fl: c0a,
+                op_cre_fl: c0c,
+            },
+            GfVertex {
+                op_ann_fl: c1a,
+                op_cre_fl: c1c,
+            },
         ];
         let mut solver =
             ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Ppsc, 2, hs.clone(), ham);
@@ -4248,7 +4271,17 @@ mod rt_mat_contact {
                 backward: hc.backward,
             }];
             let mut mat = vec![vec![Complex::ZERO; ntau + 1]; 2];
-            add_gf_mat_oca(&hs, &solver.pp_g, &verts, &one, None, beta, kt as i64, &integ, &mut mat);
+            add_gf_mat_oca(
+                &hs,
+                &solver.pp_g,
+                &verts,
+                &one,
+                None,
+                beta,
+                kt as i64,
+                &integ,
+                &mut mat,
+            );
             let channels = channels_with_bath(&one, None);
             let diagrams = build_gf_diagrams_oca_channels(&hs, &verts, &channels);
             let mut rt: Vec<GreenTimeStep> = verts
@@ -4256,7 +4289,16 @@ mod rt_mat_contact {
                 .map(|_| GreenTimeStep::new(&contour, 0, Sign::Fermi, Complex::ZERO))
                 .collect();
             for d in &diagrams {
-                add_gf_tstp_oca(0, d, &solver.pp_g, beta, h, kt as i64, &integ, &mut rt[d.vertex]);
+                add_gf_tstp_oca(
+                    0,
+                    d,
+                    &solver.pp_g,
+                    beta,
+                    h,
+                    kt as i64,
+                    &integ,
+                    &mut rt[d.vertex],
+                );
             }
             for v in 0..2 {
                 for m in 0..=ntau {

@@ -108,7 +108,10 @@ impl Layout {
 
 /// Fermionic bit count of a fermion-only joint space of dimension `dim`.
 fn nfbits_of_pow2(dim: usize) -> usize {
-    assert!(dim.is_power_of_two(), "ed: {dim} is not a fermion-only dimension");
+    assert!(
+        dim.is_power_of_two(),
+        "ed: {dim} is not a fermion-only dimension"
+    );
     dim.trailing_zeros() as usize
 }
 
@@ -367,11 +370,12 @@ impl EdEvolution {
         nfbits: usize,
     ) -> EdEvolution {
         let lay = Layout::new(nfbits, h0.size() >> nfbits);
-        assert_eq!(lay.dim(), h0.size(), "ed: layout does not match the Hamiltonian size");
-        let mut a_t: Vec<Vec<DenseMat>> = modes
-            .iter()
-            .map(|&m| vec![c_matrix(&lay, m)])
-            .collect();
+        assert_eq!(
+            lay.dim(),
+            h0.size(),
+            "ed: layout does not match the Hamiltonian size"
+        );
+        let mut a_t: Vec<Vec<DenseMat>> = modes.iter().map(|&m| vec![c_matrix(&lay, m)]).collect();
         let mut u = identity(h0.size());
         let mut prop: Option<DenseMat> = None;
         for (k, hk) in h_steps.iter().enumerate() {
@@ -421,11 +425,12 @@ impl EdEvolution {
         nfbits: usize,
     ) -> EdEvolution {
         let lay = Layout::new(nfbits, h0.size() >> nfbits);
-        assert_eq!(lay.dim(), h0.size(), "ed: layout does not match the Hamiltonian size");
-        let mut a_t: Vec<Vec<DenseMat>> = modes
-            .iter()
-            .map(|&m| vec![c_matrix(&lay, m)])
-            .collect();
+        assert_eq!(
+            lay.dim(),
+            h0.size(),
+            "ed: layout does not match the Hamiltonian size"
+        );
+        let mut a_t: Vec<Vec<DenseMat>> = modes.iter().map(|&m| vec![c_matrix(&lay, m)]).collect();
         let mut u = identity(h0.size());
         let prop = spectral_propagator(h1, dt);
         for _ in 0..nt {
@@ -693,7 +698,11 @@ fn c_matrix(lay: &Layout, mode: usize) -> DenseMat {
             } else {
                 1.0
             };
-            cm.set(lay.join((st & !bit) as usize, p), idx, Complex::new(sign, 0.0));
+            cm.set(
+                lay.join((st & !bit) as usize, p),
+                idx,
+                Complex::new(sign, 0.0),
+            );
         }
     }
     cm
@@ -1011,8 +1020,7 @@ mod tests {
         let h1a = hamiltonian_at(&ham_q, &hs, &bath, &[], 0);
         let h1b = hamiltonian_at_phonon(&ham_q, &hs, &bath, &[], 0, &phonon);
         let ev_a = EdEvolution::build_quench(&ha, &h1a, 10, 0.05, BETA, &[0, 1]);
-        let ev_b =
-            EdEvolution::build_quench_with_layout(&hb, &h1b, 10, 0.05, BETA, &[0, 1], 6);
+        let ev_b = EdEvolution::build_quench_with_layout(&hb, &h1b, 10, 0.05, BETA, &[0, 1], 6);
         for (n, np) in [(5usize, 0usize), (10, 3), (10, 0)] {
             for (x, y) in [
                 (ev_a.greens_gtr(0, n, np), ev_b.greens_gtr(0, n, np)),
@@ -1124,7 +1132,10 @@ mod tests {
         };
         let (g6, g9, g12) = (g(6), g(9), g(12));
         let dist = |a: &[f64], b: &[f64]| {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max)
         };
         let (d69, d912) = (dist(&g6, &g9), dist(&g9, &g12));
         println!("phonon truncation: |G6 - G9| {d69:.3e}, |G9 - G12| {d912:.3e}");
@@ -1164,7 +1175,10 @@ mod tests {
                     (ev.greens_ret(m, n, np), ed.greens_ret(m, t)),
                 ] {
                     let d = a - b;
-                    assert!((d * d.conj()).re < 1e-18, "mode {m} ({n},{np}): {a:?} vs {b:?}");
+                    assert!(
+                        (d * d.conj()).re < 1e-18,
+                        "mode {m} ({n},{np}): {a:?} vs {b:?}"
+                    );
                 }
             }
         }
@@ -1221,9 +1235,7 @@ mod tests {
         let eta = 0.05;
         let omega = crate::spectral::omega_grid(3.0, 301);
         let a = ed.spectral_function(0, &omega, eta);
-        let lor = |x: f64, e: f64| {
-            eta / (std::f64::consts::PI * ((x - e).powi(2) + eta * eta))
-        };
+        let lor = |x: f64, e: f64| eta / (std::f64::consts::PI * ((x - e).powi(2) + eta * eta));
         let mut worst = 0.0f64;
         for (&om, &v) in omega.iter().zip(&a) {
             worst = worst.max((v - 0.5 * (lor(om, -1.0) + lor(om, 1.0))).abs());
