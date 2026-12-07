@@ -4,12 +4,12 @@
 //           blueprint Tsuji & Werner PRB 88, 165115 (2013)
 //           (arXiv:1306.0307v2) Sec. III and V.
 
-use kadanoffbaym::complex::Complex;
+use crate::solver::Solver;
 use kadanoffbaym::base::MatsubaraMethod;
+use kadanoffbaym::complex::Complex;
 use kadanoffbaym::dyson::{dyson_mat, dyson_start, dyson_timestep};
 use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign, TimeFunction};
 use kadanoffbaym::weights::Integrator;
-use crate::solver::Solver;
 
 /// IPT impurity solver (single-band Hubbard impurity on the Bethe
 /// lattice, `Delta_sigma = v*^2 G_sigma_bar`, scalar 1x1 blocks).
