@@ -11,8 +11,8 @@ use crate::solver::{ImpuritySolver, Solver};
 use crate::xca_dlr::compress::{self, SumOfPoles};
 use crate::xca_dlr::grid;
 use crate::xca_dlr::solver::Solver as DlrSolver;
-use kadanoffbaym::storage::{set_timestep_at, timestep_at};
 use kadanoffbaym::complex::Complex;
+use kadanoffbaym::storage::{set_timestep_at, timestep_at};
 use kadanoffbaym::types::{Contour, ContourGreen, GreenTimeStep, MATSUBARA, Sign};
 use kadanoffbaym::weights::Integrator;
 
