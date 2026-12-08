@@ -1,19 +1,21 @@
 // Project : nQIST (real-time XCA)
 // File    : src/xca_rt/skeleton.rs
-// Purpose : the skeleton enumeration of the orders 1 and 2 of the
-//           real-time XCA: the hybridization lines with the operator
-//           pair each one connects, and the closed sector chains of
-//           the self-energy and of the single-particle Green's
-//           function, with their statistical prefactors.
+// Purpose : the skeleton enumeration of the real-time XCA: the
+//           hybridization lines with the operator pair each one
+//           connects, and the closed sector chains of the self-energy
+//           and of the single-particle Green's function, with their
+//           statistical prefactors.
 //
 //           A self-energy skeleton of order m is a closed chain of 2m
 //           vertices on the impurity Fock space: every hybridization
 //           line joins two vertices through its annihilation and its
 //           creation operator, and the pseudo-particle propagator runs
 //           along the chain between consecutive vertices. Orders 1 and
-//           2 are enumerated here as the two closed chains they are;
-//           the orders >= 3 are walked over the chord topologies by
-//           the chain evaluator.
+//           2 are enumerated as the two closed chains they are;
+//           [`sigma_m`] walks every order over the connected chord
+//           topologies and reproduces them. [`green_k`] does the same
+//           for the Green's function, whose skeletons are the chord
+//           diagrams with their chord 0 opened into the correlator.
 //
 //           Statistics (Eckstein-Werner PRB 82, 115155): a backward
 //           fermionic line carries a factor -1, two crossed fermionic
@@ -24,7 +26,7 @@ use crate::hilbert::HilbertSpace;
 use crate::nca::{BosonBath, GfVertex, Hybridization};
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
-use kadanoffbaym::types::ContourGreen;
+use kadanoffbaym::types::{ContourGreen, PseudoGreen};
 
 /// The operator a line inserts at a vertex: a fermion flavour or a
 /// sector-diagonal boson vertex (the Holstein bath).
@@ -217,6 +219,133 @@ pub(crate) fn sigma2<'a>(hs: &HilbertSpace, lines: &[Line<'a>]) -> Vec<Sigma2<'a
     out
 }
 
+/// Whether the chords `(a, b)` and `(c, d)`, `a < b` and `c < d`,
+/// cross.
+fn crosses(a: usize, b: usize, c: usize, d: usize) -> bool {
+    (a < c && c < b && b < d) || (c < a && a < d && d < b)
+}
+
+/// A self-energy skeleton of any order: the closed chain
+/// `v_0 --op_0--> v_1 --op_1--> ... --v_N --op_N--> v_0` of `N = 2m - 1`
+/// propagators around the `m` bath lines of one connected chord
+/// diagram.
+pub(crate) struct SigmaM<'a> {
+    /// The order `m`: the number of bath lines.
+    pub order: usize,
+    /// Self-energy sector `ss` this skeleton contributes to.
+    pub out: usize,
+    /// Statistics sign of the self-energy sector.
+    pub sig: f64,
+    /// Propagator sectors: `pp_g[gs[k]]` propagates `v_k -> v_{k+1}`,
+    /// `k = 0..N - 1`.
+    pub gs: Vec<usize>,
+    /// Operator at `v_k`, `k = 0..=N`.
+    pub ops: Vec<DenseMat>,
+    /// Bath lines `(start, end, delta)`: the annihilation end `start`
+    /// is the chain-earlier vertex, `0 <= start < end <= N`.
+    pub lines: Vec<(usize, usize, &'a ContourGreen)>,
+    /// `(-1)^(m-1) i^m` times the statistics signs: `-1` per backward
+    /// fermionic line and per crossing of two fermionic lines.
+    pub prefactor: Complex,
+}
+
+/// All self-energy skeletons of the order `m >= 1`: sector loop,
+/// topology loop, assignment of the bath lines to the chords (chord 0
+/// innermost). The operator at a vertex is the annihilation one of its
+/// chord at the chain-earlier end and the creation one at the later;
+/// the chain must return to the sector it started from. Orders 1 and 2
+/// reproduce [`sigma1`] and [`sigma2`].
+pub(crate) fn sigma_m<'a>(hs: &HilbertSpace, lines: &[Line<'a>], m: usize) -> Vec<SigmaM<'a>> {
+    let mut out = Vec::new();
+    if lines.is_empty() {
+        return out;
+    }
+    let nv = 2 * m;
+    // `(-1)^(m-1) i^m = -(-i)^m`
+    let mut base = -Complex::ONE;
+    for _ in 0..m {
+        base *= -Complex::I;
+    }
+    for ss in 0..hs.ns() {
+        for topo in crate::xca_dlr::topology::connected_topologies(m) {
+            // the chord at every vertex and whether the vertex is its end
+            let mut chord = vec![0usize; nv];
+            let mut is_end = vec![false; nv];
+            for (l, &(a, b)) in topo.pairs.iter().enumerate() {
+                chord[a] = l;
+                chord[b] = l;
+                is_end[b] = true;
+            }
+            let mut assign = vec![0usize; m];
+            loop {
+                // the statistics signs of the assignment
+                let mut stat = 1.0f64;
+                for (l, &i) in assign.iter().enumerate() {
+                    if lines[i].fermion && lines[i].backward {
+                        stat *= -1.0;
+                    }
+                    for (l2, &i2) in assign.iter().enumerate().skip(l + 1) {
+                        if lines[i].fermion
+                            && lines[i2].fermion
+                            && crosses(
+                                topo.pairs[l].0,
+                                topo.pairs[l].1,
+                                topo.pairs[l2].0,
+                                topo.pairs[l2].1,
+                            )
+                        {
+                            stat *= -1.0;
+                        }
+                    }
+                }
+                // walk the closed chain
+                let mut sec = ss;
+                let mut ops = Vec::with_capacity(nv);
+                let mut gs = Vec::with_capacity(nv - 1);
+                for v in 0..nv {
+                    let line = &lines[assign[chord[v]]];
+                    let vert = if is_end[v] { line.cre } else { line.ann };
+                    let Some((dst, op)) = vert.block(hs, sec) else {
+                        break;
+                    };
+                    ops.push(op.clone());
+                    if v < nv - 1 {
+                        gs.push(dst);
+                    }
+                    sec = dst;
+                }
+                if ops.len() == nv && sec == ss {
+                    out.push(SigmaM {
+                        order: m,
+                        out: ss,
+                        sig: hs.sectors[ss].sig.as_i64() as f64,
+                        gs,
+                        ops,
+                        lines: topo
+                            .pairs
+                            .iter()
+                            .enumerate()
+                            .map(|(l, &(a, b))| (a, b, lines[assign[l]].delta))
+                            .collect(),
+                        prefactor: base * Complex::new(stat, 0.0),
+                    });
+                }
+                // next assignment
+                let mut l = 0;
+                while l < m && assign[l] + 1 == lines.len() {
+                    assign[l] = 0;
+                    l += 1;
+                }
+                if l == m {
+                    break;
+                }
+                assign[l] += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The order-1 skeleton of the single-particle Green's function: the
 /// bare chain `sa --ann--> sb --cre--> sa` around a vertex, with the
 /// propagators of `sa` and `sb` and the prefactor `i * sig_b`.
@@ -347,6 +476,196 @@ pub(crate) fn green2<'a>(
         }
     }
     out
+}
+
+/// A single-particle Green's function skeleton of any order: the
+/// closed loop of `2k` operators around the `k - 1` bath lines of one
+/// connected chord diagram whose chord 0 is the correlator itself. The
+/// vertex creation `v_0` opens the chain at the ring position 0, the
+/// vertex annihilation `v_p` sits at the other end of chord 0; the
+/// ring positions in between lie on the first arc of the loop, the
+/// ones behind `v_p` on the second.
+pub(crate) struct GreenK<'a> {
+    /// The Green's function vertex this skeleton contributes to.
+    pub vertex: usize,
+    /// The order `k`: the number of chords, one more than the number
+    /// of bath lines.
+    pub order: usize,
+    /// Propagator sectors: `pp_g[gs[j]]` propagates `v_j -> v_{j+1}`,
+    /// `j = 0..2k - 1`; `v_{2k}` closes the loop at `v_0`.
+    pub gs: Vec<usize>,
+    /// Operator at `v_j`, `j = 0..2k - 1` (the closing vertex has none).
+    pub ops: Vec<DenseMat>,
+    /// Bath lines `(start, end, delta)` by chain index: the
+    /// annihilation end `start` is the end of its chord that comes
+    /// first around the ring from `v_p`, across the cut. It lies
+    /// behind `v_p` when the line runs back across the cut, in front
+    /// of it otherwise.
+    pub lines: Vec<(usize, usize, &'a ContourGreen)>,
+    /// The vertex annihilation `v_p`.
+    pub p: usize,
+    /// `i^k` times the statistics signs: the sign of the sector the
+    /// loop closes in, `-1` per backward fermionic line and per
+    /// crossing of two fermionic lines; a bosonic line (order 2 only)
+    /// carries the closing sign once more, so that it carries none.
+    pub prefactor: Complex,
+}
+
+impl<'a> GreenK<'a> {
+    /// The skeleton in scalar blocks: every operator must be `1 x 1`.
+    pub(crate) fn chain(&self, pp_g: &'a [PseudoGreen]) -> Result<super::arc::Chain<'a>, String> {
+        let mut ops = Vec::with_capacity(self.ops.len() + 1);
+        for (k, o) in self.ops.iter().enumerate() {
+            if o.nrows() != 1 || o.ncols() != 1 {
+                return Err(format!(
+                    "the operator at v_{k} is a {} x {} block: the real-time Green's function loops of the orders >= 3 take scalar blocks (single-band models)",
+                    o.nrows(),
+                    o.ncols()
+                ));
+            }
+            ops.push(o.get(0, 0));
+        }
+        ops.push(Complex::ONE);
+        Ok(super::arc::Chain {
+            order: self.order - 1,
+            gs: self.gs.iter().map(|&s| &pp_g[s]).collect(),
+            lines: self.lines.clone(),
+            ops,
+            phase: self.prefactor,
+        })
+    }
+}
+
+/// All Green's function skeletons of the order `k >= 1`: vertex loop,
+/// topology loop, assignment of the bath lines to the chords. The
+/// operator at a ring position is the annihilation one of its chord at
+/// the end that comes first around the ring from the vertex
+/// annihilation (across the cut), the creation one at the other; the
+/// ring must return to the sector the vertex creation started from.
+/// Orders 1 and 2 reproduce [`green1`] and [`green2`]. Bosonic lines
+/// exist to the order 2 only.
+pub(crate) fn green_k<'a>(
+    hs: &HilbertSpace,
+    verts: &[GfVertex],
+    lines: &[Line<'a>],
+    k: usize,
+) -> Result<Vec<GreenK<'a>>, String> {
+    let mut out = Vec::new();
+    if k == 0 || (k > 1 && lines.is_empty()) {
+        return Ok(out);
+    }
+    if k > 2 && lines.iter().any(|l| !l.fermion) {
+        return Err("bosonic lines are implemented to order 2".to_string());
+    }
+    let m = k - 1;
+    let nv = 2 * k;
+    // `i^k`
+    let mut base = Complex::ONE;
+    for _ in 0..k {
+        base *= Complex::I;
+    }
+    for (vertex, vert) in verts.iter().enumerate() {
+        for topo in crate::xca_dlr::topology::connected_topologies(k) {
+            let vct0 = topo.pairs[0].1;
+            // the chord at every ring position, whether the position is
+            // its annihilation end, and where the two ends of every
+            // chord lie
+            let (mut chord, mut is_ann) = (vec![0usize; nv], vec![false; nv]);
+            let (mut ann_at, mut cre_at) = (vec![0usize; m], vec![0usize; m]);
+            for (l, &(a, b)) in topo.pairs.iter().enumerate().skip(1) {
+                // a chord with one end on each side of `v_p` runs back
+                // across the cut
+                let (ann, cre) = if a < vct0 && b > vct0 { (b, a) } else { (a, b) };
+                chord[ann] = l - 1;
+                chord[cre] = l - 1;
+                is_ann[ann] = true;
+                ann_at[l - 1] = ann;
+                cre_at[l - 1] = cre;
+            }
+            let mut assign = vec![0usize; m];
+            loop {
+                // the statistics signs of the assignment
+                let mut stat = 1.0f64;
+                for (l, &i) in assign.iter().enumerate() {
+                    if lines[i].fermion && lines[i].backward {
+                        stat *= -1.0;
+                    }
+                    for (l2, &i2) in assign.iter().enumerate().skip(l + 1) {
+                        if lines[i].fermion && lines[i2].fermion {
+                            let (a, b) = topo.pairs[l + 1];
+                            let (c, d) = topo.pairs[l2 + 1];
+                            if crosses(a, b, c, d) {
+                                stat *= -1.0;
+                            }
+                        }
+                    }
+                }
+                // walk the ring: the vertex creation opens it
+                for sd in 0..hs.ns() {
+                    let Some((first, op)) = Vertex::Flavor(vert.op_cre_fl).block(hs, sd) else {
+                        continue;
+                    };
+                    let mut ops = vec![op.clone()];
+                    let mut gs = vec![first];
+                    let mut sec = first;
+                    let mut closed = true;
+                    for w in 1..nv {
+                        let next = if w == vct0 {
+                            Vertex::Flavor(vert.op_ann_fl).block(hs, sec)
+                        } else {
+                            let line = &lines[assign[chord[w]]];
+                            if is_ann[w] {
+                                line.ann.block(hs, sec)
+                            } else {
+                                line.cre.block(hs, sec)
+                            }
+                        };
+                        let Some((dst, op)) = next else {
+                            closed = false;
+                            break;
+                        };
+                        ops.push(op.clone());
+                        if w < nv - 1 {
+                            gs.push(dst);
+                        }
+                        sec = dst;
+                    }
+                    if closed && sec == sd {
+                        let sig = hs.sectors[sd].sig.as_i64() as f64;
+                        let mut prefactor = base * Complex::new(stat * sig, 0.0);
+                        for &i in &assign {
+                            if !lines[i].fermion {
+                                prefactor *= Complex::new(-sig, 0.0);
+                            }
+                        }
+                        gs.push(sd);
+                        out.push(GreenK {
+                            vertex,
+                            order: k,
+                            gs,
+                            ops,
+                            lines: (0..m)
+                                .map(|l| (ann_at[l], cre_at[l], lines[assign[l]].delta))
+                                .collect(),
+                            p: vct0,
+                            prefactor,
+                        });
+                    }
+                }
+                // next assignment
+                let mut l = 0;
+                while l < m && assign[l] + 1 == lines.len() {
+                    assign[l] = 0;
+                    l += 1;
+                }
+                if l == m {
+                    break;
+                }
+                assign[l] += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -541,6 +860,113 @@ mod tests {
                     assert_eq!(a.11, b.11, "prefactor");
                 }
             }
+        }
+    }
+
+    /// [`sigma_m`] reproduces the order-1 and order-2 enumerations,
+    /// entry by entry and in their order.
+    #[test]
+    fn general_order_skeletons_reproduce_orders_1_and_2() {
+        for norb in [1, 2] {
+            let hs = build(norb, SectorClass::SpinResolved);
+            let (d, dcc) = bath(8, 5.0);
+            let (d2, dcc2) = bath(8, 5.0);
+            let pp_ints = channels(&hs, norb, &d, &dcc);
+            let boson = BosonBath {
+                d0: d2,
+                d0_cc: dcc2,
+                blocks: crate::boson::docc_blocks(&hs),
+            };
+            for with_bath in [false, true] {
+                let lines = lines(&pp_ints, with_bath.then_some(&boson));
+                let reference: Vec<_> = sigma1(&hs, &lines)
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.out,
+                            s.sa,
+                            s.delta as *const _,
+                            s.op1.raw().to_vec(),
+                            s.op2.raw().to_vec(),
+                            s.prefactor,
+                        )
+                    })
+                    .collect();
+                let mine: Vec<_> = sigma_m(&hs, &lines, 1)
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.out,
+                            s.gs[0],
+                            s.lines[0].2 as *const _,
+                            s.ops[1].raw().to_vec(),
+                            s.ops[0].raw().to_vec(),
+                            s.prefactor,
+                        )
+                    })
+                    .collect();
+                assert_eq!(mine, reference, "norb={norb} bath={with_bath} order 1");
+                let reference: Vec<_> = sigma2(&hs, &lines)
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.out,
+                            s.sc,
+                            s.sb,
+                            s.sa,
+                            s.lam2 as *const _,
+                            s.lam1 as *const _,
+                            s.op4.raw().to_vec(),
+                            s.op3.raw().to_vec(),
+                            s.op2.raw().to_vec(),
+                            s.op1.raw().to_vec(),
+                            s.prefactor,
+                        )
+                    })
+                    .collect();
+                let mine: Vec<_> = sigma_m(&hs, &lines, 2)
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.out,
+                            s.gs[0],
+                            s.gs[1],
+                            s.gs[2],
+                            s.lines[0].2 as *const _,
+                            s.lines[1].2 as *const _,
+                            s.ops[0].raw().to_vec(),
+                            s.ops[1].raw().to_vec(),
+                            s.ops[2].raw().to_vec(),
+                            s.ops[3].raw().to_vec(),
+                            s.prefactor,
+                        )
+                    })
+                    .collect();
+                assert_eq!(mine, reference, "norb={norb} bath={with_bath} order 2");
+            }
+        }
+    }
+
+    /// Every vertex of an order-3 skeleton is the end of exactly one
+    /// of its three lines.
+    #[test]
+    fn order_3_skeletons_are_closed_chains() {
+        let hs = build(1, SectorClass::SpinResolved);
+        let (d, dcc) = bath(8, 5.0);
+        let lines = lines(&channels(&hs, 1, &d, &dcc), None);
+        let sks = sigma_m(&hs, &lines, 3);
+        assert!(!sks.is_empty(), "no order-3 skeleton closes");
+        for sk in &sks {
+            assert_eq!((sk.order, sk.ops.len(), sk.gs.len()), (3, 6, 5));
+            let mut ends = vec![0usize; 6];
+            assert_eq!(sk.lines.len(), 3);
+            for &(a, b, _) in &sk.lines {
+                assert!(a < b && b <= 5);
+                ends[a] += 1;
+                ends[b] += 1;
+            }
+            assert_eq!(ends, vec![1; 6]);
+            assert_eq!(sk.prefactor.abs(), 1.0);
         }
     }
 

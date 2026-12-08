@@ -157,6 +157,25 @@ pub(crate) struct LowRank {
 }
 
 impl LowRank {
+    /// The empty form: a kernel that vanishes on its block pair.
+    pub(crate) fn empty() -> LowRank {
+        LowRank {
+            a: Vec::new(),
+            b: Vec::new(),
+            max_abs: 0.0,
+        }
+    }
+
+    /// The form `sum_q a[q][i] b[q][j]` whose largest residual on its
+    /// support is `max_abs`.
+    pub(crate) fn from_factors(
+        a: Vec<Vec<Complex>>,
+        b: Vec<Vec<Complex>>,
+        max_abs: f64,
+    ) -> LowRank {
+        LowRank { a, b, max_abs }
+    }
+
     #[inline]
     pub fn rank(&self) -> usize {
         self.a.len()
@@ -782,6 +801,37 @@ fn factorize_svd(m: &Masked, tol_abs: f64, max_rank: usize) -> LowRank {
         Err(_) => {
             report_svd_fallback(m);
             factorize(m, tol_abs, max_rank)
+        }
+    }
+}
+
+/// A kernel of the chain evaluator as a separable form (for the
+/// orders `>= 3`): the singular value decomposition [`decompose`], the
+/// cross approximation when the Jacobi iteration does not converge.
+/// `data` is row-major `rows x cols`, the entry `(i, j)` for the
+/// chain-earlier point `i` and the chain-later `j`; with `triangle`
+/// only the entries `j <= i` are fitted (the equal-time entries
+/// aside, as for a line). The terms are taken until the residual on
+/// the fitted entries is within `tol_abs`, at most `max_rank`.
+pub(crate) fn fit_kernel(
+    data: &[Complex],
+    rows: usize,
+    cols: usize,
+    triangle: bool,
+    tol_abs: f64,
+    max_rank: usize,
+) -> LowRank {
+    let support = if triangle {
+        Support::Lower
+    } else {
+        Support::Full
+    };
+    let m = Masked::new(rows, cols, data, support);
+    match decompose(&m, tol_abs, max_rank) {
+        Ok((sv, err)) => sv.low_rank(err),
+        Err(_) => {
+            report_svd_fallback(&m);
+            factorize(&m, tol_abs, max_rank)
         }
     }
 }

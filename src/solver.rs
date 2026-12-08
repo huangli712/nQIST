@@ -85,7 +85,8 @@ pub enum Solver {
     /// [`crate::xca_bridge`]); order 1 reproduces NCA and order 2 OCA
     /// up to the discretization of the imaginary-time grid, orders
     /// >= 3 add the crossing topologies. Real-time steps take the
-    /// xca_rt kernels at orders 1 and 2 only.
+    /// xca_rt kernels at orders 1 and 2 and the chain evaluator
+    /// (`crate::xca_rt::chain`) at the orders >= 3.
     Xca,
     /// IPT (weak-coupling second-order sunset on the Bethe lattice).
     /// Select it through [`crate::ipt::IptSolver`], not through
@@ -150,7 +151,9 @@ pub struct ImpuritySolver {
     /// across the steps). Reads the bath as it is stored, so
     /// it does not need time-translation invariance: the route for
     /// self-consistent non-equilibrium DMFT. Fermion channels and
-    /// boson lines alike.
+    /// boson lines alike. The self-energy of the orders >= 3
+    /// (`xca_rt::chain`) is fitted to the same tolerance and rank cap,
+    /// on the full window of the step.
     ///
     /// Tolerance of those lines: largest entry-wise error of each
     /// component relative to its largest magnitude; the rank grows
@@ -313,8 +316,10 @@ impl ImpuritySolver {
     /// with NCA and OCA up to the discretization of the grid. Real-time
     /// steps: orders 1 and 2 take the xca_rt kernels through the
     /// two-time separable lines of the bath components (no
-    /// time-translation invariance needed); orders >= 3 are not
-    /// supported yet.
+    /// time-translation invariance needed); orders >= 3 the chain
+    /// evaluator `xca_rt::chain` (scalar blocks, single-band models;
+    /// no boson bath), which reads every propagator and bath line as
+    /// stored too.
     pub fn with_solver(
         nt: usize,
         ntau: usize,
@@ -729,11 +734,12 @@ impl ImpuritySolver {
     /// the previous one by the new row of the bath, and the
     /// single-particle Green's functions of the step share them.
     fn set_sigma_tstp_xca(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
-        assert!(
-            self.order <= 2,
-            "Solver::Xca: the real-time self-energy is available up to order 2 (got {})",
-            self.order
-        );
+        if self.order >= 3 {
+            assert!(
+                self.boson.is_none(),
+                "Solver::Xca: the real-time self-energy of orders >= 3 does not take a boson bath"
+            );
+        }
         // fresh timestep: zero the touched rows (the stock
         // set_sigma_tstp semantics; the evaluators accumulate only)
         for si in 0..self.hs.ns() {
@@ -790,6 +796,32 @@ impl ImpuritySolver {
                     &mut self.pp_sigma,
                 );
             }
+        }
+        if self.order >= 3 {
+            // the crossing orders: the chain evaluator, every
+            // propagator and bath line fitted once on the window
+            let integ = Integrator::new(self.kt as i64);
+            let mut cache = xca_rt::arc::WeightCache::new(self.h, self.beta / self.ntau as f64);
+            let mut sks = Vec::new();
+            for m in 3..=self.order {
+                for d in &xca_rt::skeleton::sigma_m(&self.hs, &sk, m) {
+                    sks.push(
+                        xca_rt::chain::ScalarSigma::from_sigma_m(d, &self.pp_g)
+                            .unwrap_or_else(|e| panic!("Solver::Xca: {e}")),
+                    );
+                }
+            }
+            xca_rt::chain::add_sigma_tstp_chain(
+                tstp,
+                &sks,
+                self.beta,
+                self.kt as i64,
+                &integ,
+                &mut cache,
+                self.rt_twotime_tol,
+                self.rt_twotime_max_rank,
+                &mut self.pp_sigma,
+            );
         }
     }
 
@@ -1027,12 +1059,14 @@ impl ImpuritySolver {
     }
 
     /// Real-time single-particle Green's functions per GF vertex of
-    /// `Solver::Xca` at `tstp >= 0`: the bare chains and, for
-    /// `order >= 2`, the vertex corrections of
-    /// `xca_rt::skeleton::green2`, each read through a two-time
-    /// separable line of its bath component on `0..=max(tstp, kt)`
-    /// (fermion and boson lines alike): the lines kept across the
-    /// steps ([`LineCache`]), shared with the self-energy of the step.
+    /// `Solver::Xca` at `tstp >= 0`: the bare chains and the vertex
+    /// corrections of `xca_rt::skeleton::green2`, each read through a
+    /// two-time separable line of its bath component on `0..=max(tstp, kt)`
+    /// (fermion and boson lines alike), the lines kept across the
+    /// steps ([`LineCache`]), shared with the self-energy of the step;
+    /// for `order >= 3` the loops of the crossing orders through the
+    /// chain evaluator of `xca_rt::chain` on the same propagators
+    /// (single-band models; bosonic lines exist to the order 2).
     fn get_spgf_xca(
         &self,
         contour: &Contour,
@@ -1040,29 +1074,52 @@ impl ImpuritySolver {
         tstp: i64,
         pp_ints: &[Hybridization],
     ) -> Vec<GreenTimeStep> {
-        assert!(
-            self.order <= 2,
-            "Solver::Xca: real-time single-particle Green's functions are available up to order 2 (got {})",
-            self.order
-        );
         let sk = xca_rt::skeleton::lines(pp_ints, self.boson.as_ref());
         let n = tstp.max(self.kt as i64) as usize;
         let lines = self.rt_two_time_lines(&sk, n);
         let integ = Integrator::new(self.kt as i64);
-        xca_rt::green::green_tstp(
+        let mut out = xca_rt::green::green_tstp(
             contour,
             tstp,
             &self.hs,
             &self.pp_g,
             verts,
-            self.order,
+            self.order.min(2),
             &sk,
             &lines,
             self.beta,
             self.h,
             self.kt as i64,
             &integ,
-        )
+        );
+        if self.order >= 3 {
+            // the crossing orders: the chain evaluator of the loops,
+            // every propagator and bath line fitted once on the window
+            let mut cache = xca_rt::arc::WeightCache::new(self.h, self.beta / self.ntau as f64);
+            let mut loops = Vec::new();
+            for k in 3..=self.order {
+                let skeletons = xca_rt::skeleton::green_k(&self.hs, verts, &sk, k)
+                    .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+                for g in &skeletons {
+                    loops.push(
+                        xca_rt::chain::ScalarLoop::from_green_k(g, &self.pp_g)
+                            .unwrap_or_else(|e| panic!("Solver::Xca: {e}")),
+                    );
+                }
+            }
+            xca_rt::chain::add_green_tstp_chain(
+                tstp,
+                &loops,
+                self.beta,
+                self.kt as i64,
+                &integ,
+                &mut cache,
+                self.rt_twotime_tol,
+                self.rt_twotime_max_rank,
+                &mut out,
+            );
+        }
+        out
     }
 
     /// Full two-time single-particle Green's function on the real-time
@@ -1564,6 +1621,474 @@ mod tests {
         assert!(
             boson_m3 > 1e-6,
             "boson channels do not enter the XCA m>=3 G: {boson_m3:.3e}"
+        );
+    }
+
+    /// Real-time self-energy of `Solver::Xca` at order 3: beyond the
+    /// orders 1 and 2 it is the chain evaluator (`xca_rt::chain`) of
+    /// the order-3 skeletons on the same propagators. The solvers at
+    /// orders 2 and 3 start from the same atomic propagators, so the
+    /// difference of their self-energies is the order-3 part alone.
+    #[test]
+    fn realtime_sigma_order3_is_the_chain_evaluator() {
+        use kadanoffbaym::types::ContourGreen;
+
+        // 32 imaginary points: the chain evaluator of order 3 needs a
+        // grid that resolves the Matsubara components
+        let (nt, ntau, beta, h, kt) = (8usize, 32usize, 5.0f64, 0.05f64, 3usize);
+        let make = |order: usize| {
+            ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                beta,
+                h,
+                kt,
+                Solver::Xca,
+                order,
+                build(1, SectorClass::SpinResolved),
+                SingleBand {
+                    mu: 0.0,
+                    u: vec![0.0; nt + 2],
+                    eps_up: vec![-1.0; nt + 2],
+                    eps_do: vec![0.0; nt + 2],
+                },
+            )
+        };
+
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+        let dtau = beta / ntau as f64;
+        let fb = |eps: f64| 1.0 / (1.0 + (beta * eps).exp());
+        let bath: [(f64, f64); 2] = [(0.25, 0.5), (0.16, -0.8)];
+        let mut d1 = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        let mut d1c = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        for n in 0..=nt as i64 {
+            for j in 0..=n {
+                let dt = h * (n - j) as f64;
+                let (mut g, mut l) = (Complex::ZERO, Complex::ZERO);
+                for &(v2, eps) in &bath {
+                    let e = (-Complex::I * eps * dt).exp();
+                    g += Complex::new(0.0, -1.0) * v2 * (1.0 - fb(eps)) * e;
+                    l += Complex::new(0.0, 1.0) * v2 * fb(eps) * e;
+                }
+                d1.ret.block_mut(d1.ret.idx(n, j))[0] = g;
+                d1.less.block_mut(d1.less.idx(j, n))[0] = l;
+                d1c.ret.block_mut(d1c.ret.idx(n, j))[0] = l;
+                d1c.less.block_mut(d1c.less.idx(j, n))[0] = g;
+            }
+            for m in 0..=ntau as i64 {
+                let tau = dtau * m as f64;
+                let mut tv = Complex::ZERO;
+                for &(v2, eps) in &bath {
+                    let e = (-Complex::I * eps * h * n as f64).exp();
+                    tv += Complex::new(0.0, 1.0)
+                        * v2
+                        * (1.0 - fb(eps))
+                        * e
+                        * Complex::new((-eps * tau).exp(), 0.0);
+                }
+                d1.lmix.raw_block_at_mut(n, m)[0] = tv;
+                d1c.lmix.raw_block_at_mut(n, m)[0] = tv.conj();
+            }
+        }
+        for i in 0..=ntau {
+            let t = dtau * i as f64;
+            let mut val = Complex::ZERO;
+            for &(v2, eps) in &bath {
+                val += Complex::new(
+                    -v2 * ((-(beta - t) * eps).exp() / (1.0 + (-beta * eps).exp())),
+                    0.0,
+                );
+            }
+            d1.mat.block_mut(i)[0] = val;
+        }
+        for i in 0..=ntau {
+            let fwd = d1.mat.block(ntau - i)[0];
+            d1c.mat.block_mut(i)[0] = -fwd;
+        }
+
+        let hs = build(1, SectorClass::SpinResolved);
+        let cua = hs.flavor(0, 0, false);
+        let cuc = hs.flavor(0, 0, true);
+        let cda = hs.flavor(0, 1, false);
+        let cdc = hs.flavor(0, 1, true);
+        let pp_ints = [
+            Hybridization {
+                delta: &d1,
+                op_cre_fl: cuc,
+                op_ann_fl: cua,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d1c,
+                op_cre_fl: cua,
+                op_ann_fl: cuc,
+                fermion: true,
+                backward: true,
+            },
+            Hybridization {
+                delta: &d1,
+                op_cre_fl: cdc,
+                op_ann_fl: cda,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d1c,
+                op_cre_fl: cda,
+                op_ann_fl: cdc,
+                fermion: true,
+                backward: true,
+            },
+        ];
+
+        let (mut s2, mut s3) = (make(2), make(3));
+        assert!(matches!(s2.solver, Solver::Xca));
+        assert!(matches!(s3.solver, Solver::Xca));
+        // the blueprint constructor and `solve_atomic` fill the
+        // Matsubara component only: the real-time rows of every
+        // sector propagator are filled with the atomic form of the
+        // sector (energy `e`, `n = exp(-beta (e - pp_mu))`)
+        s2.solve_atomic();
+        s3.solve_atomic();
+        for s in 0..s3.hs.ns() {
+            let h0 = s3.ham.sector_block(&s3.hs, s, -1);
+            let de = h0.get(0, 0).re - s3.pp_mu;
+            let n_s = (-beta * de).exp();
+            for sol in [&mut s2, &mut s3] {
+                for n in 0..=nt as i64 {
+                    for j in 0..=n {
+                        let e = (-Complex::I * de * h * (n - j) as f64).exp();
+                        sol.pp_g[s].ret.raw_block_at_mut(n, j)[0] =
+                            Complex::new(0.0, -1.0) * (1.0 + n_s) * e;
+                        sol.pp_g[s].less.raw_block_at_mut(j, n)[0] =
+                            Complex::new(0.0, 1.0) * n_s * e;
+                    }
+                    for m in 0..=ntau as i64 {
+                        let e = (-Complex::I * de * h * n as f64).exp();
+                        sol.pp_g[s].lmix.raw_block_at_mut(n, m)[0] = Complex::new(0.0, 1.0)
+                            * (1.0 + n_s)
+                            * e
+                            * Complex::new((-de * dtau * m as f64).exp(), 0.0);
+                    }
+                }
+            }
+        }
+        let tstp = 6i64;
+        s2.update_sigma(tstp, &pp_ints);
+        s3.update_sigma(tstp, &pp_ints);
+
+        // the order-3 part alone: the chain evaluator on the same
+        // propagators, into fresh buffers
+        let lines = crate::xca_rt::skeleton::lines(&pp_ints, None);
+        let sks: Vec<crate::xca_rt::chain::ScalarSigma<'_>> =
+            crate::xca_rt::skeleton::sigma_m(&s3.hs, &lines, 3)
+                .iter()
+                .map(|d| {
+                    crate::xca_rt::chain::ScalarSigma::from_sigma_m(d, &s3.pp_g)
+                        .expect("scalar sectors")
+                })
+                .collect();
+        let mut buf: Vec<PseudoGreen> = (0..s3.hs.ns())
+            .map(|s| PseudoGreen::new(&contour, s3.hs.sectors[s].sig, Complex::ZERO))
+            .collect();
+        let integ = Integrator::new(kt as i64);
+        let mut cache = crate::xca_rt::arc::WeightCache::new(h, dtau);
+        crate::xca_rt::chain::add_sigma_tstp_chain(
+            tstp,
+            &sks,
+            beta,
+            kt as i64,
+            &integ,
+            &mut cache,
+            s3.rt_twotime_tol,
+            s3.rt_twotime_max_rank,
+            &mut buf,
+        );
+
+        // the deviation is judged against the larger of the orders-1
+        // and 2 part (cancelled in the difference) and the order-3
+        // part itself: round-off of the accumulation
+        let (mut worst, mut scale, mut scale12) = (0.0f64, 0.0f64, 0.0f64);
+        let mut note = |a: Complex, b: Complex, s12: Complex| {
+            assert!(
+                a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite(),
+                "{a:?} vs {b:?}"
+            );
+            scale = scale.max(b.abs());
+            scale12 = scale12.max(s12.abs());
+            worst = worst.max((a - b).abs());
+        };
+        for s in 0..s3.hs.ns() {
+            for j in 0..=tstp {
+                note(
+                    s3.pp_sigma[s].ret.raw_block_at(tstp, j)[0]
+                        - s2.pp_sigma[s].ret.raw_block_at(tstp, j)[0],
+                    buf[s].ret.raw_block_at(tstp, j)[0],
+                    s2.pp_sigma[s].ret.raw_block_at(tstp, j)[0],
+                );
+                note(
+                    s3.pp_sigma[s].less.raw_block_at(j, tstp)[0]
+                        - s2.pp_sigma[s].less.raw_block_at(j, tstp)[0],
+                    buf[s].less.raw_block_at(j, tstp)[0],
+                    s2.pp_sigma[s].less.raw_block_at(j, tstp)[0],
+                );
+            }
+            for m in 0..=ntau as i64 {
+                note(
+                    s3.pp_sigma[s].lmix.raw_block_at(tstp, m)[0]
+                        - s2.pp_sigma[s].lmix.raw_block_at(tstp, m)[0],
+                    buf[s].lmix.raw_block_at(tstp, m)[0],
+                    s2.pp_sigma[s].lmix.raw_block_at(tstp, m)[0],
+                );
+            }
+        }
+        assert!(
+            scale > 1.0e-14,
+            "the order-3 part of the self-energy is zero"
+        );
+        eprintln!(
+            "order-3 part: magnitude {scale:.3e}, orders 1 and 2: {scale12:.3e}, deviation {:.3e}",
+            worst / scale.max(scale12)
+        );
+        assert!(
+            worst <= 1.0e-12 * scale.max(scale12),
+            "relative deviation {:.3e}",
+            worst / scale.max(scale12)
+        );
+    }
+
+    /// Real-time single-particle Green's functions of `Solver::Xca` at
+    /// order 3: beyond the orders 1 and 2 they are the chain evaluator
+    /// (`xca_rt::chain`) of the order-3 loops on the same propagators.
+    /// The solvers at orders 2 and 3 start from the same atomic
+    /// propagators, so the difference of their Green's functions is the
+    /// order-3 part alone.
+    #[test]
+    fn realtime_green_order3_is_the_chain_evaluator() {
+        use kadanoffbaym::types::{ContourGreen, GreenTimeStep};
+
+        // 32 imaginary points: the chain evaluator of order 3 needs a
+        // grid that resolves the Matsubara components
+        let (nt, ntau, beta, h, kt) = (8usize, 32usize, 5.0f64, 0.05f64, 3usize);
+        let make = |order: usize| {
+            ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                beta,
+                h,
+                kt,
+                Solver::Xca,
+                order,
+                build(1, SectorClass::SpinResolved),
+                SingleBand {
+                    mu: 0.0,
+                    u: vec![0.0; nt + 2],
+                    eps_up: vec![-1.0; nt + 2],
+                    eps_do: vec![0.0; nt + 2],
+                },
+            )
+        };
+
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+        let dtau = beta / ntau as f64;
+        let fb = |eps: f64| 1.0 / (1.0 + (beta * eps).exp());
+        let bath: [(f64, f64); 2] = [(0.25, 0.5), (0.16, -0.8)];
+        let mut d1 = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        let mut d1c = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        for n in 0..=nt as i64 {
+            for j in 0..=n {
+                let dt = h * (n - j) as f64;
+                let (mut g, mut l) = (Complex::ZERO, Complex::ZERO);
+                for &(v2, eps) in &bath {
+                    let e = (-Complex::I * eps * dt).exp();
+                    g += Complex::new(0.0, -1.0) * v2 * (1.0 - fb(eps)) * e;
+                    l += Complex::new(0.0, 1.0) * v2 * fb(eps) * e;
+                }
+                d1.ret.block_mut(d1.ret.idx(n, j))[0] = g;
+                d1.less.block_mut(d1.less.idx(j, n))[0] = l;
+                d1c.ret.block_mut(d1c.ret.idx(n, j))[0] = l;
+                d1c.less.block_mut(d1c.less.idx(j, n))[0] = g;
+            }
+            for m in 0..=ntau as i64 {
+                let tau = dtau * m as f64;
+                let mut tv = Complex::ZERO;
+                for &(v2, eps) in &bath {
+                    let e = (-Complex::I * eps * h * n as f64).exp();
+                    tv += Complex::new(0.0, 1.0)
+                        * v2
+                        * (1.0 - fb(eps))
+                        * e
+                        * Complex::new((-eps * tau).exp(), 0.0);
+                }
+                d1.lmix.raw_block_at_mut(n, m)[0] = tv;
+                d1c.lmix.raw_block_at_mut(n, m)[0] = tv.conj();
+            }
+        }
+        for i in 0..=ntau {
+            let t = dtau * i as f64;
+            let mut val = Complex::ZERO;
+            for &(v2, eps) in &bath {
+                val += Complex::new(
+                    -v2 * ((-(beta - t) * eps).exp() / (1.0 + (-beta * eps).exp())),
+                    0.0,
+                );
+            }
+            d1.mat.block_mut(i)[0] = val;
+        }
+        for i in 0..=ntau {
+            let fwd = d1.mat.block(ntau - i)[0];
+            d1c.mat.block_mut(i)[0] = -fwd;
+        }
+
+        let hs = build(1, SectorClass::SpinResolved);
+        let cua = hs.flavor(0, 0, false);
+        let cuc = hs.flavor(0, 0, true);
+        let cda = hs.flavor(0, 1, false);
+        let cdc = hs.flavor(0, 1, true);
+        let pp_ints = [
+            Hybridization {
+                delta: &d1,
+                op_cre_fl: cuc,
+                op_ann_fl: cua,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d1c,
+                op_cre_fl: cua,
+                op_ann_fl: cuc,
+                fermion: true,
+                backward: true,
+            },
+            Hybridization {
+                delta: &d1,
+                op_cre_fl: cdc,
+                op_ann_fl: cda,
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &d1c,
+                op_cre_fl: cda,
+                op_ann_fl: cdc,
+                fermion: true,
+                backward: true,
+            },
+        ];
+
+        let (mut s2, mut s3) = (make(2), make(3));
+        assert!(matches!(s2.solver, Solver::Xca));
+        assert!(matches!(s3.solver, Solver::Xca));
+        // the blueprint constructor and `solve_atomic` fill the
+        // Matsubara component only: the real-time rows of every
+        // sector propagator are filled with the atomic form of the
+        // sector (energy `e`, `n = exp(-beta (e - pp_mu))`)
+        s2.solve_atomic();
+        s3.solve_atomic();
+        for s in 0..s3.hs.ns() {
+            let h0 = s3.ham.sector_block(&s3.hs, s, -1);
+            let de = h0.get(0, 0).re - s3.pp_mu;
+            let n_s = (-beta * de).exp();
+            for sol in [&mut s2, &mut s3] {
+                for n in 0..=nt as i64 {
+                    for j in 0..=n {
+                        let e = (-Complex::I * de * h * (n - j) as f64).exp();
+                        sol.pp_g[s].ret.raw_block_at_mut(n, j)[0] =
+                            Complex::new(0.0, -1.0) * (1.0 + n_s) * e;
+                        sol.pp_g[s].less.raw_block_at_mut(j, n)[0] =
+                            Complex::new(0.0, 1.0) * n_s * e;
+                    }
+                    for m in 0..=ntau as i64 {
+                        let e = (-Complex::I * de * h * n as f64).exp();
+                        sol.pp_g[s].lmix.raw_block_at_mut(n, m)[0] = Complex::new(0.0, 1.0)
+                            * (1.0 + n_s)
+                            * e
+                            * Complex::new((-de * dtau * m as f64).exp(), 0.0);
+                    }
+                }
+            }
+        }
+        let tstp = 6i64;
+        let verts = crate::dmft::get_gf_verts(&s3);
+        let g2 = s2.get_spgf(&verts, tstp, &pp_ints);
+        let g3 = s3.get_spgf(&verts, tstp, &pp_ints);
+
+        // the order-3 part alone: the chain evaluator on the same
+        // propagators, into fresh time steps
+        let lines = crate::xca_rt::skeleton::lines(&pp_ints, None);
+        let loops: Vec<crate::xca_rt::chain::ScalarLoop<'_>> =
+            crate::xca_rt::skeleton::green_k(&s3.hs, &verts, &lines, 3)
+                .expect("fermionic lines only")
+                .iter()
+                .map(|g| {
+                    crate::xca_rt::chain::ScalarLoop::from_green_k(g, &s3.pp_g)
+                        .expect("scalar sectors")
+                })
+                .collect();
+        let mut buf: Vec<GreenTimeStep> = (0..verts.len())
+            .map(|_| GreenTimeStep::new(&contour, tstp, Sign::Fermi, Complex::ZERO))
+            .collect();
+        let integ = Integrator::new(kt as i64);
+        let mut cache = crate::xca_rt::arc::WeightCache::new(h, beta / ntau as f64);
+        crate::xca_rt::chain::add_green_tstp_chain(
+            tstp,
+            &loops,
+            beta,
+            kt as i64,
+            &integ,
+            &mut cache,
+            s3.rt_twotime_tol,
+            s3.rt_twotime_max_rank,
+            &mut buf,
+        );
+
+        // the deviation is judged against the larger of the orders-1
+        // and 2 part (cancelled in the difference) and the order-3
+        // part itself: round-off of the accumulation
+        let (mut worst, mut scale, mut scale12) = (0.0f64, 0.0f64, 0.0f64);
+        let mut note = |a: Complex, b: Complex, s12: Complex| {
+            assert!(
+                a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite(),
+                "{a:?} vs {b:?}"
+            );
+            scale = scale.max(b.abs());
+            scale12 = scale12.max(s12.abs());
+            worst = worst.max((a - b).abs());
+        };
+        for ((a3, a2), b) in g3.iter().zip(&g2).zip(&buf) {
+            for j in 0..=tstp {
+                note(
+                    a3.ret.raw_block_at(tstp, j)[0] - a2.ret.raw_block_at(tstp, j)[0],
+                    b.ret.raw_block_at(tstp, j)[0],
+                    a2.ret.raw_block_at(tstp, j)[0],
+                );
+                note(
+                    a3.less.raw_block_at(j, tstp)[0] - a2.less.raw_block_at(j, tstp)[0],
+                    b.less.raw_block_at(j, tstp)[0],
+                    a2.less.raw_block_at(j, tstp)[0],
+                );
+            }
+            for m in 0..=ntau as i64 {
+                note(
+                    a3.lmix.raw_block_at(0, m)[0] - a2.lmix.raw_block_at(0, m)[0],
+                    b.lmix.raw_block_at(0, m)[0],
+                    a2.lmix.raw_block_at(0, m)[0],
+                );
+            }
+        }
+        assert!(
+            scale > 1.0e-14,
+            "the order-3 part of the Green's function is zero"
+        );
+        eprintln!(
+            "order-3 part: magnitude {scale:.3e}, orders 1 and 2: {scale12:.3e}, deviation {:.3e}",
+            worst / scale.max(scale12)
+        );
+        assert!(
+            worst <= 1.0e-12 * scale.max(scale12),
+            "relative deviation {:.3e}",
+            worst / scale.max(scale12)
         );
     }
 

@@ -401,10 +401,18 @@ fn check_singleband_dimer_realtime(
         let ints: &[Hybridization] = if vscale == 0.0 { &[] } else { &pp_ints[..] };
         for tstp in 0..=(kt as i64) {
             solver.pp_step(tstp, ints);
+            eprintln!(
+                "[singleband m={order} {case}] real-time step {tstp}/{nt_rt} done, elapsed={:.2?}",
+                started.elapsed()
+            );
         }
         for tstp in (kt + 1) as i64..=(nt_rt as i64) {
             solver.extrapolate_timestep(tstp - 1);
             solver.pp_step(tstp, ints);
+            eprintln!(
+                "[singleband m={order} {case}] real-time step {tstp}/{nt_rt} done, elapsed={:.2?}",
+                started.elapsed()
+            );
         }
         eprintln!(
             "[singleband m={order} {case}] done in {:.2?}",
@@ -444,6 +452,42 @@ fn check_singleband_dimer_realtime(
                 .max((obs.e_int - obs0.e_int).abs());
         }
         println!("realtime TTI drift [single-band] (n_up, n_dn, e_int): {drift:.3e}");
+        // The self-energy rows at a fixed lag must not depend on the
+        // step either while the state is stationary: the largest change
+        // since the first regular step, per lag (ret, 0..=6) and for the
+        // equal-time lesser entry, over the sectors (printed: a
+        // diagnostic of the real-time kernels).
+        {
+            const LAGS: i64 = 6;
+            let first = kt as i64 + 1;
+            let mut per = vec![0.0f64; LAGS as usize + 2];
+            let (mut scale, mut worst) = (0.0f64, 0.0f64);
+            for sig in &solver.pp_sigma {
+                for (d, slot) in per.iter_mut().enumerate() {
+                    let less = d == LAGS as usize + 1;
+                    let at = |n: i64| {
+                        if less {
+                            sig.less.raw_block_at(n, n)[0]
+                        } else {
+                            sig.ret.raw_block_at(n, n - d as i64)[0]
+                        }
+                    };
+                    for n in first + 1..=nt_rt as i64 {
+                        let (a, b) = (at(n), at(first));
+                        *slot = slot.max((a - b).abs());
+                        scale = scale.max(b.abs());
+                    }
+                }
+            }
+            for x in &per {
+                worst = worst.max(*x);
+            }
+            let shown: Vec<String> = per.iter().map(|x| format!("{x:.2e}")).collect();
+            println!(
+                "realtime TTI self-energy rows at a fixed lag [single-band]: moved {worst:.3e} of {scale:.3e}; ret lags 0..=6 then the equal-time lesser entry: {}",
+                shown.join(" ")
+            );
+        }
         // OCA runs at ntau = 64 (the Matsubara quadrature level of the
         // atomic cross-check), NCA at ntau = 96; the atomic leg and
         // the ED quench gate stay tight.
@@ -507,6 +551,10 @@ fn check_singleband_dimer_realtime(
         for mode in [0usize, 1] {
             for (n, j) in points.clone() {
                 let gf = solver.get_spgf(&vts, n as i64, &q_ints);
+                eprintln!(
+                    "[singleband m={order}] quench comparison point ({n},{j}) mode {mode}: G evaluated, elapsed={:.2?}",
+                    ed_start.elapsed()
+                );
                 let g_ret = gf[mode].ret.raw_block_at(n as i64, j as i64)[0];
                 let g_les = gf[mode].less.raw_block_at(j as i64, n as i64)[0];
                 for (tag, a, b) in [
@@ -595,4 +643,14 @@ fn singleband_dimer_realtime_xca_nca_vs_ed() {
 #[test]
 fn singleband_dimer_realtime_xca_oca_vs_ed() {
     check_singleband_dimer_realtime(Solver::Xca, 2, 24, 64, true, false);
+}
+
+/// Solver-selection parity: XCA order 3 through the real-time XCA
+/// route (`xca_rt::chain`: the self-energy skeletons and the Green's
+/// function loops of the order), the same stationarity + U-quench gates
+/// as the native OCA gate.
+#[test]
+#[ignore = "release: order 3 goes through the chain evaluator at every real-time step"]
+fn singleband_dimer_realtime_xca3_vs_ed() {
+    check_singleband_dimer_realtime(Solver::Xca, 3, 24, 64, true, false);
 }

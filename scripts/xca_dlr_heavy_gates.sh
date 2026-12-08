@@ -8,6 +8,9 @@
 # They are too slow for the default `cargo test` suite and run in release
 # mode. scripts/heavy_gates.sh registers integration test targets only;
 # these library tests have their own script.
+# The heavy gates of the real-time chain evaluator of the skeleton
+# expansion (src/xca_rt) are library tests too and are registered here
+# as well.
 #
 #   scripts/xca_dlr_heavy_gates.sh                  # foreground, cargo test
 #   scripts/xca_dlr_heavy_gates.sh --frozen         # build once, run the test binary
@@ -28,6 +31,18 @@
 #   - xca_bridge::tests::solver_xca_two_band_matches_the_native_oca        (~4 min: the native OCA kernels on ntau = 128)
 #   - xca_bridge::tests::solver_xca_reproduces_xca_dlr_on_the_eg_metal_bath_at_order_2  (~seconds)
 #   - dmft::tests::native_dmft_matches_the_xca_dlr_driver                   (~1 s)
+#   Real-time chain evaluator (src/xca_rt; the reference recursion is the slow part):
+#   - xca_rt::tests::chain_m2_reproduces_the_reference_all_skeletons       (~4 s: the ten order-2 families)
+#   - xca_rt::tests::chain_matches_a_midpoint_rule                          (~20 s: an independent quadrature rule on sub-grids)
+#   - xca_rt::tests::recursion_matches_xca_dlr_at_order_4                   (~1 min: the reference recursion against TRIQS/xca on the Matsubara axis)
+#   - xca_rt::tests::chain_sigma3_matches_the_reference                      (~5 min: all 32 order-3 skeletons, two grids)
+#   - xca_rt::tests::chain_sigma4_matches_the_reference                      (~6 min: the 27 order-4 topologies, two of them on a finer imaginary grid)
+#   - xca_rt::tests::green_loop_matches_xca_dlr_at_order_4                (~15 s: the Green's function loop of the reference recursion against TRIQS/xca at order 4)
+#   - xca_rt::tests::chain_loops_converge_to_the_reference                (~45 s: the chain evaluator of the Green's function loops against the reference recursion at order 3, two grids)
+#   - xca_rt::tests::chain_sigma_order3_keeps_a_stationary_state           (~20 s: the chain evaluator of the self-energy at order 3 on a stationary state, the two-time kernels and the native OCA kernel as controls)
+#   - xca_rt::tests::chain_sigma_order2_matches_the_kernels_at_every_step_fine_grid   (~5 s: the chain evaluator of the self-energy at order 2 against the two-time kernels on every entry of every step of a stationary state, the start steps included)
+#   - xca_rt::tests::chain_green_order2_matches_the_kernels_at_every_step_fine_grid   (~16 s: the chain evaluator of the Green's function loops of the orders 1 and 2 against the kernels on every entry of every step of a stationary state, the start steps included)
+#   - xca_rt::tests::rt_bethe_quench_u35_twotime_vs_native                   (~8 min: the full data/ppsc/quench_u35 case through both routes)
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
@@ -46,6 +61,17 @@ gates=(
     "xca_bridge::tests::solver_xca_two_band_matches_the_native_oca|4 min"
     "xca_bridge::tests::solver_xca_reproduces_xca_dlr_on_the_eg_metal_bath_at_order_2|seconds"
     "dmft::tests::native_dmft_matches_the_xca_dlr_driver|1 s"
+    "xca_rt::tests::chain_m2_reproduces_the_reference_all_skeletons|4 s"
+    "xca_rt::tests::chain_matches_a_midpoint_rule|20 s"
+    "xca_rt::tests::recursion_matches_xca_dlr_at_order_4|1 min"
+    "xca_rt::tests::chain_sigma3_matches_the_reference|5 min"
+    "xca_rt::tests::chain_sigma4_matches_the_reference|6 min"
+    "xca_rt::tests::green_loop_matches_xca_dlr_at_order_4|15 s"
+    "xca_rt::tests::chain_loops_converge_to_the_reference|45 s"
+    "xca_rt::tests::chain_sigma_order3_keeps_a_stationary_state|20 s"
+    "xca_rt::tests::chain_sigma_order2_matches_the_kernels_at_every_step_fine_grid|5 s"
+    "xca_rt::tests::chain_green_order2_matches_the_kernels_at_every_step_fine_grid|16 s"
+    "xca_rt::tests::rt_bethe_quench_u35_twotime_vs_native|8 min"
 )
 
 log_dir="target/xca_dlr_heavy_gates"
@@ -105,7 +131,7 @@ if [[ "$mode" == "frozen" ]]; then
     echo "=== building the library test binary (release) started $(date -Is) ==="
     cargo test --release --no-run --lib
     # the newest library test executable (several hashes can accumulate in deps/)
-    bin=$(ls -t target/release/deps/nqist-* | grep -v '\.d$' | head -1)
+    bin=$(ls -t "${CARGO_TARGET_DIR:-target}"/release/deps/nqist-* | grep -v '\.d$' | head -1)
     echo "=== test binary: $bin ==="
 fi
 
@@ -118,11 +144,19 @@ for gate in "${gates[@]}"; do
     fi
     echo "=== heavy gate: $test (expected ~$eta) started $(date -Is) ==="
     start=$(date +%s)
+    out=$(mktemp)
     if [[ "$mode" == "frozen" ]]; then
-        "$bin" --ignored --exact "$test" --nocapture
+        "$bin" --ignored --exact "$test" --nocapture 2>&1 | tee "$out"
     else
-        cargo test --release --lib -- --ignored --exact "$test" --nocapture
+        cargo test --release --lib -- --ignored --exact "$test" --nocapture 2>&1 | tee "$out"
     fi
+    # the gate must run its test: a name that matches nothing passes vacuously
+    if ! grep -q "test result: ok. 1 passed" "$out"; then
+        rm -f "$out"
+        echo "=== $test FAILED: the gate did not run and pass its test ==="
+        false
+    fi
+    rm -f "$out"
     echo "=== $test passed in $(( $(date +%s) - start )) s ==="
 done
 echo "=== xca_dlr heavy tier finished in $(( $(date +%s) - overall )) s ==="

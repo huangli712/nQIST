@@ -24,6 +24,8 @@
 //           component; `sgtr = ret - less*` reconstructs the
 //           greater of a ContourGreen.
 
+pub(crate) mod arc;
+pub(crate) mod chain;
 pub(crate) mod eval1;
 pub(crate) mod eval2;
 pub(crate) mod eval2m;
@@ -113,7 +115,6 @@ pub(crate) fn tv_c(g: &ContourGreen, n: i64, m: i64) -> Complex {
 
 /// vt component of a ContourGreen (`svt`); the direct read the tests
 /// compare the line against.
-#[cfg(test)]
 pub(crate) fn vt_c(g: &ContourGreen, tau: i64, t: i64) -> Complex {
     -Complex::new(g.sign.as_i64() as f64, 0.0)
         * g.lmix.raw_block_at(t, g.ntau as i64 - tau)[0].conj()
