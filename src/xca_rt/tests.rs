@@ -5345,3 +5345,384 @@ fn twoband_realtime_green_order3_is_the_chain_evaluator() {
         },
     );
 }
+
+/// The worker threads of the chain evaluator do not change the
+/// self-energy: the skeletons of the orders 1 to 3 of the stationary
+/// state of the model (`twoband`: sectors of several states; one
+/// skeleton in `strides[order - 1]` of every order) at the step `tstp`,
+/// added by [`super::chain::add_skeletons_on`] on one worker thread and
+/// on four, are equal block by block, every entry of the three
+/// components: the threads compute the contributions, the calling
+/// thread adds them one skeleton after the other
+/// ([`super::chain::add_skeletons`]).
+fn check_threads_leave_the_self_energy_unchanged(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    strides: [usize; 3],
+    tstp: i64,
+) {
+    use kadanoffbaym::types::{Contour, PseudoGreen};
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+        let [_, _, s3, ..] = sols;
+        let integ = Integrator::new(kt as i64);
+        let lines = super::skeleton::lines(ints, None);
+        let mut sks = Vec::new();
+        for order in 1..=3usize {
+            for (_, d) in super::skeleton::sigma_m(&s3.hs, &lines, order)
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % strides[order - 1] == 0)
+            {
+                sks.push(super::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g));
+            }
+        }
+        let ns = s3.hs.ns();
+        // a block on the states of the sector of every skeleton
+        let buffers = || -> Vec<PseudoGreen> {
+            (0..ns)
+                .map(|s| {
+                    let dim = s3.hs.sectors[s].dim as i64;
+                    let contour =
+                        Contour::new(nt as i64, ntau as i64, dim, dim, nt as f64 * h, beta);
+                    PseudoGreen::new(&contour, s3.hs.sectors[s].sig, Complex::ZERO)
+                })
+                .collect()
+        };
+        let name = if twoband { "two-band" } else { "single-band" };
+        let start = std::time::Instant::now();
+        let mut results = Vec::new();
+        for threads in [1usize, 4] {
+            let mut tables = super::chain::Tables::new(
+                tstp.max(kt as i64),
+                ntau as i64,
+                beta,
+                s3.rt_twotime_tol,
+                s3.rt_twotime_max_rank,
+            );
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            let mut buf = buffers();
+            super::chain::add_skeletons_on(
+                tstp,
+                &sks,
+                &mut tables,
+                &integ,
+                &mut cache,
+                &mut buf,
+                threads,
+            );
+            assert_eq!(
+                tables.coarse, 0,
+                "the grid resolves the Matsubara components"
+            );
+            results.push(buf);
+            eprintln!(
+                "[progress] self-energy on {threads} worker thread(s), {name}, step {tstp}: {} skeletons, {:.1} s",
+                sks.len(),
+                start.elapsed().as_secs_f32()
+            );
+        }
+        // the two results, entry by entry of the three components
+        let mut compared = 0usize;
+        for (one, four) in results[0].iter().zip(&results[1]) {
+            for j in 0..=tstp {
+                for (x, y) in one
+                    .ret
+                    .raw_block_at(tstp, j)
+                    .iter()
+                    .zip(four.ret.raw_block_at(tstp, j))
+                {
+                    assert!(
+                        x == y,
+                        "the greater component at ({tstp}, {j}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+                for (x, y) in one
+                    .less
+                    .raw_block_at(j, tstp)
+                    .iter()
+                    .zip(four.less.raw_block_at(j, tstp))
+                {
+                    assert!(
+                        x == y,
+                        "the lesser component at ({j}, {tstp}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+            }
+            for m in 0..=ntau as i64 {
+                for (x, y) in one
+                    .lmix
+                    .raw_block_at(tstp, m)
+                    .iter()
+                    .zip(four.lmix.raw_block_at(tstp, m))
+                {
+                    assert!(
+                        x == y,
+                        "the left-mixing component at ({tstp}, {m}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!(
+            "self-energy on worker threads, {name}, step {tstp}: {} skeletons, {compared} entries equal one by one, {:.1} s",
+            sks.len(),
+            start.elapsed().as_secs_f32()
+        );
+    });
+}
+
+/// [`check_threads_leave_the_self_energy_unchanged`] for the Green's
+/// function loops: the loops of the orders 1 to 3 at the step `tstp`,
+/// added by [`super::chain::add_green_tstp_chain_on`] on one worker
+/// thread and on four, are equal entry by entry of the three components.
+fn check_threads_leave_the_loops_unchanged(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    strides: [usize; 3],
+    tstp: i64,
+) {
+    use kadanoffbaym::types::{Contour, GreenTimeStep};
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+        let [_, _, s3, ..] = sols;
+        let verts = verts_up(&s3.hs, if twoband { 2 } else { 1 });
+        let lines = super::skeleton::lines(ints, None);
+        let skeletons: Vec<_> = (1..=3)
+            .flat_map(|order| super::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
+            .collect();
+        let mut loops = Vec::new();
+        // the skeletons counted per order for the strides
+        let mut seen = [0usize; 3];
+        for g in &skeletons {
+            let i = seen[g.order - 1];
+            seen[g.order - 1] += 1;
+            if i % strides[g.order - 1] == 0 {
+                loops.push(super::chain::GreenLoop::from_green_k(g, &s3.pp_g));
+            }
+        }
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+        let integ = Integrator::new(kt as i64);
+        let name = if twoband { "two-band" } else { "single-band" };
+        let start = std::time::Instant::now();
+        let mut results = Vec::new();
+        for threads in [1usize, 4] {
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            let mut got: Vec<GreenTimeStep> = (0..verts.len())
+                .map(|_| empty_green_step(&contour, tstp))
+                .collect();
+            super::chain::add_green_tstp_chain_on(
+                tstp,
+                &loops,
+                beta,
+                kt as i64,
+                &integ,
+                &mut cache,
+                s3.rt_twotime_tol,
+                s3.rt_twotime_max_rank,
+                &mut got,
+                threads,
+            );
+            results.push(got);
+            eprintln!(
+                "[progress] loops on {threads} worker thread(s), {name}, step {tstp}: {} loops, {:.1} s",
+                loops.len(),
+                start.elapsed().as_secs_f32()
+            );
+        }
+        // the two results, entry by entry of the three components
+        let mut compared = 0usize;
+        for (one, four) in results[0].iter().zip(&results[1]) {
+            for j in 0..=tstp {
+                for (x, y) in one
+                    .ret
+                    .raw_block_at(tstp, j)
+                    .iter()
+                    .zip(four.ret.raw_block_at(tstp, j))
+                {
+                    assert!(
+                        x == y,
+                        "the greater component at ({tstp}, {j}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+                for (x, y) in one
+                    .less
+                    .raw_block_at(j, tstp)
+                    .iter()
+                    .zip(four.less.raw_block_at(j, tstp))
+                {
+                    assert!(
+                        x == y,
+                        "the lesser component at ({j}, {tstp}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+            }
+            for m in 0..=ntau as i64 {
+                let row = ntau as i64 - m;
+                for (x, y) in one
+                    .lmix
+                    .raw_block_at(0, row)
+                    .iter()
+                    .zip(four.lmix.raw_block_at(0, row))
+                {
+                    assert!(
+                        x == y,
+                        "the left-mixing component at ({tstp}, {m}): {x} on one thread, {y} on four"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!(
+            "loops on worker threads, {name}, step {tstp}: {} loops, {compared} entries equal one by one, {:.1} s",
+            loops.len(),
+            start.elapsed().as_secs_f32()
+        );
+    });
+}
+
+/// [`check_threads_leave_the_self_energy_unchanged`] on the stationary
+/// state of one state per sector: every skeleton of the orders 1 to 3,
+/// a step in the start window and the last one.
+#[test]
+fn threads_leave_the_self_energy_unchanged() {
+    let grid = (8, 32, 3, 5.0, 0.05);
+    check_threads_leave_the_self_energy_unchanged(false, grid, [1, 1, 1], 2);
+    check_threads_leave_the_self_energy_unchanged(false, grid, [1, 1, 1], 8);
+}
+
+/// [`check_threads_leave_the_self_energy_unchanged`] on the stationary
+/// state of the two-band model (sectors of several states): a stride of
+/// the large sets of skeletons.
+#[test]
+fn threads_leave_the_self_energy_unchanged_twoband() {
+    check_threads_leave_the_self_energy_unchanged(true, (4, 48, 3, 5.0, 0.05), [2, 16, 256], 4);
+}
+
+/// [`check_threads_leave_the_loops_unchanged`] on the stationary state
+/// of one state per sector: every loop of the orders 1 to 3, a step in
+/// the start window and the last one.
+#[test]
+fn threads_leave_the_loops_unchanged() {
+    let grid = (8, 32, 3, 5.0, 0.05);
+    check_threads_leave_the_loops_unchanged(false, grid, [1, 1, 1], 2);
+    check_threads_leave_the_loops_unchanged(false, grid, [1, 1, 1], 8);
+}
+
+/// [`check_threads_leave_the_loops_unchanged`] on the stationary state
+/// of the two-band model: a stride of the large sets of loops.
+#[test]
+fn threads_leave_the_loops_unchanged_twoband() {
+    check_threads_leave_the_loops_unchanged(true, (4, 48, 3, 5.0, 0.05), [1, 8, 96], 4);
+}
+
+/// [`super::chain::green_entry_column`] against
+/// [`super::chain::green_entry_cuts`] on the loops of the orders 1 to 3
+/// of the stationary state: beyond the start window every cut of every
+/// entry of the lesser and the left-mixing component carries the same
+/// value both ways, the cuts being in the same order; in the start
+/// window there is no column. `strides` keeps one loop of so many per
+/// order.
+fn check_loop_columns_are_the_entries(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    strides: [usize; 3],
+) {
+    use super::chain::{Tables, green_entry_column, green_entry_cuts};
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+        let [_, _, s3, ..] = sols;
+        let verts = verts_up(&s3.hs, if twoband { 2 } else { 1 });
+        let lines = super::skeleton::lines(ints, None);
+        let skeletons: Vec<_> = (1..=3)
+            .flat_map(|order| super::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
+            .collect();
+        let mut loops = Vec::new();
+        // the skeletons counted per order for the strides
+        let mut seen = [0usize; 3];
+        for g in &skeletons {
+            let i = seen[g.order - 1];
+            seen[g.order - 1] += 1;
+            if i % strides[g.order - 1] == 0 {
+                loops.push(super::chain::GreenLoop::from_green_k(g, &s3.pp_g));
+            }
+        }
+        let (nt, ntau, kt) = (nt as i64, ntau as i64, kt as i64);
+        let integ = Integrator::new(kt);
+        let name = if twoband { "two-band" } else { "single-band" };
+        let start = std::time::Instant::now();
+        let mut compared = 0usize;
+        // a step of the start window and the last one
+        for tstp in [kt - 1, nt] {
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            for which in ["les", "lmix"] {
+                let mut tables = Tables::new_loops(
+                    which,
+                    nt,
+                    ntau,
+                    beta,
+                    s3.rt_twotime_tol,
+                    s3.rt_twotime_max_rank,
+                );
+                for l in &loops {
+                    let ks = tables.kernels(&l.chain);
+                    let column = green_entry_column(
+                        &l.chain, l.pin, &ks, which, tstp, ntau, &mut cache, &integ,
+                    );
+                    let Some(column) = column else {
+                        assert!(tstp < kt, "no column beyond the start window");
+                        continue;
+                    };
+                    let last = if which == "les" { tstp } else { ntau };
+                    assert_eq!(
+                        column.len(),
+                        (last + 1) as usize,
+                        "{which}: one row of cuts per entry"
+                    );
+                    for (j, cuts) in column.iter().enumerate() {
+                        let entries = green_entry_cuts(
+                            &l.chain, l.pin, &ks, which, tstp, j as i64, ntau, &mut cache, &integ,
+                        );
+                        let order = l.chain.order + 1;
+                        assert_eq!(
+                            cuts.len(),
+                            entries.len(),
+                            "{which}, a loop of the order {order}, the step {tstp}, the entry {j}: as many cuts both ways"
+                        );
+                        for ((cut, x), (that, y)) in cuts.iter().zip(&entries) {
+                            assert_eq!(
+                                cut, that,
+                                "{which}, a loop of the order {order}, the step {tstp}, the entry {j}: the cuts in the same order"
+                            );
+                            assert!(
+                                x == y,
+                                "{which}, a loop of the order {order}, the step {tstp}, the entry {j}, the cut {cut:?}: {x} by column, {y} entry by entry"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[progress] the columns of the loops, {name}, step {tstp}: {} loops, {compared} cuts compared, {:.1} s",
+                loops.len(),
+                start.elapsed().as_secs_f32()
+            );
+        }
+    });
+}
+
+/// [`check_loop_columns_are_the_entries`] on the stationary state of one
+/// state per sector: every loop of the orders 1 to 3.
+#[test]
+fn loop_columns_are_the_entries() {
+    check_loop_columns_are_the_entries(false, (8, 32, 3, 5.0, 0.05), [1, 1, 1]);
+}
+
+/// [`check_loop_columns_are_the_entries`] on the stationary state of the
+/// two-band model: a stride of the large sets of loops.
+#[test]
+fn loop_columns_are_the_entries_twoband() {
+    check_loop_columns_are_the_entries(true, (4, 48, 3, 5.0, 0.05), [1, 8, 96]);
+}

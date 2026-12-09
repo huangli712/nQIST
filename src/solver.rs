@@ -139,6 +139,23 @@ impl XcaSettings {
     };
 }
 
+/// The propagators and the bath lines a chain of the orders >= 3 reads,
+/// for the report of `ImpuritySolver::chain_grid_report`: the sectors
+/// of the propagators and, per bath line, its channel (by its index in
+/// `pp_ints`) and whether the chain reads it running back.
+type ChainFunctions = (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<(usize, bool)>,
+);
+
+/// The channel of `pp_ints` whose hybridization is `delta`.
+fn channel_of(pp_ints: &[Hybridization], delta: &kadanoffbaym::types::ContourGreen) -> usize {
+    pp_ints
+        .iter()
+        .position(|h| std::ptr::eq(h.delta, delta))
+        .expect("every skeleton line is a channel")
+}
+
 pub struct ImpuritySolver {
     /// Solver-family selection; the meaning of `order` depends on it.
     pub solver: Solver,
@@ -153,7 +170,9 @@ pub struct ImpuritySolver {
     /// self-consistent non-equilibrium DMFT. Fermion channels and
     /// boson lines alike. The self-energy of the orders >= 3
     /// (`xca_rt::chain`) is fitted to the same tolerance and rank cap,
-    /// on the full window of the step.
+    /// on the full window of the step, on the worker threads of the
+    /// process (`NQIST_THREADS`, six at most by default;
+    /// `xca_rt::chain::add_sigma_tstp_chain`).
     ///
     /// Tolerance of those lines: largest entry-wise error of each
     /// component relative to its largest magnitude; the rank grows
@@ -168,6 +187,9 @@ pub struct ImpuritySolver {
     /// bath instead of decomposing the stored data again, and the
     /// self-energy and the Green's functions of a step share them.
     rt_lines: std::cell::RefCell<LineCache>,
+    /// Whether the report of [`Self::chain_grid_report`] was printed at
+    /// a Matsubara step already (once a run).
+    chain_grid_warned: bool,
     /// DLR cutoff of the equilibrium engine of `Solver::Xca`; the
     /// imaginary-time grid must resolve its basis, `ntau >= beta
     /// xca_w_max`.
@@ -279,6 +301,7 @@ impl ImpuritySolver {
             rt_twotime_tol: 1e-9,
             rt_twotime_max_rank: usize::MAX,
             rt_lines: std::cell::RefCell::new(LineCache::new()),
+            chain_grid_warned: false,
             xca_w_max: XcaSettings::DEFAULT.w_max,
             xca_eps: XcaSettings::DEFAULT.eps,
             xca_compress: XcaSettings::DEFAULT.compress,
@@ -504,6 +527,15 @@ impl ImpuritySolver {
         self.pp_mu = pp_mu;
         self.update_density_matrix(MATSUBARA);
         eprintln!("xca: {iterations} iterations, diff {diff:e}");
+        // the premise of the real-time orders >= 3, said once, before a
+        // real-time step stops on it
+        if self.order >= 3 && !self.chain_grid_warned {
+            let functions = self.sigma_chain_functions(pp_ints);
+            if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
+                self.chain_grid_warned = true;
+                eprintln!("xca: warning: the real-time steps will stop: {report}");
+            }
+        }
         dens_pp_mu_line(dens, pp_mu)
     }
 
@@ -814,6 +846,12 @@ impl ImpuritySolver {
                     sks.push(xca_rt::chain::SigmaSkeleton::from_sigma_m(d, &self.pp_g));
                 }
             }
+            // the grid of the solver must resolve the Matsubara components
+            // the chains read: said before anything is fitted
+            let functions = self.chain_functions(pp_ints, sks.iter().map(|sk| &sk.chain));
+            if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
+                panic!("{report}");
+            }
             xca_rt::chain::add_sigma_tstp_chain(
                 tstp,
                 &sks,
@@ -842,6 +880,230 @@ impl ImpuritySolver {
             self.nt,
             self.kt
         );
+    }
+
+    /// The propagators and the bath lines the self-energy skeletons of
+    /// the orders >= 3 read (those of [`Self::set_sigma_tstp_xca`]), for
+    /// [`Self::chain_grid_report`]: the sectors of the propagators and
+    /// the channels of the lines, read along the chain.
+    fn sigma_chain_functions(&self, pp_ints: &[Hybridization]) -> ChainFunctions {
+        let sk = xca_rt::skeleton::lines(pp_ints, None);
+        let mut out: ChainFunctions = Default::default();
+        for m in 3..=self.order {
+            for d in &xca_rt::skeleton::sigma_m(&self.hs, &sk, m) {
+                out.0.extend(d.gs.iter().copied());
+                for (_, _, delta) in &d.lines {
+                    out.1.insert((channel_of(pp_ints, *delta), false));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Self::sigma_chain_functions`] of chains built already (the
+    /// skeletons of a step, the loops of the Green's functions): the
+    /// propagators of the chains, found among `pp_g`, and their bath
+    /// lines, read running back when the chain orders the start of a
+    /// line behind its end.
+    fn chain_functions<'a>(
+        &self,
+        pp_ints: &[Hybridization],
+        chains: impl Iterator<Item = &'a xca_rt::arc::Chain<'a>>,
+    ) -> ChainFunctions {
+        let mut out: ChainFunctions = Default::default();
+        for sk in chains {
+            for g in &sk.gs {
+                let s = self
+                    .pp_g
+                    .iter()
+                    .position(|p| std::ptr::eq(p, *g))
+                    .expect("the propagator of a chain is one of the solver");
+                out.0.insert(s);
+            }
+            for &(start, end, delta) in &sk.lines {
+                out.1.insert((channel_of(pp_ints, delta), start > end));
+            }
+        }
+        out
+    }
+
+    /// `None` when the imaginary-time grid of the solver resolves the
+    /// Matsubara component ([`xca_rt::chain::matsubara_resolved`]) of
+    /// every propagator and every bath line of `functions`; otherwise
+    /// the report of the chain evaluator of the orders >= 3, which stops
+    /// on such a component: the components the grid does not resolve and
+    /// the smallest imaginary-time grid that resolves all of them. The
+    /// report is taken before anything is fitted. On the grid of the
+    /// solver the components are those the evaluator reads; on a finer
+    /// grid they are those of the solution of the engine, which
+    /// represents the propagators and the hybridization in its DLR
+    /// basis: the smallest grid is the first, one point beyond the grid
+    /// of the solver, on which every component is resolved.
+    fn chain_grid_report(
+        &self,
+        pp_ints: &[Hybridization],
+        functions: &ChainFunctions,
+    ) -> Option<String> {
+        let (props, deltas) = functions;
+        let (beta, eps, ntau) = (self.beta, self.rt_twotime_tol, self.ntau);
+        let engine = self.xca.as_ref().expect("Solver::Xca without its engine");
+        let n = engine.model.fock.n;
+        // the channels of the lines with the entry of the hybridization
+        // they fill (the flavour a line creates and the one it
+        // annihilates), whether they run backward, and whether the chain
+        // reads them running back
+        let channels: Vec<(usize, usize, bool, bool)> = deltas
+            .iter()
+            .map(|&(c, back)| {
+                let h = &pp_ints[c];
+                let (cre, ann) = if h.backward {
+                    (h.op_cre_fl, h.op_ann_fl - n)
+                } else {
+                    (h.op_cre_fl - n, h.op_ann_fl)
+                };
+                (c, cre * n + ann, h.backward, back)
+            })
+            .collect();
+        // the Matsubara component of every propagator (element by
+        // element) and of every line on the grid of `points`
+        // imaginary-time points: what it belongs to (a propagator: the
+        // sector; a line: the channel) and the values on the distances.
+        // On the grid of the solver they are those the evaluator reads;
+        // on a finer grid `coefs` is the hybridization on the basis of
+        // the engine ([`crate::xca_bridge::hybridization_on_basis`]).
+        let components =
+            |points: usize, coefs: &[Vec<Complex>]| -> Vec<(usize, bool, Vec<Complex>)> {
+                let mut out = Vec::new();
+                // the propagators: as stored on the grid of the solver, as
+                // the engine represents them on a finer one
+                let stored: Vec<Vec<Complex>> = if points == ntau {
+                    props
+                        .iter()
+                        .map(|&s| self.pp_g[s].mat.raw().to_vec())
+                        .collect()
+                } else {
+                    let taus: Vec<f64> = (0..=points)
+                        .map(|m| beta * m as f64 / points as f64)
+                        .collect();
+                    let g = crate::xca_bridge::evaluate(
+                        &engine.itops,
+                        &engine.model.fock,
+                        &engine.solution.ppgf,
+                        &taus,
+                    );
+                    props
+                        .iter()
+                        .map(|&s| {
+                            let b = engine
+                                .model
+                                .sector_of_block
+                                .iter()
+                                .position(|&t| t == s)
+                                .expect("every sector has a block");
+                            g[b].clone()
+                        })
+                        .collect()
+                };
+                for (raw, &s) in stored.iter().zip(props) {
+                    let d = self.pp_g[s].size1;
+                    for e in 0..d * d {
+                        out.push((s, false, (0..=points).map(|m| raw[m * d * d + e]).collect()));
+                    }
+                }
+                for &(c, ab, backward, back) in &channels {
+                    let h = &pp_ints[c];
+                    let series: Vec<Complex> = if points == ntau {
+                        h.delta.mat.raw()[..=points].to_vec()
+                    } else {
+                        let value = |tau: f64| -> Complex {
+                            engine
+                                .itops
+                                .basis(tau)
+                                .iter()
+                                .zip(coefs)
+                                .map(|(&phi, c)| phi * c[ab])
+                                .sum()
+                        };
+                        (0..=points)
+                            .map(|m| {
+                                let t = beta * m as f64 / points as f64;
+                                if backward { -value(beta - t) } else { value(t) }
+                            })
+                            .collect()
+                    };
+                    // a line the chain reads running back: the reference
+                    // reads the stored one with the opposite orientation
+                    let series = if back {
+                        let sign = h.delta.sign.as_i64() as f64;
+                        series.iter().rev().map(|z| sign * *z).collect()
+                    } else {
+                        series
+                    };
+                    out.push((c, true, series));
+                }
+                out
+            };
+        // the components of the grid `points` does not resolve: the
+        // propagators by sector and the lines by channel
+        let unresolved = |points: usize, coefs: &[Vec<Complex>]| -> ChainFunctions {
+            let mut out: ChainFunctions = Default::default();
+            for (k, is_line, c) in components(points, coefs) {
+                if !xca_rt::chain::matsubara_resolved(&c, points, beta, eps) {
+                    if is_line {
+                        out.1.insert((k, false));
+                    } else {
+                        out.0.insert(k);
+                    }
+                }
+            }
+            out
+        };
+        let bad = unresolved(ntau, &[]);
+        let coarse = bad.0.len() + bad.1.len();
+        if coarse == 0 {
+            return None;
+        }
+        // the hybridization on the grid of the solver, on the basis of the engine
+        let coefs: Vec<Vec<Complex>> = if channels.is_empty() {
+            Vec::new()
+        } else {
+            let delta = crate::xca_bridge::hybridization_on_grid(pp_ints, n, ntau)
+                .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+            crate::xca_bridge::hybridization_on_basis(&engine.itops, &delta)
+                .unwrap_or_else(|e| panic!("Solver::Xca: {e}"))
+                .1
+        };
+        // the smallest grid that resolves every component: a grid that
+        // does is found by doubling, then the first one is taken from
+        // one point beyond the grid of the solver
+        let mut bound = 2 * ntau;
+        while unresolved(bound, &coefs) != Default::default() {
+            assert!(
+                bound < 64 * ntau.max(64),
+                "Solver::Xca: no imaginary-time grid up to {} points resolves the Matsubara components of the orders >= 3 as the engine represents them (the largest level difference of the model or a bath pole lies beyond the DLR cutoff xca_w_max = {})",
+                bound,
+                self.xca_w_max
+            );
+            bound *= 2;
+        }
+        let least = (ntau + 1..bound)
+            .find(|&points| unresolved(points, &coefs) == Default::default())
+            .unwrap_or(bound);
+        let (mut what, lines) = (
+            Vec::new(),
+            bad.1.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+        );
+        if !bad.0.is_empty() {
+            what.push(format!("the propagators of the sectors {:?}", bad.0));
+        }
+        if !lines.is_empty() {
+            what.push(format!("the bath lines {lines:?}"));
+        }
+        Some(format!(
+            "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {coarse} of them within a hundredfold the tolerance {eps:.1e} by a well-determined fit ({}); the smallest imaginary-time grid that resolves all of them has {least} points (the solution of the engine sampled on finer grids, as its DLR cutoff xca_w_max = {} represents it): raise `ntau` to at least {least} or loosen `rt_twotime_tol`",
+            what.join(" and "),
+            self.xca_w_max
+        ))
     }
 
     /// Refresh the pseudo-particle self-energies at `tstp` (blueprint
@@ -1125,6 +1387,12 @@ impl ImpuritySolver {
                 for g in &skeletons {
                     loops.push(xca_rt::chain::GreenLoop::from_green_k(g, &self.pp_g));
                 }
+            }
+            // the grid of the solver must resolve the Matsubara components
+            // the loops read: said before anything is fitted
+            let functions = self.chain_functions(pp_ints, loops.iter().map(|l| &l.chain));
+            if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
+                panic!("{report}");
             }
             xca_rt::chain::add_green_tstp_chain(
                 tstp,
@@ -2272,5 +2540,242 @@ mod tests {
             g2, g3,
             "order >= 3 must take the same closure as order = 2 (all components)"
         );
+    }
+
+    /// The imaginary-time grid the chain evaluator needs is reported
+    /// before a chain is fitted, with the smallest grid that resolves
+    /// the Matsubara components. The single-band atom `U = 4` on two
+    /// bath levels under `Solver::Xca` of the order 3, the kernels
+    /// fitted to `1e-12`: the grid of 24 imaginary-time points resolves
+    /// the DLR basis of the cutoff `w_max = 4.8` (the Matsubara step
+    /// runs and says the report once, as a warning), but not the
+    /// Matsubara components of the orders >= 3 (their largest rate is
+    /// `4`): the first real-time step stops on the report. One point
+    /// below the smallest grid of the report it still stops; on that
+    /// grid the self-energy and the Green's functions run through the
+    /// start window and one step further.
+    #[test]
+    fn chain_grid_report_gives_the_smallest_resolving_grid() {
+        use kadanoffbaym::types::ContourGreen;
+
+        let (nt, beta, h, kt) = (8usize, 5.0f64, 0.05f64, 3usize);
+        let (w_max, coarse, u) = (4.8f64, 24usize, 4.0f64);
+        // the solver of the order 3 on `ntau` imaginary-time points
+        let solver = |ntau: usize| {
+            let mut s = ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                beta,
+                h,
+                kt,
+                Solver::Xca,
+                3,
+                build(1, SectorClass::SpinResolved),
+                SingleBand {
+                    mu: 0.0,
+                    u: vec![u; nt + 2],
+                    eps_up: vec![-1.0; nt + 2],
+                    eps_do: vec![0.0; nt + 2],
+                },
+            );
+            s.set_xca_settings(XcaSettings {
+                w_max,
+                ..XcaSettings::DEFAULT
+            });
+            s.rt_twotime_tol = 1e-12;
+            s
+        };
+        // two bath levels on the contour of `ntau` imaginary-time
+        // points: the forward channel and the backward one
+        let bath = |ntau: usize| -> [ContourGreen; 2] {
+            let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+            let dtau = beta / ntau as f64;
+            let fb = |eps: f64| 1.0 / (1.0 + (beta * eps).exp());
+            let levels: [(f64, f64); 2] = [(0.25, 0.5), (0.16, -0.8)];
+            let mut d1 = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+            let mut d1c = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+            for n in 0..=nt as i64 {
+                for j in 0..=n {
+                    let dt = h * (n - j) as f64;
+                    let (mut g, mut l) = (Complex::ZERO, Complex::ZERO);
+                    for &(v2, eps) in &levels {
+                        let e = (-Complex::I * eps * dt).exp();
+                        g += Complex::new(0.0, -1.0) * v2 * (1.0 - fb(eps)) * e;
+                        l += Complex::new(0.0, 1.0) * v2 * fb(eps) * e;
+                    }
+                    d1.ret.block_mut(d1.ret.idx(n, j))[0] = g;
+                    d1.less.block_mut(d1.less.idx(j, n))[0] = l;
+                    d1c.ret.block_mut(d1c.ret.idx(n, j))[0] = l;
+                    d1c.less.block_mut(d1c.less.idx(j, n))[0] = g;
+                }
+                for m in 0..=ntau as i64 {
+                    let tau = dtau * m as f64;
+                    let mut tv = Complex::ZERO;
+                    for &(v2, eps) in &levels {
+                        let e = (-Complex::I * eps * h * n as f64).exp();
+                        tv += Complex::new(0.0, 1.0)
+                            * v2
+                            * (1.0 - fb(eps))
+                            * e
+                            * Complex::new((-eps * tau).exp(), 0.0);
+                    }
+                    d1.lmix.raw_block_at_mut(n, m)[0] = tv;
+                    d1c.lmix.raw_block_at_mut(n, m)[0] = tv.conj();
+                }
+            }
+            for i in 0..=ntau {
+                let t = dtau * i as f64;
+                let mut val = Complex::ZERO;
+                for &(v2, eps) in &levels {
+                    val += Complex::new(
+                        -v2 * ((-(beta - t) * eps).exp() / (1.0 + (-beta * eps).exp())),
+                        0.0,
+                    );
+                }
+                d1.mat.block_mut(i)[0] = val;
+            }
+            for i in 0..=ntau {
+                let fwd = d1.mat.block(ntau - i)[0];
+                d1c.mat.block_mut(i)[0] = -fwd;
+            }
+            [d1, d1c]
+        };
+        let hs = build(1, SectorClass::SpinResolved);
+        let (cua, cuc, cda, cdc) = (
+            hs.flavor(0, 0, false),
+            hs.flavor(0, 0, true),
+            hs.flavor(0, 1, false),
+            hs.flavor(0, 1, true),
+        );
+        fn channels(
+            d: &[ContourGreen; 2],
+            cua: usize,
+            cuc: usize,
+            cda: usize,
+            cdc: usize,
+        ) -> [Hybridization<'_>; 4] {
+            [
+                Hybridization {
+                    delta: &d[0],
+                    op_cre_fl: cuc,
+                    op_ann_fl: cua,
+                    fermion: true,
+                    backward: false,
+                },
+                Hybridization {
+                    delta: &d[1],
+                    op_cre_fl: cua,
+                    op_ann_fl: cuc,
+                    fermion: true,
+                    backward: true,
+                },
+                Hybridization {
+                    delta: &d[0],
+                    op_cre_fl: cdc,
+                    op_ann_fl: cda,
+                    fermion: true,
+                    backward: false,
+                },
+                Hybridization {
+                    delta: &d[1],
+                    op_cre_fl: cda,
+                    op_ann_fl: cdc,
+                    fermion: true,
+                    backward: true,
+                },
+            ]
+        }
+        // the smallest grid of a report
+        fn smallest(report: &str) -> usize {
+            report
+                .split(" has ")
+                .nth(1)
+                .and_then(|t| t.split(" points").next())
+                .and_then(|t| t.parse().ok())
+                .expect("the report gives the smallest grid")
+        }
+
+        // the coarse grid: the Matsubara step runs and says the report
+        // once; the first real-time step stops on it
+        let least = {
+            let mut s = solver(coarse);
+            let d = bath(coarse);
+            let ints = channels(&d, cua, cuc, cda, cdc);
+            s.pp_step(MATSUBARA, &ints);
+            assert!(
+                s.chain_grid_warned,
+                "the Matsubara step says the report once, as a warning"
+            );
+            let report = s
+                .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
+                .expect("the coarse grid does not resolve the Matsubara components");
+            eprintln!("the grid of {coarse} points: {report}");
+            s.set_t0();
+            let stopped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.pp_step(0, &ints)));
+            let payload = stopped.expect_err("the first real-time step stops on the report");
+            assert_eq!(
+                payload.downcast_ref::<String>().map(String::as_str),
+                Some(report.as_str()),
+                "the real-time step stops on the report of the Matsubara step"
+            );
+            smallest(&report)
+        };
+        eprintln!("the smallest grid that resolves the components: {least} points");
+        assert!(
+            least > coarse,
+            "the report names a grid beyond the one of the solver"
+        );
+
+        // one point below the smallest grid: the Matsubara step runs,
+        // the real-time steps still stop on the report, of the same grid
+        {
+            let mut s = solver(least - 1);
+            let d = bath(least - 1);
+            let ints = channels(&d, cua, cuc, cda, cdc);
+            s.pp_step(MATSUBARA, &ints);
+            let report = s
+                .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
+                .expect("one point below the smallest grid the components are not resolved");
+            assert_eq!(smallest(&report), least, "{report}");
+            s.set_t0();
+            let stopped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.pp_step(0, &ints)));
+            assert!(
+                stopped.is_err(),
+                "the real-time steps still stop on the report"
+            );
+        }
+
+        // the smallest grid: the Matsubara step says nothing, the
+        // self-energy and the Green's functions run through the start
+        // window and one step further
+        {
+            let mut s = solver(least);
+            let d = bath(least);
+            let ints = channels(&d, cua, cuc, cda, cdc);
+            s.pp_step(MATSUBARA, &ints);
+            assert!(
+                !s.chain_grid_warned,
+                "the Matsubara step says nothing on the smallest grid"
+            );
+            let report = s
+                .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
+                .is_none();
+            assert!(report, "the smallest grid resolves the components");
+            s.set_t0();
+            for t in 0..=kt as i64 + 1 {
+                s.pp_step(t, &ints);
+                eprintln!("the step {t}: the self-energy through the chain evaluator, done");
+            }
+            let verts = crate::dmft::get_gf_verts(&s);
+            let g = s.get_spgf(&verts, kt as i64 + 1, &ints);
+            eprintln!(
+                "the Green's functions of {} vertices at the step {}: {} rows, done",
+                verts.len(),
+                kt + 1,
+                g.len()
+            );
+        }
     }
 }

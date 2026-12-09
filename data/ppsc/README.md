@@ -199,7 +199,9 @@ non-equilibrium DMFT is covered - `rt_bethe_quench_u35_twotime_vs_native`
 runs the full `quench_u35` case through both routes) and the chain
 evaluator of `src/xca_rt::chain` at the orders >= 3 (the self-energy and
 the Green's function loops of the crossing orders; pure fermion baths,
-single-band and multi-band). The former `rt_xca_m1`/`rt_xca_m2` route,
+single-band and multi-band; its skeletons and loops are evaluated on up
+to six worker threads, `NQIST_THREADS`, 0 or 1 for sequential, with the
+sums those of a single thread). The former `rt_xca_m1`/`rt_xca_m2` route,
 which reconstructed the hybridization from its column `t' = 0` and
 therefore assumed a time-translation invariant bath (the U-quench Bethe
 bath deviates by 8e-3), was removed. The twins against the exact
@@ -211,8 +213,9 @@ diagonalization are `tests/singleband_dimer` at the orders 1, 2 and 3
 (`kanamori_dimer_realtime_xca3_vs_ed` on the grid of 6 real-time and
 96 imaginary-time points: worst |G - G_ed| under the J quench 1.7e-5
 for both variants, the atomic-limit drift 1.1e-9, the stationarity
-drift 6.7e-8 at most; about 35 minutes) and `tests/holstein_dimer` at
-the orders 1 and 2 (a boson bath is refused from the order 3 on).
+drift 6.7e-8 at most; about 35 minutes with a sequential evaluator) and
+`tests/holstein_dimer` at the orders 1 and 2 (a boson bath is refused
+from the order 3 on).
 
 ## Holstein coupling convention
 

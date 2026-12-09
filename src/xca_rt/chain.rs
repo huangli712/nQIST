@@ -74,6 +74,9 @@ use kadanoffbaym::weights::Integrator;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc as Shared;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::xca_dlr::compress::{self, SumOfPoles};
 use super::super::xca_dlr::grid;
@@ -125,13 +128,21 @@ struct PairKey {
 /// tables fitted in one step share one, so that the pairs of two arcs
 /// that are the same pair of blocks -- those the three components of
 /// the loops share, the windows of the entries of one step -- are
-/// fitted once. A clone shares the entries.
+/// fitted once. A clone is the same map. The map is behind a mutex:
+/// the kernels are handed to the worker threads by reference (see
+/// [`add_skeletons`]).
 #[derive(Clone)]
-pub(crate) struct Fits(RefCell<HashMap<PairKey, (Rc<LowRank>, bool)>>);
+pub(crate) struct Fits(Shared<Mutex<HashMap<PairKey, (Shared<LowRank>, bool)>>>);
 
 impl Fits {
     fn new() -> Fits {
-        Fits(RefCell::new(HashMap::new()))
+        Fits(Shared::new(Mutex::new(HashMap::new())))
+    }
+
+    /// The fitted pairs, exclusively. The lock of a thread that panicked
+    /// while it held it is taken over: every entry in the map is complete.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PairKey, (Shared<LowRank>, bool)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -158,11 +169,11 @@ pub(crate) struct Tables {
     beta: f64,
     tol_rel: f64,
     max_rank: usize,
-    props: HashMap<usize, Rc<Table>>,
-    lines: HashMap<usize, Rc<Table>>,
+    props: HashMap<usize, Shared<Table>>,
+    lines: HashMap<usize, Shared<Table>>,
     /// The kernels of the bath lines that run back across the cut of a
     /// loop (`start > end`), by function.
-    backs: HashMap<usize, Rc<Table>>,
+    backs: HashMap<usize, Shared<Table>>,
     /// The block pairs fitted so far, shared with the tables fitted in
     /// the same step (see [`Fits`]).
     fits: Fits,
@@ -263,7 +274,7 @@ impl Tables {
                     .entry(*g as *const PseudoGreen as usize)
                     .or_insert_with(|| {
                         let read = prop_read(g, *loops, arc);
-                        Rc::new(table(
+                        Shared::new(table(
                             arc,
                             false,
                             *pin,
@@ -277,7 +288,7 @@ impl Tables {
                             *max_rank,
                             coarse,
                             None,
-                            &mut fits.0.borrow_mut(),
+                            &mut fits.lock(),
                             *g as *const PseudoGreen as usize,
                             0,
                             *loops,
@@ -294,7 +305,7 @@ impl Tables {
                     .entry(*d as *const ContourGreen as usize)
                     .or_insert_with(|| {
                         let read = line_read(d, *loops, arc);
-                        Rc::new(table(
+                        Shared::new(table(
                             arc,
                             false,
                             *pin,
@@ -308,7 +319,7 @@ impl Tables {
                             *max_rank,
                             coarse,
                             None,
-                            &mut fits.0.borrow_mut(),
+                            &mut fits.lock(),
                             *d as *const ContourGreen as usize,
                             1,
                             *loops,
@@ -329,7 +340,7 @@ impl Tables {
                         .entry(d as *const ContourGreen as usize)
                         .or_insert_with(|| {
                             let read = back_read(d, arc);
-                            Rc::new(table(
+                            Shared::new(table(
                                 arc,
                                 true,
                                 *pin,
@@ -343,7 +354,7 @@ impl Tables {
                                 *max_rank,
                                 coarse,
                                 None,
-                                &mut fits.0.borrow_mut(),
+                                &mut fits.lock(),
                                 d as *const ContourGreen as usize,
                                 2,
                                 *loops,
@@ -379,11 +390,11 @@ impl Tables {
 #[derive(Clone)]
 pub(crate) struct Kernels {
     arc: Arc,
-    props: Vec<Rc<Table>>,
-    lines: Vec<Rc<Table>>,
+    props: Vec<Shared<Table>>,
+    lines: Vec<Shared<Table>>,
     /// The kernels of the bath lines that run back, `None` for a line
     /// running along the chain.
-    backs: Vec<Option<Rc<Table>>>,
+    backs: Vec<Option<Shared<Table>>>,
     /// The block pairs fitted in the step, for the tables of the
     /// windows (see [`with_square`] and [`Fits`]).
     fits: Fits,
@@ -484,7 +495,7 @@ impl Kernels {
                 self.max_rank,
                 &mut 0,
                 Some((b, b)),
-                &mut self.fits.0.borrow_mut(),
+                &mut self.fits.lock(),
                 f,
                 kind,
                 loops,
@@ -545,10 +556,10 @@ impl Kernels {
 
 /// The table with the pair of the block `b` with itself replaced by
 /// `fitted`.
-fn retable(t: &Rc<Table>, b: usize, fitted: LowRank) -> Rc<Table> {
+fn retable(t: &Shared<Table>, b: usize, fitted: LowRank) -> Shared<Table> {
     let mut out = (**t).clone();
     out[b][b] = Some(fitted);
-    Rc::new(out)
+    Shared::new(out)
 }
 
 /// The contour-ordered read of the propagator `g` between a point of
@@ -696,6 +707,63 @@ fn grid(beta: f64, lambda: f64, eps: f64) -> Rc<ImTimeOps> {
     })
 }
 
+/// The fit of the Matsubara component `mat` on the points `taus` by
+/// the largest basis of a cutoff at most `lambda` that the points
+/// oversample at least twofold (the cutoff halved until they do): the
+/// basis with its least-squares coefficients and the cutoff it was
+/// taken at ([`imaginary`]).
+fn largest_oversampled_fit(
+    taus: &[f64],
+    mat: &[Complex],
+    beta: f64,
+    lambda: f64,
+    eps: f64,
+) -> (Rc<ImTimeOps>, Vec<Complex>, f64) {
+    let mut lambda = lambda.min(500.0);
+    loop {
+        let trial = grid(beta, lambda, eps);
+        if 2 * trial.r <= taus.len() || trial.r == 1 {
+            if let Ok(c) = trial.fit_coefs(taus, mat) {
+                return (trial, c, lambda);
+            }
+        }
+        lambda /= 2.0;
+    }
+}
+
+/// The largest deviation of the fit of `mat` by the basis `itops` with
+/// the coefficients `coefs` on the points `taus`, relative to the
+/// largest magnitude `scale` of `mat`.
+fn fit_misfit(
+    itops: &ImTimeOps,
+    coefs: &[Complex],
+    taus: &[f64],
+    mat: &[Complex],
+    scale: f64,
+) -> f64 {
+    let worst = taus
+        .iter()
+        .zip(mat)
+        .map(|(&tau, &v)| (itops.coefs2eval(coefs, tau) - v).abs())
+        .fold(0.0f64, f64::max);
+    if scale > 0.0 { worst / scale } else { 0.0 }
+}
+
+/// Whether the imaginary-time grid of `ntau` points resolves the
+/// Matsubara component `mat` (a function of the distance, `ntau + 1`
+/// values) at the inverse temperature `beta`: the rule of [`imaginary`],
+/// the fit of the largest basis of a cutoff at most `ntau` that the grid
+/// oversamples at least twofold staying within `100 eps` of the
+/// component on the grid points. For the checks of the grid the solver
+/// makes before it evaluates a chain: the kernels of a table are fitted
+/// through the same two fits.
+pub(crate) fn matsubara_resolved(mat: &[Complex], ntau: usize, beta: f64, eps: f64) -> bool {
+    let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
+    let scale = mat.iter().map(|z| z.abs()).fold(0.0f64, f64::max);
+    let (itops, coefs, _) = largest_oversampled_fit(&taus, mat, beta, ntau as f64, eps);
+    fit_misfit(&itops, &coefs, &taus, mat, scale) <= 100.0 * eps
+}
+
 /// The DLR pole form [`imaginary`] takes for the Matsubara component
 /// `mat` on `0..=ntau` (a function of the distance, `ntau + 1` values)
 /// at the inverse temperature `beta`: the poles with their
@@ -716,24 +784,10 @@ fn imaginary_poles(
     // the largest deviation of a fit from the component on the grid
     // points, relative to the largest magnitude of the component
     let misfit = |itops: &ImTimeOps, coefs: &[Complex]| -> f64 {
-        let worst = taus
-            .iter()
-            .zip(mat)
-            .map(|(&tau, &v)| (itops.coefs2eval(coefs, tau) - v).abs())
-            .fold(0.0f64, f64::max);
-        if scale > 0.0 { worst / scale } else { 0.0 }
+        fit_misfit(itops, coefs, &taus, mat, scale)
     };
     // the largest cutoff whose basis the grid oversamples twofold
-    let mut lambda = lambda.min(500.0);
-    let (mut itops, mut coefs) = loop {
-        let trial = grid(beta, lambda, eps);
-        if 2 * trial.r <= taus.len() || trial.r == 1 {
-            if let Ok(c) = trial.fit_coefs(&taus, mat) {
-                break (trial, c);
-            }
-        }
-        lambda /= 2.0;
-    };
+    let (mut itops, mut coefs, mut lambda) = largest_oversampled_fit(&taus, mat, beta, lambda, eps);
     // the component is resolved when that fit reaches the tolerance
     let resolved = misfit(&itops, &coefs) <= 100.0 * eps;
     if resolved {
@@ -1069,7 +1123,7 @@ fn table(
     max_rank: usize,
     coarse: &mut usize,
     only: Option<(usize, usize)>,
-    fits: &mut HashMap<PairKey, (Rc<LowRank>, bool)>,
+    fits: &mut HashMap<PairKey, (Shared<LowRank>, bool)>,
     f: usize,
     kind: u8,
     loops: bool,
@@ -1224,7 +1278,7 @@ fn table(
                 *coarse += 1;
             }
             let form = if scale == 0.0 { LowRank::empty() } else { fit };
-            fits.insert(key, (Rc::new(form.clone()), resolved));
+            fits.insert(key, (Shared::new(form.clone()), resolved));
             out[a][b] = Some(form);
         }
     }
@@ -1999,6 +2053,51 @@ impl<'a> Cut<'a> {
         }
     }
 
+    /// The level the pinned vertex `v_p` of a loop is reached with
+    /// ([`Self::land`]) on every point of its block: the integral of
+    /// [`Self::land`] before the pin is read, not closed on the pin. For
+    /// the entries of a column ([`green_entry_column`]), which read it at
+    /// their pin ([`PinColumn::at`]).
+    fn land_column(&self, prev: &Level, p: usize) -> PinColumn {
+        let pb = self.pin.expect("a loop").1;
+        if p == 1 {
+            // the base is no integration vertex: the level of the pin is
+            // the base level wherever the pin lies
+            return PinColumn::Point(Level {
+                ids: prev.ids.clone(),
+                radix: prev.radix.clone(),
+                ntup: prev.ntup,
+                rp: prev.rp,
+                np: 1,
+                ds: 0,
+                da: prev.da,
+                data: prev.data.clone(),
+            });
+        }
+        let kk = self.prop(p - 1);
+        let np = self.xo[pb].len();
+        let (data, _) = integrate(
+            self.w,
+            prev,
+            &self.xo[self.blocks[p - 1]],
+            self.blocks[p - 1],
+            pb,
+            &self.xo[pb],
+            kk,
+            self.origin_at(self.blocks[p - 1]),
+            self.segs[self.blocks[p - 1]] == Seg::I,
+        );
+        PinColumn::Integral {
+            ids: prev.ids.clone(),
+            radix: prev.radix.clone(),
+            ntup: prev.ntup,
+            rp: kk.rank(),
+            da: prev.da,
+            np,
+            data,
+        }
+    }
+
     /// The level the pinned vertex `v_p` of a loop leaves toward its
     /// second stretch: the propagator toward the pin closes there with
     /// its right factor through the operator of the pin (read at the
@@ -2132,20 +2231,113 @@ fn chain_cut(cut: &Cut) -> Vec<Complex> {
     cut.finish(&cur, nint)
 }
 
+/// The level the pinned vertex of a loop is reached with, on every point
+/// of its block ([`Cut::land_column`]): what the entries of a column
+/// ([`green_entry_column`]) read the level of the pin from, the stretch
+/// before the pin being the same for all of them.
+enum PinColumn {
+    /// The base level, when the pin is the first vertex behind the base:
+    /// the same at every point of the block.
+    Point(Level),
+    /// The integral up to every point of the block of the pin, the `j` of
+    /// `integrate`: `data[((q * ntup + t) * np + x) * da + alpha]`.
+    Integral {
+        ids: Vec<usize>,
+        radix: Vec<usize>,
+        ntup: usize,
+        rp: usize,
+        da: usize,
+        np: usize,
+        data: Vec<Complex>,
+    },
+}
+
+impl PinColumn {
+    /// The level of the pin at its point `xpin`: what [`Cut::land`] gives
+    /// for a pin there.
+    fn at(&self, xpin: usize) -> Level {
+        match self {
+            PinColumn::Point(level) => Level {
+                ids: level.ids.clone(),
+                radix: level.radix.clone(),
+                ntup: level.ntup,
+                rp: level.rp,
+                np: 1,
+                ds: 0,
+                da: level.da,
+                data: level.data.clone(),
+            },
+            PinColumn::Integral {
+                ids,
+                radix,
+                ntup,
+                rp,
+                da,
+                np,
+                data,
+            } => {
+                let mut out = vec![Complex::ZERO; ntup * rp * da];
+                for q in 0..*rp {
+                    for t in 0..*ntup {
+                        let from = (q * ntup + t) * np * da + xpin * da;
+                        let to = (t * rp + q) * da;
+                        out[to..to + da].copy_from_slice(&data[from..from + da]);
+                    }
+                }
+                Level {
+                    ids: ids.clone(),
+                    radix: radix.clone(),
+                    ntup: *ntup,
+                    rp: *rp,
+                    np: 1,
+                    ds: 0,
+                    da: *da,
+                    data: out,
+                }
+            }
+        }
+    }
+}
+
 /// [`chain_cut`] for a Green's function loop: the first stretch of
 /// the chain runs from the base to the pinned vertex `v_p`, the second
 /// one from the pin to the top. The loop closes in the sector it
 /// started from: the trace of its block.
 fn loop_cut(cut: &Cut) -> Complex {
-    let sk = cut.sk;
-    let n = sk.gs.len();
+    let cur = loop_to_pin(cut);
+    loop_from_pin(cut, &cur)
+}
+
+/// [`loop_cut`] up to the pinned vertex `v_p`: the level the pin is
+/// reached with ([`Cut::land`]).
+fn loop_to_pin(cut: &Cut) -> Level {
     let p = cut.pin.expect("a loop").0;
     let mut cur = cut.base();
     for k in 1..p {
         cur = cut.step(&cur, k);
     }
-    cur = cut.land(&cur, p);
-    cur = cut.depart(&cur, p);
+    cut.land(&cur, p)
+}
+
+/// [`loop_to_pin`] with the level of the pin on every point of its
+/// block ([`Cut::land_column`]).
+fn loop_to_pin_column(cut: &Cut) -> PinColumn {
+    let p = cut.pin.expect("a loop").0;
+    let mut cur = cut.base();
+    for k in 1..p {
+        cur = cut.step(&cur, k);
+    }
+    cut.land_column(&cur, p)
+}
+
+/// [`loop_cut`] from the level the pinned vertex `v_p` is reached with
+/// ([`loop_to_pin`], or a point of a [`PinColumn`]): the second stretch
+/// and the closing.
+fn loop_from_pin(cut: &Cut, cur: &Level) -> Complex {
+    let sk = cut.sk;
+    let n = sk.gs.len();
+    let p = cut.pin.expect("a loop").0;
+    let mut cur = cut.depart(cur, p);
     if p == n - 1 {
         return cut.arrive(&cur, p);
     }
@@ -2157,13 +2349,17 @@ fn loop_cut(cut: &Cut) -> Complex {
     (0..d).fold(Complex::ZERO, |s, alpha| s + block[alpha * d + alpha])
 }
 
-/// One entry of a Green's function loop, cut by cut: the block counts
-/// of every block and the ordered integral (grid units, no phase, no
-/// measure), the cuts in the order of the reference recursion. `sk`
-/// is the loop with its pinned vertex `v_p`, `arc` its entry arc and
-/// `pb` the block the first stretch ends in ([`green_arc`]); `only`
-/// keeps the cuts of one label.
-fn loop_cuts(
+/// The cuts of one entry of a Green's function loop with what `eval`
+/// takes on each: the context of [`Cut`] on every placement of the
+/// integrated vertices, the ones before the pinned vertex `v_p` in the
+/// blocks up to `pb` and the ones behind it in the later ones, in the
+/// order of the reference recursion. `sk` is the loop, `arc` its entry
+/// arc and `w` its weights, `xtop` the index of the output point in the
+/// last block, `xpin` the index of the pin in the block `pb` and
+/// `origins` the windows of the blocks ([`Cut::origins`]); `only` keeps
+/// the cuts of one label.
+#[allow(clippy::too_many_arguments)]
+fn loop_evals<T>(
     sk: &Chain,
     p: usize,
     ks: &Kernels,
@@ -2174,7 +2370,8 @@ fn loop_cuts(
     xtop: usize,
     xpin: usize,
     origins: Vec<Option<usize>>,
-) -> Vec<(Vec<usize>, Complex)> {
+    eval: impl Fn(&Cut, &[usize]) -> T,
+) -> Vec<(Vec<usize>, T)> {
     let n = sk.gs.len();
     let nseg = arc.n_blocks();
     let kb: Vec<usize> = arc.sub_arc_blocks(&ks.arc);
@@ -2187,6 +2384,7 @@ fn loop_cuts(
                 .collect()
         })
         .collect();
+    let segs: Vec<Seg> = (0..nseg).map(|b| arc.pts[arc.seg_start[b]].seg).collect();
     let mut out = Vec::new();
     // the integrated vertices before the pin lie in the blocks up to
     // `pb`, the ones behind it in the later ones
@@ -2222,14 +2420,85 @@ fn loop_cuts(
                 xtop,
                 xpin,
                 origins: origins.clone(),
-                segs: (0..arc.n_blocks())
-                    .map(|b| arc.pts[arc.seg_start[b]].seg)
-                    .collect(),
+                segs: segs.clone(),
             };
-            out.push((cut, loop_cut(&ctx)));
+            let value = eval(&ctx, &cut);
+            out.push((cut, value));
         }
     }
     out
+}
+
+/// One entry of a Green's function loop, cut by cut: the block counts
+/// of every block and the ordered integral (grid units, no phase, no
+/// measure), the cuts in the order of the reference recursion (the
+/// arguments are those of [`loop_evals`]). `pins` gives, cut by cut in
+/// that order, the level of the pin of every cut on every point of its
+/// block ([`loop_columns`]): a cut with one starts at the pin of the
+/// entry ([`loop_from_pin`]) instead of running its first stretch.
+#[allow(clippy::too_many_arguments)]
+fn loop_cuts(
+    sk: &Chain,
+    p: usize,
+    ks: &Kernels,
+    arc: &Arc,
+    pb: usize,
+    w: &Weights,
+    only: Option<&[usize]>,
+    xtop: usize,
+    xpin: usize,
+    origins: Vec<Option<usize>>,
+    pins: Option<&[(Vec<usize>, PinColumn)]>,
+) -> Vec<(Vec<usize>, Complex)> {
+    loop_evals(
+        sk,
+        p,
+        ks,
+        arc,
+        pb,
+        w,
+        only,
+        xtop,
+        xpin,
+        origins,
+        |ctx, cut| {
+            let column = pins.and_then(|cols| cols.iter().find(|(c, _)| c.as_slice() == cut));
+            match column {
+                Some((_, c)) => loop_from_pin(ctx, &c.at(xpin)),
+                None => loop_cut(ctx),
+            }
+        },
+    )
+}
+
+/// [`loop_cuts`] up to the pin of every cut ([`loop_to_pin_column`]),
+/// cut by cut in the order of [`loop_cuts`]: the column of the entries
+/// of a loop ([`green_entry_column`]).
+#[allow(clippy::too_many_arguments)]
+fn loop_columns(
+    sk: &Chain,
+    p: usize,
+    ks: &Kernels,
+    arc: &Arc,
+    pb: usize,
+    w: &Weights,
+    xtop: usize,
+    xpin: usize,
+    origins: Vec<Option<usize>>,
+) -> Vec<(Vec<usize>, PinColumn)> {
+    loop_evals(
+        sk,
+        p,
+        ks,
+        arc,
+        pb,
+        w,
+        None,
+        xtop,
+        xpin,
+        origins,
+        |ctx, _| loop_to_pin_column(ctx),
+    )
 }
 
 /// `ks` with the pair of every window of `arc` with itself refitted on
@@ -2621,26 +2890,21 @@ pub(crate) fn entry_cuts(
         .collect()
 }
 
-/// One output entry of a Green's function loop, cut by cut with its
-/// assembled value: `which` is `"gtr"`, `"les"` or `"lmix"` with the
-/// arguments of [`green_arc`] (`n` and `j`, the latter the Matsubara
-/// point for lmix), `p` the pinned vertex of the loop `sk`; `cache`
-/// holds the integration weights of the time steps of the solver. The
-/// cuts are assembled as the reference recursion does: the phase of
-/// the skeleton, the measures of the blocks of the cut and its
-/// contour phase ([`cut_phase`]).
-pub(crate) fn green_entry_cuts(
+/// The entry arc of a Green's function loop: `which` is `"gtr"`,
+/// `"les"` or `"lmix"` with the arguments of [`green_arc`] (`n` and
+/// `j`, the latter the Matsubara point for lmix), `nk` the order of the
+/// integrator: the arc, the block its first stretch ends in, the index
+/// of the output point in the last block, the index of the pinned
+/// vertex in the block of the first stretch and the windows of the
+/// blocks.
+fn green_entry_arc(
     sk: &Chain,
-    p: usize,
-    ks: &Kernels,
     which: &str,
     n: i64,
     j: i64,
     ntau: i64,
-    cache: &mut WeightCache,
-    integ: &Integrator,
-) -> Vec<(Vec<usize>, Complex)> {
-    let (h, dtau) = cache.steps();
+    nk: i64,
+) -> (Arc, usize, usize, usize, Vec<Option<usize>>) {
     // A block of fewer than `k + 1` points cannot carry the start-up
     // stencils of its first rows ([`entry_cuts`]). The entry arc of a
     // loop (`green_arc`) then gets. On the real axis: a last block
@@ -2666,7 +2930,6 @@ pub(crate) fn green_entry_cuts(
     // (`R(0..=k)`), the other blocks lengthened to the end of the
     // window and read inside them. A loop without an integrated vertex
     // keeps its plain arc.
-    let nk = integ.k as i64;
     let lag = n - j;
     // a loop with integrated vertices at a step of the start window
     let start = n < nk && sk.gs.len() > 2;
@@ -2750,29 +3013,136 @@ pub(crate) fn green_entry_cuts(
             (arc, 1usize, n as usize, xpin)
         }
     };
+    (arc, pb, xtop, xpin, origins.to_vec())
+}
+
+/// The assembled value of a cut of a Green's function loop: the phase of
+/// the loop, the measures of the blocks of the cut and its contour
+/// phase ([`cut_phase`]), as the reference recursion assembles it.
+fn assemble_loop(sk: &Chain, arc: &Arc, cut: &[usize], raw: Complex, h: f64, dtau: f64) -> Complex {
+    let (mut nl, mut ni, mut nr) = (0usize, 0, 0);
+    for (b, &c) in cut.iter().enumerate() {
+        match arc.pts[arc.seg_start[b]].seg {
+            Seg::L => nl += c,
+            Seg::I => ni += c,
+            Seg::R => nr += c,
+        }
+    }
+    let mut meas = Complex::ONE;
+    for _ in 0..nl + nr {
+        meas *= Complex::new(h, 0.0);
+    }
+    for _ in 0..ni {
+        meas *= Complex::new(dtau, 0.0);
+    }
+    sk.phase * meas * cut_phase(nl, ni) * raw
+}
+
+/// One output entry of a Green's function loop, cut by cut with its
+/// assembled value: `p` the pinned vertex of the loop `sk`, `ks` the
+/// kernels of one component of it, the other arguments those of
+/// [`green_entry_arc`]; `cache` holds the integration weights of the
+/// time steps of the solver. The first stretch of every cut runs on the
+/// arc of the entry.
+pub(crate) fn green_entry_cuts(
+    sk: &Chain,
+    p: usize,
+    ks: &Kernels,
+    which: &str,
+    n: i64,
+    j: i64,
+    ntau: i64,
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> Vec<(Vec<usize>, Complex)> {
+    let (h, dtau) = cache.steps();
+    let (arc, pb, xtop, xpin, origins) = green_entry_arc(sk, which, n, j, ntau, integ.k as i64);
     let w = cache.weights(&arc, integ);
-    loop_cuts(sk, p, ks, &arc, pb, &w, None, xtop, xpin, origins.to_vec())
+    loop_cuts(sk, p, ks, &arc, pb, &w, None, xtop, xpin, origins, None)
         .into_iter()
         .map(|(cut, raw)| {
-            let (mut nl, mut ni, mut nr) = (0usize, 0, 0);
-            for (b, &c) in cut.iter().enumerate() {
-                match arc.pts[arc.seg_start[b]].seg {
-                    Seg::L => nl += c,
-                    Seg::I => ni += c,
-                    Seg::R => nr += c,
-                }
-            }
-            let mut meas = Complex::ONE;
-            for _ in 0..nl + nr {
-                meas *= Complex::new(h, 0.0);
-            }
-            for _ in 0..ni {
-                meas *= Complex::new(dtau, 0.0);
-            }
-            let value = sk.phase * meas * cut_phase(nl, ni) * raw;
+            let value = assemble_loop(sk, &arc, &cut, raw, h, dtau);
             (cut, value)
         })
         .collect()
+}
+
+/// [`green_entry_cuts`] for every entry of a column of a Green's function
+/// loop at the step `n`: the lesser component (`which = "les"`, the
+/// entries `j = 0..=n`) or the left-mixing one (`"lmix"`, `j = 0..=ntau`),
+/// the cuts of every entry in the order of [`green_entry_cuts`] with the
+/// same assembled values. The stretch of a cut before the pinned vertex
+/// of the loop does not depend on the output entry: the block of the pin
+/// grows from its start, the ordered integrals up to a point of it do
+/// not depend on its extent, and the kernels come from the fitted arc.
+/// So every cut reaches its pin once, on the arc of the longest entry
+/// ([`loop_columns`], [`Cut::land_column`]), and each entry reads the
+/// level of the pin at its own pin ([`PinColumn::at`]); the second
+/// stretch is that of the entry ([`loop_from_pin`]). The steps of the
+/// start window keep their entry by entry evaluation: `None` there. So
+/// do the left-mixing entries before [`column_start`], whose start-up
+/// rows on the imaginary axis read an interpolation window that the
+/// shorter block of the entry would clamp.
+pub(crate) fn green_entry_column(
+    sk: &Chain,
+    p: usize,
+    ks: &Kernels,
+    which: &str,
+    n: i64,
+    ntau: i64,
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> Option<Vec<Vec<(Vec<usize>, Complex)>>> {
+    let nk = integ.k as i64;
+    if n < nk {
+        return None;
+    }
+    let pin = match which {
+        "les" => 2usize,
+        "lmix" => 1usize,
+        _ => return None,
+    };
+    let (h, dtau) = cache.steps();
+    // the arc of the longest entry: every cut reaches its pin on it once
+    let long = if pin == 2 { n } else { ntau };
+    let (col, pb, xtop, xpin, origins) = green_entry_arc(sk, which, n, long, ntau, nk);
+    let wc = cache.weights(&col, integ);
+    let columns = loop_columns(sk, p, ks, &col, pb, &wc, xtop, xpin, origins);
+    let first = if pin == 1 {
+        column_start(nk as usize, ntau as usize) as i64
+    } else {
+        0
+    };
+    Some(
+        (0..=long)
+            .map(|j| {
+                if j < first {
+                    return green_entry_cuts(sk, p, ks, which, n, j, ntau, cache, integ);
+                }
+                let (arc, pb, xtop, xpin, origins) = green_entry_arc(sk, which, n, j, ntau, nk);
+                let w = cache.weights(&arc, integ);
+                loop_cuts(
+                    sk,
+                    p,
+                    ks,
+                    &arc,
+                    pb,
+                    &w,
+                    None,
+                    xtop,
+                    xpin,
+                    origins,
+                    Some(&columns),
+                )
+                .into_iter()
+                .map(|(cut, raw)| {
+                    let value = assemble_loop(sk, &arc, &cut, raw, h, dtau);
+                    (cut, value)
+                })
+                .collect()
+            })
+            .collect(),
+    )
 }
 
 /// A self-energy skeleton of any order with the sector it contributes
@@ -2823,6 +3193,137 @@ impl<'a> SigmaSkeleton<'a> {
     }
 }
 
+/// The default number of worker threads of the chain evaluator: a
+/// minority of the cores, so that a test binary running its tests in
+/// parallel leaves the machine to other work (the evaluations of a
+/// process run on at most so many threads at the same time,
+/// [`take_threads`]).
+const DEFAULT_THREADS: usize = 6;
+
+/// How many threads evaluate chains at the same time in this process,
+/// at most: the value of `NQIST_THREADS` (`0` or `1`: the calling
+/// thread alone, no thread is started), by default the smaller of
+/// [`DEFAULT_THREADS`] and the available parallelism. Read once.
+fn thread_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let default =
+            DEFAULT_THREADS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        std::env::var("NQIST_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default, |n| n.max(1))
+    })
+}
+
+/// The worker threads of the process that are not evaluating at the
+/// moment, and the evaluations waiting for one.
+struct IdleThreads {
+    n: Mutex<usize>,
+    free: std::sync::Condvar,
+}
+
+fn idle_threads() -> &'static IdleThreads {
+    static IDLE: std::sync::OnceLock<IdleThreads> = std::sync::OnceLock::new();
+    IDLE.get_or_init(|| IdleThreads {
+        n: Mutex::new(thread_budget()),
+        free: std::sync::Condvar::new(),
+    })
+}
+
+/// Worker threads taken from the budget of the process, given back
+/// when dropped.
+struct Threads(usize);
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        let idle = idle_threads();
+        *idle.n.lock().unwrap_or_else(|e| e.into_inner()) += self.0;
+        idle.free.notify_all();
+    }
+}
+
+/// Up to `want` worker threads of the process ([`thread_budget`]), and
+/// at least one when `want` is: the calling thread is one of them and
+/// waits until the other evaluations of the process leave one.
+fn take_threads(want: usize) -> Threads {
+    let idle = idle_threads();
+    let mut n = idle.n.lock().unwrap_or_else(|e| e.into_inner());
+    while *n == 0 {
+        n = idle.free.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    let taken = want.min(*n);
+    *n -= taken;
+    Threads(taken)
+}
+
+/// The progress over the items of a step evaluated on the worker
+/// threads: a line every 32 items and at the last one.
+fn step_done(progress: &crate::progress::Progress, done: &AtomicUsize, total: usize, detail: &str) {
+    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+    if crate::progress::enabled() && (d % 32 == 0 || d == total) {
+        progress.step(d, detail);
+    }
+}
+
+/// `one(i, slot, cache)` for every item `i` of `slots`, its
+/// contribution stored through `slot`, on `threads` worker threads (the
+/// calling thread among them; one: no thread is started): the items in
+/// contiguous ranges, one per thread. The calling thread works on the
+/// first range with the weights `cache` of the caller, every other
+/// thread with integration weights of its own (they are a function of
+/// the kind and the length of a block, so they are the same). Whatever
+/// a thread computes, the calling thread gets back: the panic of a
+/// worker is raised again here.
+fn on_threads<T: Send>(
+    slots: &mut [T],
+    threads: usize,
+    cache: &mut WeightCache,
+    one: impl Fn(usize, &mut T, &mut WeightCache) + Sync,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let threads = threads.max(1).min(slots.len());
+    let chunk = slots.len().div_ceil(threads);
+    let (h, dtau) = cache.steps();
+    let mut ranges = slots.chunks_mut(chunk);
+    let mut first = 0usize;
+    if let Some(head) = ranges.next() {
+        for (i, slot) in head.iter_mut().enumerate() {
+            one(first + i, slot, cache);
+        }
+        first += head.len();
+    }
+    let rest: Vec<(usize, &mut [T])> = ranges
+        .map(|range| {
+            let here = first;
+            first += range.len();
+            (here, range)
+        })
+        .collect();
+    // the workers share the item computation by reference
+    let one = &one;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = rest
+            .into_iter()
+            .map(|(here, range)| {
+                scope.spawn(move || {
+                    let mut cache = WeightCache::new(h, dtau);
+                    for (i, slot) in (here..).zip(range.iter_mut()) {
+                        one(i, slot, &mut cache);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    });
+}
+
 /// The self-energy of the skeletons at the real-time step `tstp`,
 /// added to `pp_sigma` (fresh rows are the caller's business: the
 /// entries accumulate): the greater, lesser and left-mixing component
@@ -2832,7 +3333,10 @@ impl<'a> SigmaSkeleton<'a> {
 /// once per two-point function and step, to the relative tolerance
 /// `tol_rel`, at most `max_rank` terms. With `NQIST_PROGRESS` set
 /// ([`crate::progress`]), a line once the kernels are fitted and one
-/// every 32 skeletons.
+/// every 32 skeletons. The skeletons are evaluated on the worker
+/// threads of the process ([`take_threads`]): the calling thread adds
+/// their contributions to the entries one skeleton after the other, in
+/// the order of the skeletons, so the sum is that of a single thread.
 ///
 /// Panics when the imaginary-time grid does not resolve a Matsubara
 /// component at `tol_rel` ([`Tables::coarse`]): the start-up rows of
@@ -2883,6 +3387,11 @@ pub(crate) fn add_sigma_tstp_chain(
 /// call with all the skeletons. The caller checks [`Tables::coarse`]
 /// itself: nothing is refused here. The lesser and the left-mixing
 /// entries are taken as columns ([`entry_column`]).
+///
+/// The skeletons are evaluated on the worker threads of the process
+/// ([`take_threads`]) and their contributions are added to the entries
+/// one skeleton after the other, in the order of `sks`: the sum is that
+/// of a single thread, to the number.
 pub(crate) fn add_skeletons(
     tstp: i64,
     sks: &[SigmaSkeleton],
@@ -2891,86 +3400,152 @@ pub(crate) fn add_skeletons(
     cache: &mut WeightCache,
     pp_sigma: &mut [PseudoGreen],
 ) {
+    let threads = take_threads(thread_budget());
+    add_skeletons_on(tstp, sks, tables, integ, cache, pp_sigma, threads.0);
+}
+
+/// [`add_skeletons`] on `threads` worker threads, the calling thread
+/// among them (one: no thread is started).
+pub(crate) fn add_skeletons_on(
+    tstp: i64,
+    sks: &[SigmaSkeleton],
+    tables: &mut Tables,
+    integ: &Integrator,
+    cache: &mut WeightCache,
+    pp_sigma: &mut [PseudoGreen],
+    threads: usize,
+) {
     let Some(first) = pp_sigma.first() else {
         return;
     };
     let ntau = first.ntau as i64;
-    // the progress over the skeletons of the call
+    // the kernels of every skeleton, fitted in the order of the skeletons
+    let kernels: Vec<Kernels> = sks.iter().map(|sk| tables.kernels(&sk.chain)).collect();
+    // the contribution of every skeleton
+    let mut steps: Vec<Option<SkeletonStep>> = (0..sks.len()).map(|_| None).collect();
     let progress = crate::progress::Progress::new("chain", sks.len());
-    let mut done = 0usize;
-    for sk in sks {
-        let ks = tables.kernels(&sk.chain);
+    let done = AtomicUsize::new(0);
+    on_threads(&mut steps, threads, cache, |i, step, cache| {
+        let sk = &sks[i];
+        *step = Some(skeleton_step(tstp, ntau, sk, &kernels[i], cache, integ));
+        if crate::progress::enabled() {
+            step_done(
+                &progress,
+                &done,
+                sks.len(),
+                &format!("order {} self-energy, step {tstp}", sk.chain.order),
+            );
+        }
+    });
+    // the entries take the contributions skeleton by skeleton
+    for (sk, step) in sks.iter().zip(&steps) {
+        let step = step
+            .as_ref()
+            .expect("the contribution of every skeleton is evaluated");
         let out = &mut pp_sigma[sk.out];
         // the states of the output sector
-        let d = sk.chain.out_dim();
+        let d = step.d;
         assert_eq!(
             out.size1 * out.size2,
             d * d,
             "the self-energy of the skeleton is not a block on the states of its output sector"
         );
-        let mut acc = vec![Complex::ZERO; d * d];
         for j in 0..=tstp {
-            // the greater component at `(tstp, j)`
-            acc.fill(Complex::ZERO);
-            for c in entry_blocks(&sk.chain, &ks, "ret", tstp, j, ntau, sk.xi, cache, integ) {
+            let blk = out.ret.raw_block_at_mut(tstp, j);
+            for e in 0..d * d {
+                blk[e] += step.ret[j as usize * d * d + e];
+            }
+        }
+        for j in 0..=tstp {
+            let blk = out.less.raw_block_at_mut(j, tstp);
+            for e in 0..d * d {
+                blk[e] += step.les[j as usize * d * d + e];
+            }
+        }
+        for mm in 0..=ntau {
+            let blk = out.lmix.raw_block_at_mut(tstp, mm);
+            for e in 0..d * d {
+                blk[e] += step.lmix[mm as usize * d * d + e];
+            }
+        }
+    }
+}
+
+/// What one skeleton adds to the entries of a step: its greater, lesser
+/// and left-mixing component as the blocks `d x d` on the states of the
+/// output sector, that of the entry `j` at `j * d * d`.
+struct SkeletonStep {
+    d: usize,
+    ret: Vec<Complex>,
+    les: Vec<Complex>,
+    lmix: Vec<Complex>,
+}
+
+/// The contribution of the skeleton `sk` through the kernels `ks` to
+/// the entries of the step `tstp` ([`add_skeletons_on`]).
+fn skeleton_step(
+    tstp: i64,
+    ntau: i64,
+    sk: &SigmaSkeleton,
+    ks: &Kernels,
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> SkeletonStep {
+    // the states of the output sector
+    let d = sk.chain.out_dim();
+    let mut acc = vec![Complex::ZERO; d * d];
+    let mut step = SkeletonStep {
+        d,
+        ret: Vec::with_capacity((tstp + 1) as usize * d * d),
+        les: Vec::with_capacity((tstp + 1) as usize * d * d),
+        lmix: Vec::with_capacity((ntau + 1) as usize * d * d),
+    };
+    for j in 0..=tstp {
+        // the greater component at `(tstp, j)`
+        acc.fill(Complex::ZERO);
+        for c in entry_blocks(&sk.chain, ks, "ret", tstp, j, ntau, sk.xi, cache, integ) {
+            for e in 0..d * d {
+                acc[e] += c.value[e];
+            }
+        }
+        step.ret.extend_from_slice(&acc);
+    }
+    // the lesser component at `(j, tstp)`: a column, the cuts of
+    // the entries `j = 0..=tstp` evaluated once
+    let column = entry_column(&sk.chain, ks, "les", tstp, ntau, sk.xi, cache, integ);
+    for j in 0..=tstp {
+        acc.fill(Complex::ZERO);
+        for c in &column {
+            for e in 0..d * d {
+                acc[e] += c.values[j as usize][e];
+            }
+        }
+        step.les.extend_from_slice(&acc);
+    }
+    // the left-mixing component at `(tstp, mm)`, the entries
+    // `j = ntau - mm`: those before `first` one by one, the others
+    // a column
+    let first = column_start(integ.k as usize, ntau as usize);
+    let column = entry_column(&sk.chain, ks, "lmix", tstp, ntau, sk.xi, cache, integ);
+    for mm in 0..=ntau {
+        let j = ntau - mm;
+        acc.fill(Complex::ZERO);
+        if (j as usize) < first {
+            for c in entry_blocks(&sk.chain, ks, "lmix", tstp, j, ntau, sk.xi, cache, integ) {
                 for e in 0..d * d {
                     acc[e] += c.value[e];
                 }
             }
-            let blk = out.ret.raw_block_at_mut(tstp, j);
-            for e in 0..d * d {
-                blk[e] += acc[e];
-            }
-        }
-        // the lesser component at `(j, tstp)`: a column, the cuts of
-        // the entries `j = 0..=tstp` evaluated once
-        let column = entry_column(&sk.chain, &ks, "les", tstp, ntau, sk.xi, cache, integ);
-        for j in 0..=tstp {
-            acc.fill(Complex::ZERO);
+        } else {
             for c in &column {
                 for e in 0..d * d {
                     acc[e] += c.values[j as usize][e];
                 }
             }
-            let blk = out.less.raw_block_at_mut(j, tstp);
-            for e in 0..d * d {
-                blk[e] += acc[e];
-            }
         }
-        // the left-mixing component at `(tstp, mm)`, the entries
-        // `j = ntau - mm`: those before `first` one by one, the others
-        // a column
-        let first = column_start(integ.k as usize, ntau as usize);
-        let column = entry_column(&sk.chain, &ks, "lmix", tstp, ntau, sk.xi, cache, integ);
-        for mm in 0..=ntau {
-            let j = ntau - mm;
-            acc.fill(Complex::ZERO);
-            if (j as usize) < first {
-                for c in entry_blocks(&sk.chain, &ks, "lmix", tstp, j, ntau, sk.xi, cache, integ) {
-                    for e in 0..d * d {
-                        acc[e] += c.value[e];
-                    }
-                }
-            } else {
-                for c in &column {
-                    for e in 0..d * d {
-                        acc[e] += c.values[j as usize][e];
-                    }
-                }
-            }
-            let blk = out.lmix.raw_block_at_mut(tstp, mm);
-            for e in 0..d * d {
-                blk[e] += acc[e];
-            }
-        }
-        done += 1;
-        if crate::progress::enabled() && (done % 32 == 0 || done == sks.len()) {
-            progress.step(
-                done,
-                &format!("order {} self-energy, step {tstp}", sk.chain.order),
-            );
-        }
+        step.lmix.extend_from_slice(&acc);
     }
+    step
 }
 
 /// A Green's function loop of any order with the Green's function
@@ -3014,7 +3589,10 @@ impl<'a> GreenLoop<'a> {
 /// `max_rank` terms, as in [`add_sigma_tstp_chain`] (a block pair that
 /// two of the three components share is fitted once, see [`Fits`]).
 /// With `NQIST_PROGRESS` set, a line once the kernels are fitted and
-/// one every 32 loops.
+/// one every 32 loops. The loops are evaluated on the worker threads
+/// of the process ([`take_threads`]) and their contributions are added
+/// to the entries one loop after the other, in the order of `loops`:
+/// the sum is that of a single thread, to the number.
 ///
 /// Panics when the imaginary-time grid does not resolve a Matsubara
 /// component at `tol_rel` ([`Tables::coarse`]), as
@@ -3030,6 +3608,27 @@ pub(crate) fn add_green_tstp_chain(
     tol_rel: f64,
     max_rank: usize,
     out: &mut [GreenTimeStep],
+) {
+    let threads = take_threads(thread_budget());
+    add_green_tstp_chain_on(
+        tstp, loops, beta, kt, integ, cache, tol_rel, max_rank, out, threads.0,
+    );
+}
+
+/// [`add_green_tstp_chain`] on `threads` worker threads, the calling
+/// thread among them (one: no thread is started).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_green_tstp_chain_on(
+    tstp: i64,
+    loops: &[GreenLoop],
+    beta: f64,
+    kt: i64,
+    integ: &Integrator,
+    cache: &mut WeightCache,
+    tol_rel: f64,
+    max_rank: usize,
+    out: &mut [GreenTimeStep],
+    threads: usize,
 ) {
     let Some(first) = out.first() else {
         return;
@@ -3065,38 +3664,116 @@ pub(crate) fn add_green_tstp_chain(
         coarse == 0,
         "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {coarse} of them within a hundredfold the tolerance {tol_rel:.1e} by a well-determined fit (their pole forms are interpolated factor by factor on the fine sub-grid of the short imaginary intervals, which an ill-determined fit with poles of huge factors would spoil); raise `ntau` or loosen `rt_twotime_tol`"
     );
-    // the progress over the loops
+    // the kernels of every loop, of the three components, taken in the
+    // order of the loops
+    let kernels: Vec<(Kernels, Kernels, Kernels)> = loops
+        .iter()
+        .map(|l| {
+            (
+                greater.kernels(&l.chain),
+                lesser.kernels(&l.chain),
+                mixed.kernels(&l.chain),
+            )
+        })
+        .collect();
+    // the contribution of every loop
+    let mut steps: Vec<Option<LoopStep>> = (0..loops.len()).map(|_| None).collect();
     let progress = crate::progress::Progress::new("chain", loops.len());
-    let mut done = 0usize;
-    for l in loops {
-        let g = &mut out[l.vertex];
-        let mut entry = |tables: &mut Tables, which: &str, j: i64| -> Complex {
-            let ks = tables.kernels(&l.chain);
-            green_entry_cuts(&l.chain, l.pin, &ks, which, tstp, j, ntau, cache, integ)
-                .into_iter()
-                .map(|(_, v)| v)
-                .sum()
-        };
-        for j in 0..=tstp {
-            let hi = entry(&mut greater, "gtr", j);
-            let lo = entry(&mut lesser, "les", j);
-            g.ret.raw_block_at_mut(tstp, j)[0] += hi + lo.conj();
-            g.less.raw_block_at_mut(j, tstp)[0] += lo;
-        }
-        for m in 0..=ntau {
-            let mix = entry(&mut mixed, "lmix", m);
-            g.lmix.raw_block_at_mut(0, ntau - m)[0] += mix.conj();
-        }
-        done += 1;
-        if crate::progress::enabled() && (done % 32 == 0 || done == loops.len()) {
+    let done = AtomicUsize::new(0);
+    on_threads(&mut steps, threads, cache, |i, step, cache| {
+        let l = &loops[i];
+        *step = Some(loop_step(tstp, ntau, l, &kernels[i], cache, integ));
+        if crate::progress::enabled() {
             // the order of the chain of a loop is that of its diagram
             // minus one
-            progress.step(
-                done,
+            step_done(
+                &progress,
+                &done,
+                loops.len(),
                 &format!("order {} loops, step {tstp}", l.chain.order + 1),
             );
         }
+    });
+    // the entries take the contributions loop by loop
+    for (l, step) in loops.iter().zip(&steps) {
+        let step = step
+            .as_ref()
+            .expect("the contribution of every loop is evaluated");
+        let g = &mut out[l.vertex];
+        for j in 0..=tstp {
+            g.ret.raw_block_at_mut(tstp, j)[0] += step.ret[j as usize];
+            g.less.raw_block_at_mut(j, tstp)[0] += step.les[j as usize];
+        }
+        for m in 0..=ntau {
+            g.lmix.raw_block_at_mut(0, ntau - m)[0] += step.lmix[m as usize];
+        }
     }
+}
+
+/// What one loop adds to the time step of its vertex, stored the way
+/// the kernels of `green.rs` store a Green's function: the greater and
+/// the lesser component at `(tstp, j)` (`ret = gtr + conj(les)`) and
+/// the left-mixing one conjugated at `ntau - m`.
+struct LoopStep {
+    ret: Vec<Complex>,
+    les: Vec<Complex>,
+    lmix: Vec<Complex>,
+}
+
+/// The contribution of the loop `l` through the kernels of its three
+/// components (`gtr`, `les`, `lmix`) to the entries of the step `tstp`
+/// ([`add_green_tstp_chain_on`]).
+fn loop_step(
+    tstp: i64,
+    ntau: i64,
+    l: &GreenLoop,
+    ks: &(Kernels, Kernels, Kernels),
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> LoopStep {
+    // the lesser and the left-mixing entries through the columns of the
+    // loop ([`green_entry_column`]) wherever there is one
+    let mut columns = |ks: &Kernels, which: &str| -> Option<Vec<Vec<(Vec<usize>, Complex)>>> {
+        green_entry_column(&l.chain, l.pin, ks, which, tstp, ntau, cache, integ)
+    };
+    let (les, mixed) = (columns(&ks.1, "les"), columns(&ks.2, "lmix"));
+    let mut entry = |ks: &Kernels, which: &str, j: i64| -> Complex {
+        green_entry_cuts(&l.chain, l.pin, ks, which, tstp, j, ntau, cache, integ)
+            .into_iter()
+            .map(|(_, v)| v)
+            .sum()
+    };
+    // the cuts of an entry of a column, summed in their order
+    let of = |column: &Option<Vec<Vec<(Vec<usize>, Complex)>>>, j: i64| -> Complex {
+        match column {
+            Some(c) => c[j as usize].iter().map(|(_, v)| *v).sum(),
+            None => Complex::ZERO,
+        }
+    };
+    let mut step = LoopStep {
+        ret: Vec::with_capacity((tstp + 1) as usize),
+        les: Vec::with_capacity((tstp + 1) as usize),
+        lmix: Vec::with_capacity((ntau + 1) as usize),
+    };
+    for j in 0..=tstp {
+        let hi = entry(&ks.0, "gtr", j);
+        let lo = if les.is_some() {
+            of(&les, j)
+        } else {
+            entry(&ks.1, "les", j)
+        };
+        step.ret.push(hi + lo.conj());
+        step.les.push(lo);
+    }
+    for m in 0..=ntau {
+        let mix = if mixed.is_some() {
+            of(&mixed, m)
+        } else {
+            entry(&ks.2, "lmix", m)
+        };
+        step.lmix.push(mix.conj());
+    }
+    step
 }
 
 #[cfg(test)]

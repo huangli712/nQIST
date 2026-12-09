@@ -2231,10 +2231,13 @@ busier then, and only the ratios of a column compare.
 
 The fourth change: the three Tables of the loops (greater, lesser,
 left-mixing) fitted the same two-time function once per component. A
-block pair is now fitted once per two-time function and step
-(`chain::PairKey`, `chain::Fits`). Timed the same way, before and
-after it (2026-12-09 12:48, a quiet machine before every pair, the
-outputs identical):
+block pair is fitted once per two-time function and step
+(`chain::PairKey`, `chain::Fits`); the first version of that cache
+kept a copy per table, so that only the pairs repeated inside one arc
+were fitted once, and the three components came to share it with the
+fifth change (the completion of the fourth change is at the end).
+Timed the same way, before and after it (2026-12-09 12:48, a quiet
+machine before every pair, the outputs identical):
 
 | gate | shared kernel fits |
 |---|---|
@@ -2261,5 +2264,79 @@ The remaining cost is the dynamic programme itself on the self-energy
 side (74-76% of the two-band order 3 on the 4 x 48 grid) and, on the
 loop side, the block pairs that still differ between the components.
 The two-band order 3 through the solver runs and passes its ED twin,
-but is slow: about 31 s per self-energy update and 22 s per Green's
-function evaluation on the 4 x 48 grid, 35 minutes for the twin.
+but is slow: on the 4 x 48 grid one self-energy update took 17.4 s and
+one Green's function evaluation 27.1 s before the fifth change (measured
+back to back with it), 8.0 s and 8.5 s after it; 35 minutes for the twin
+before the fifth change.
+
+The fifth change: worker threads. The skeletons of a self-energy and
+the loops of a Green's function do not depend on each other; the
+evaluator hands them out in consecutive chunks to the worker threads
+(`chain::on_threads`), and the calling thread adds the contributions
+skeleton by skeleton in the former order, so that the sum is that of a
+single thread. The budget is min(6, the available threads) unless
+`NQIST_THREADS` says otherwise (0 or 1: sequential), and it bounds the
+worker threads of the whole process at every moment. Timed back to
+back with six threads (2026-12-09 17:31-18:57, two rounds, a quiet
+machine before every pair, the pairs that ended beside a foreign
+process left out):
+
+| gate | worker threads |
+|---|---|
+| two-band order-3 G wiring gate (4 x 48, one step) | 51 -> 17 s (`get_spgf` 27.1 -> 8.5 s) |
+| two-band order-3 Sigma wiring gate (4 x 48, one step) | 37 -> 16 s (the order-3 `update_sigma` 17.4 -> 8.0 s) |
+| two-band G every step | 52 -> 36 s |
+| order-3 single-band twin (24 DMFT steps) | 25 -> 15 s |
+| two-band Sigma every step | 72 -> 72 s (the reference kernels dominate) |
+| control: the order-3 Sigma against the reference recursion | 159 -> 159 s (its chain side 0.23 -> 0.13 s) |
+
+The outputs of the 25 pairs are identical line by line, the key lines
+of the twin too; the default layer of the whole library passed 238
+tests, failed none, 34 ignored (four tests more: one and four worker
+threads block by block). Sampled from /proc, the same gate ran with at
+most 2 threads before the change and 7 after it. The gates the chain
+dominates take 1.4 to 3 times less, not six; the reasons were not
+measured separately (the sequential parts, the skeletons of unequal
+cost). After the fifth change the remaining cost is the dynamic
+programme itself on the self-energy side (the threads share it out) and,
+on the loop side, the entry by entry evaluation of the loops (every
+output point builds its arc and runs every cut; the lesser and the
+left-mixing entries of a self-energy have been columns since the third
+change).
+
+The completion of the fourth change (2026-12-09 19:05: `Fits` is one
+shared map, a clone is the same map). Measured back to back with six
+threads on a busy machine (19:43-20:10), by the sums of the "kernels
+are fitted" lines of the logs: the two-band G gate 10.1 -> 4.4 s over
+17 calls, the single-band fine-grid G gate 2.2 -> 0.0 s over 25 calls,
+the order-3 single-band twin 1.2 -> 0.6 s over 122 calls. The outputs
+of the 23 pairs are identical line by line, those of the order-3 and
+order-4 gates against the first round too; the default layer of the
+whole library passed 238 tests, failed none, 34 ignored.
+
+The sixth change: the column mode of the loops. A Green's function
+loop of the diagram order m has 2m propagators, m - 1 bath lines
+alternating with them and its pinned vertex inside the chain (the
+order 3: the pin 2, 3 or 4 of 6 propagators). The stretch of a cut
+before the pin does not depend on the output entry, but a bath line
+across the pin has its kernel on the blocks of both of its ends, so
+the column is taken per cut: every cut reaches its pin once on the
+arc of the longest entry (`chain::green_entry_column`,
+`Cut::land_column`) and each entry reads the level of the pin at its
+own pin; the second stretch runs on the arc of the entry. The lesser
+and the left-mixing components only (the cost of gtr lies behind the
+pin). By subset, before it (one thread, the two-band order-3 G wiring
+gate on the 4 x 48 grid): 24.5-27.8 s in all, gtr 3.1, les 3.3, lmix
+16.9; the cuts with the pin in the middle 21.0 s, with the pin at an
+end 1.8 s. Timed back to back on a busy machine (2026-12-09
+20:50-21:20, other sessions kept the CPUs busy for hours: indicative
+only): get_spgf at the order 3 on one thread 21.6 -> 11.6 s, the
+direct call 22.6 -> 10.6 s, with six worker threads 8.5 -> 5.9 s. The
+outputs of the 23 pairs are identical line by line, the key lines of
+the twin, the order-3 and order-4 gates against the first round and
+the four tests of the threads too; two new tests compare the column
+with the entries cut by cut (3096 and 7056 cuts, bitwise); the
+default layer of the whole library passed 240 tests, failed none, 34
+ignored. What remains is the dynamic programme itself on the
+self-energy side and, on the loop side, the entry by entry second
+stretch behind the pin (linear in the output point) and gtr.
