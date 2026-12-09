@@ -2092,19 +2092,39 @@ mod tests {
         solver.update_sigma(MATSUBARA, &pp_ints);
     }
 
-    /// Real-time steps of `Solver::Xca` at orders >= 3 are refused: the
-    /// equilibrium step of that order works, the real-time kernels
-    /// reach order 2.
+    /// Real-time steps need `nt >= kt`: the start window covers the
+    /// steps `0..=kt`. The equilibrium-only fixtures of this module
+    /// (`nt = 4`, `kt = 5`) take no real-time step; asking for one is
+    /// refused with a message, not with an index panic of the library.
     #[test]
-    #[should_panic(expected = "the real-time self-energy is available up to order 2 (got 3)")]
-    fn solver_xca_refuses_real_time_steps_at_orders_ge_3() {
+    #[should_panic(expected = "real-time steps need nt >= kt")]
+    fn solver_refuses_real_time_steps_on_a_contour_shorter_than_the_start_window() {
         let (nt, ntau, beta, h, kt) = (4, 128, 5.0, 0.02, 5);
         let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);
         let mut solver =
-            ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 3, hs, ham);
+            ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 1, hs, ham);
         solver.solve_atomic();
         let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
-        solver.pp_step(MATSUBARA, &pp_ints).unwrap();
+        solver.set_t0();
+        solver.pp_step(0, &pp_ints);
+    }
+
+    /// Real-time steps of `Solver::Xca` at the orders >= 3 refuse a
+    /// boson bath: the chain evaluator takes fermion lines only (the
+    /// two-time kernels of the orders 1 and 2 read the boson lines as
+    /// stored). The grid takes real-time steps (`nt >= kt`), so the
+    /// refusal is the order gate and nothing else.
+    #[test]
+    #[should_panic(expected = "does not take a boson bath")]
+    fn solver_xca_refuses_a_boson_bath_in_real_time_at_orders_ge_3() {
+        let (nt, ntau, beta, h, kt) = (8, 128, 5.0, 0.02, 5);
+        let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);
+        let bath = holstein_bath(&hs, nt, ntau, h, beta, 0.7, 0.5);
+        let mut solver =
+            ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 3, hs, ham);
+        solver.set_boson_bath(Some(bath));
+        solver.solve_atomic();
+        let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
         solver.set_t0();
         solver.pp_step(0, &pp_ints);
     }

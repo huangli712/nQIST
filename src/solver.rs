@@ -217,8 +217,12 @@ pub struct ImpuritySolver {
     /// Hamiltonian blocks `H_s(tstp)` per sector (blueprint
     /// `H` = list of `cntr::function`).
     pub h_func: Vec<TimeFunction>,
-    /// Optional static boson bath (Holstein/Hirsch vertex); it feeds
-    /// the NCA, OCA, and XCA channels at every order.
+    /// Optional static boson bath (Holstein/Hirsch vertex): it feeds
+    /// the NCA and OCA diagrams of `Solver::Ppsc`, the XCA diagrams in
+    /// equilibrium up to the order 2 (the engine refuses the bath from
+    /// the order 3 on), and under `Solver::Xca` in real time the
+    /// two-time kernels of the orders 1 and 2 (the chain evaluator of
+    /// the orders >= 3 takes fermion lines only).
     pub boson: Option<crate::nca::BosonBath>,
     /// Density matrix per time step (`rho[tstp + 1][sector]`).
     pub rho: Vec<Vec<DenseMat>>,
@@ -523,8 +527,9 @@ impl ImpuritySolver {
     /// twice, so reproducing it requires `g = sqrt(2) g_ppsc`.
     pub fn set_boson_bath(&mut self, bath: Option<crate::nca::BosonBath>) {
         // The real-time order gate lives in `update_sigma`
-        // (`set_sigma_tstp_xca`); the equilibrium Matsubara path
-        // carries boson channels at every order.
+        // (`set_sigma_tstp_xca`: refused from the order 3 on); the
+        // equilibrium engine takes the boson lines up to the order 2
+        // (`Engine::solve` refuses the bath from the order 3 on).
         self.boson = bath.map(|mut b| {
             crate::boson::scale_boson_propagator(&mut b.d0, 0.5);
             crate::boson::scale_boson_propagator(&mut b.d0_cc, 0.5);
@@ -823,6 +828,22 @@ impl ImpuritySolver {
         }
     }
 
+    /// Real-time steps need `nt >= kt`: the start window solves the
+    /// steps `0..=kt` on the contour, and the real-time kernels of
+    /// `Solver::Xca` read the bath on the window `0..=max(tstp, kt)`,
+    /// so a contour with fewer time points than the integration order
+    /// lacks the rows they need (an equilibrium-only run may use any
+    /// `nt`; the native kernels of `Solver::Ppsc` read the rows up to
+    /// `tstp` only).
+    fn check_real_time_grid(&self) {
+        assert!(
+            self.nt as i64 >= self.kt as i64,
+            "real-time steps need nt >= kt (the start window covers 0..=kt): nt = {}, kt = {}",
+            self.nt,
+            self.kt
+        );
+    }
+
     /// Refresh the pseudo-particle self-energies at `tstp` (blueprint
     /// `update_sigma`): Matsubara axis or real-time kernels, dispatched
     /// on `tstp`; the real-time kernels are the NCA/OCA ones under
@@ -855,6 +876,7 @@ impl ImpuritySolver {
             }
         } else {
             if matches!(self.solver, Solver::Xca) {
+                self.check_real_time_grid();
                 self.set_sigma_tstp_xca(tstp, pp_ints);
                 return;
             }
@@ -1024,6 +1046,7 @@ impl ImpuritySolver {
             self.beta,
         );
         if matches!(self.solver, Solver::Xca) {
+            self.check_real_time_grid();
             return self.get_spgf_xca(&contour, verts, tstp, pp_ints);
         }
         let mut out = nca::gf_tstp(&contour, tstp, &self.hs, &self.pp_g, verts);
@@ -1210,6 +1233,9 @@ impl ImpuritySolver {
         let _timed = crate::progress::Timed::new("solver", format!("pp_step(tstp={tstp})"));
         if tstp == MATSUBARA && self.solver == Solver::Xca {
             return Some(self.xca_matsubara(pp_ints));
+        }
+        if tstp != MATSUBARA {
+            self.check_real_time_grid();
         }
         let (n1, n2) = if tstp <= self.kt as i64 && tstp >= 0 {
             (0, self.kt as i64)
