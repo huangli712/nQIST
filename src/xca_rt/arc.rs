@@ -39,6 +39,7 @@
 //           (`chain.rs`).
 
 use kadanoffbaym::complex::Complex;
+use kadanoffbaym::linalg::DenseMat;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -169,10 +170,38 @@ pub(crate) fn arc_of(which: &str, n: i64, j: i64, ntau: i64) -> Arc {
         _ => unreachable!("unknown component"),
     }
 }
+/// The stored component a contour-ordered read takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comp {
+    /// The greater component, the two points on one branch.
+    Gtr,
+    /// The left-mixing component (`X^lceil`).
+    Vt,
+    /// The lesser component, across the cut of the contour.
+    Les,
+    /// The right-mixing component (`X^rangle`).
+    Tv,
+}
+
+/// The component of the read `X(b, a)` on the arcs of the self-energy
+/// ([`read_pt`]); `None` for two imaginary points, which read the
+/// Matsubara table.
+#[inline]
+fn pt_comp(a: Pt, b: Pt) -> Option<Comp> {
+    match (a.seg, b.seg) {
+        (Seg::R, Seg::R) | (Seg::L, Seg::L) => Some(Comp::Gtr),
+        (Seg::L, Seg::I) => Some(Comp::Vt),
+        (Seg::L, Seg::R) => Some(Comp::Les),
+        (Seg::I, Seg::I) => None,
+        (Seg::I, Seg::R) => Some(Comp::Tv),
+        _ => unreachable!("the chain follows the contour order"),
+    }
+}
 
 /// The contour-ordered function `X(b, a)` of one propagator or bath
 /// line at two grid points, from its stored components (`mat` is its
 /// Matsubara table).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_pt<G>(
     g: &G,
@@ -184,13 +213,110 @@ pub(crate) fn read_pt<G>(
     f_les: fn(&G, i64, i64) -> Complex,
     f_tv: fn(&G, i64, i64) -> Complex,
 ) -> Complex {
+    let real = |c: Comp| match c {
+        Comp::Gtr => f_gtr(g, b.x, a.x),
+        Comp::Vt => f_vt(g, b.x, a.x),
+        Comp::Les => f_les(g, b.x, a.x),
+        Comp::Tv => f_tv(g, b.x, a.x),
+    };
+    match pt_comp(a, b) {
+        Some(c) => real(c),
+        None => Complex::I * mat[(b.x - a.x) as usize],
+    }
+}
+
+/// A component of a two-point function in blocks: the element
+/// `(mu, nu)` of its block, its arguments those of the scalar
+/// accessors.
+pub(crate) type ElFn<G> = fn(&G, i64, i64, usize, usize) -> Complex;
+
+/// [`read_pt`] for a two-point function whose blocks hold `d` states
+/// on a side (a propagator of sectors of several states; `mat` its
+/// Matsubara table, `ntau + 1` blocks `d x d`): the element `(mu, nu)`
+/// of the block. With `d = 1` and `mu = nu = 0` it is [`read_pt`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_pt_el<G>(
+    g: &G,
+    mat: &[Complex],
+    d: usize,
+    a: Pt,
+    b: Pt,
+    f_gtr: ElFn<G>,
+    f_vt: ElFn<G>,
+    f_les: ElFn<G>,
+    f_tv: ElFn<G>,
+    mu: usize,
+    nu: usize,
+) -> Complex {
+    let real = |c: Comp| match c {
+        Comp::Gtr => f_gtr(g, b.x, a.x, mu, nu),
+        Comp::Vt => f_vt(g, b.x, a.x, mu, nu),
+        Comp::Les => f_les(g, b.x, a.x, mu, nu),
+        Comp::Tv => f_tv(g, b.x, a.x, mu, nu),
+    };
+    match pt_comp(a, b) {
+        Some(c) => real(c),
+        None => Complex::I * mat[((b.x - a.x) as usize) * d * d + mu * d + nu],
+    }
+}
+
+/// The component of the read `X(b, a)` on the arc of a loop
+/// ([`read_loop_pt`]).
+enum LoopComp {
+    /// A real-axis component.
+    Real(Comp),
+    /// The Matsubara table at the distance of `b` from `a` around the
+    /// Matsubara circle: behind the wrap (`true`) or in front of it.
+    Matsubara { around: bool },
+}
+
+/// Whether the blocks from `ba` to `bb` along the chain, through the
+/// cut of the arc, all lie on the real axis: the two share one stretch
+/// of it then. Of two real blocks the read of a loop ([`loop_comp`])
+/// depends on nothing but the two points and this.
+pub(crate) fn same_stretch(arc: &Arc, ba: usize, bb: usize) -> bool {
+    let nseg = arc.seg_start.len();
+    let mut b = ba;
+    loop {
+        if arc.pts[arc.seg_start[b]].seg != Seg::R {
+            return false;
+        }
+        if b == bb {
+            return true;
+        }
+        b = (b + 1) % nseg;
+    }
+}
+
+/// The component of the read `X(b, a)` between two grid points of the
+/// arc of a loop, `a` in the block `ba` and `b` in the block `bb`.
+fn loop_comp(arc: &Arc, ba: usize, a: Pt, bb: usize, b: Pt) -> LoopComp {
     match (a.seg, b.seg) {
-        (Seg::R, Seg::R) | (Seg::L, Seg::L) => f_gtr(g, b.x, a.x),
-        (Seg::L, Seg::I) => f_vt(g, b.x, a.x),
-        (Seg::L, Seg::R) => f_les(g, b.x, a.x),
-        (Seg::I, Seg::I) => Complex::I * mat[(b.x - a.x) as usize],
-        (Seg::I, Seg::R) => f_tv(g, b.x, a.x),
-        _ => unreachable!("the chain follows the contour order"),
+        (Seg::L, Seg::L) | (Seg::R, Seg::L) => LoopComp::Real(Comp::Gtr),
+        // on one stretch of the real axis the pair takes the greater
+        // component also when the start-up stencil of a block puts
+        // `b` before `a`: the function is continued there, as the
+        // fitted kernels of the chain evaluator and the reads of the
+        // self-energy are
+        (Seg::R, Seg::R) => LoopComp::Real(if same_stretch(arc, ba, bb) {
+            Comp::Gtr
+        } else {
+            Comp::Les
+        }),
+        (Seg::L, Seg::R) => LoopComp::Real(Comp::Les),
+        (Seg::L, Seg::I) | (Seg::R, Seg::I) => LoopComp::Real(Comp::Vt),
+        (Seg::I, Seg::L) | (Seg::I, Seg::R) => LoopComp::Real(Comp::Tv),
+        (Seg::I, Seg::I) => {
+            // the distance of `b` from `a` around the Matsubara circle:
+            // `b` lies behind `a` when the start-up stencil of a block
+            // extends past the block of `b`, and a line that runs back
+            // across the cut of a loop reads through `beta`, at a common
+            // point too
+            let d = b.x - a.x;
+            LoopComp::Matsubara {
+                around: if ba == bb { d < 0 } else { ba > bb },
+            }
+        }
     }
 }
 
@@ -209,6 +335,7 @@ pub(crate) fn read_pt<G>(
 /// behind the wrap comes first, and the pair is read on the Matsubara
 /// table at the distance complement to `beta`. The reads are those of
 /// [`read_pt`] otherwise.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_loop_pt<G>(
     g: &G,
@@ -225,46 +352,64 @@ pub(crate) fn read_loop_pt<G>(
     f_les: fn(&G, i64, i64) -> Complex,
     f_tv: fn(&G, i64, i64) -> Complex,
 ) -> Complex {
-    // whether the blocks from `ba` to `bb` along the chain, through the
-    // cut of the arc, all lie on the real axis: `a` and `b` share one
-    // stretch of it then
-    let same_stretch = |ba: usize, bb: usize| {
-        let nseg = arc.seg_start.len();
-        let mut b = ba;
-        loop {
-            if arc.pts[arc.seg_start[b]].seg != Seg::R {
-                return false;
-            }
-            if b == bb {
-                return true;
-            }
-            b = (b + 1) % nseg;
-        }
+    let real = |c: Comp| match c {
+        Comp::Gtr => f_gtr(g, b.x, a.x),
+        Comp::Vt => f_vt(g, b.x, a.x),
+        Comp::Les => f_les(g, b.x, a.x),
+        Comp::Tv => f_tv(g, b.x, a.x),
     };
-    let real = |f: fn(&G, i64, i64) -> Complex| f(g, b.x, a.x);
-    match (a.seg, b.seg) {
-        (Seg::L, Seg::L) | (Seg::R, Seg::L) => real(f_gtr),
-        // on one stretch of the real axis the pair takes the greater
-        // component also when the start-up stencil of a block puts
-        // `b` before `a`: the function is continued there, as the
-        // fitted kernels of the chain evaluator and the reads of the
-        // self-energy are
-        (Seg::R, Seg::R) => real(if same_stretch(ba, bb) { f_gtr } else { f_les }),
-        (Seg::L, Seg::R) => real(f_les),
-        (Seg::L, Seg::I) | (Seg::R, Seg::I) => real(f_vt),
-        (Seg::I, Seg::L) | (Seg::I, Seg::R) => real(f_tv),
-        (Seg::I, Seg::I) => {
-            // the distance of `b` from `a` around the Matsubara circle:
-            // `b` lies behind `a` when the start-up stencil of a block
-            // extends past the block of `b`, and a line that runs back
-            // across the cut of a loop reads through `beta`, at a common
-            // point too
+    match loop_comp(arc, ba, a, bb, b) {
+        LoopComp::Real(c) => real(c),
+        LoopComp::Matsubara { around } => {
             let d = b.x - a.x;
-            let around = if ba == bb { d < 0 } else { ba > bb };
             if around {
                 Complex::new(sign, 0.0) * Complex::I * mat[(d + ntau) as usize]
             } else {
                 Complex::I * mat[d as usize]
+            }
+        }
+    }
+}
+
+/// [`read_loop_pt`] for a two-point function whose blocks hold `d`
+/// states on a side ([`read_pt_el`]): the element `(mu, nu)` of the
+/// block.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_loop_pt_el<G>(
+    g: &G,
+    mat: &[Complex],
+    d: usize,
+    ntau: i64,
+    sign: f64,
+    arc: &Arc,
+    ba: usize,
+    a: Pt,
+    bb: usize,
+    b: Pt,
+    f_gtr: ElFn<G>,
+    f_vt: ElFn<G>,
+    f_les: ElFn<G>,
+    f_tv: ElFn<G>,
+    mu: usize,
+    nu: usize,
+) -> Complex {
+    let real = |c: Comp| match c {
+        Comp::Gtr => f_gtr(g, b.x, a.x, mu, nu),
+        Comp::Vt => f_vt(g, b.x, a.x, mu, nu),
+        Comp::Les => f_les(g, b.x, a.x, mu, nu),
+        Comp::Tv => f_tv(g, b.x, a.x, mu, nu),
+    };
+    match loop_comp(arc, ba, a, bb, b) {
+        LoopComp::Real(c) => real(c),
+        // the distance `dist` of the two points (their block dimension is `d`)
+        LoopComp::Matsubara { around } => {
+            let dist = b.x - a.x;
+            if around {
+                Complex::new(sign, 0.0)
+                    * Complex::I
+                    * mat[((dist + ntau) as usize) * d * d + mu * d + nu]
+            } else {
+                Complex::I * mat[(dist as usize) * d * d + mu * d + nu]
             }
         }
     }
@@ -350,7 +495,10 @@ pub(crate) fn green_full(which: &str, nt: i64, ntau: i64) -> (Arc, usize) {
     }
 }
 
-/// A general-order skeleton in scalar blocks.
+/// A general-order skeleton in blocks. Every sector of the model may
+/// hold several states: the propagators are then matrices on them, a
+/// single-band model has one state per sector and its operators are
+/// `1 x 1` blocks.
 pub(crate) struct Chain<'a> {
     /// The order `m`: the number of bath lines.
     pub order: usize,
@@ -361,13 +509,54 @@ pub(crate) struct Chain<'a> {
     /// Bath lines `(start, end, delta)`: the annihilation end `start`
     /// is the chain-earlier vertex, `0 <= start < end <= gs.len()`. A
     /// Green's function loop may run a line back across the cut
-    /// between its two external points: `start > end` then.
+    /// between its two external points: `start > end` then. A bath
+    /// line is a number (the hybridization of a channel).
     pub lines: Vec<(usize, usize, &'a ContourGreen)>,
-    /// Operator at `v_k`, `k = 0..=gs.len()`.
-    pub ops: Vec<Complex>,
+    /// Operator at `v_k`, `k = 0..=gs.len()`: the block of the vertex
+    /// operator from the sector in front of `v_k` (its columns) into
+    /// the sector behind it (its rows) -- the sector of propagator `k`
+    /// for `k < gs.len()`, the closing sector for `k = gs.len()`; the
+    /// sector in front of `v_0` is the closing sector, the chain
+    /// returns to it. A self-energy skeleton closes with the operator
+    /// of its output vertex, a Green's function loop with the identity
+    /// (its value is the trace over the closing sector).
+    pub ops: Vec<DenseMat>,
     /// `(-1)^(m-1) i^m stat topo.sign` (the order-1 skeleton carries
     /// `i stat`, the order-2 one `i^2 stat` times the crossing sign).
     pub phase: Complex,
+}
+
+impl<'a> Chain<'a> {
+    /// The number of states of the sector behind `v_k`: that of
+    /// propagator `k` for `k < gs.len()`, of the closing sector
+    /// otherwise.
+    pub(crate) fn dim(&self, k: usize) -> usize {
+        self.ops[k].nrows()
+    }
+
+    /// The number of states of the closing sector, the one in front of
+    /// `v_0`.
+    pub(crate) fn out_dim(&self) -> usize {
+        self.ops[0].ncols()
+    }
+
+    /// Whether every sector of the skeleton holds one state (a
+    /// single-band model): its operators are numbers.
+    pub(crate) fn is_scalar(&self) -> bool {
+        (0..=self.gs.len()).all(|k| self.dim(k) == 1) && self.out_dim() == 1
+    }
+}
+
+/// The operator at `v_k` of a skeleton in scalar blocks: its number.
+#[cfg(test)]
+pub(crate) fn op(sk: &Chain, k: usize) -> Complex {
+    let o = &sk.ops[k];
+    assert_eq!(
+        (o.nrows(), o.ncols()),
+        (1, 1),
+        "the reference recursion takes scalar blocks"
+    );
+    o.get(0, 0)
 }
 
 /// `i` to the power `p`.
@@ -392,6 +581,7 @@ pub(crate) fn cut_phase(nl: usize, ni: usize) -> Complex {
 /// One cut with its value: the block counts `(nl, ni, nr)` of the
 /// internal vertices and the ordered integral of the cut (grid units,
 /// no phase, no measure).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CutValue {
     pub cut: [usize; 3],
@@ -402,6 +592,7 @@ pub(crate) struct CutValue {
 /// the measures of its blocks and its contour phase, conjugated to
 /// the left-mixing component for the lmix slot (`h` and `dtau` the
 /// time steps, `xi` the statistics sign of the output sector).
+#[cfg(test)]
 pub(crate) fn assemble(
     sk: &Chain,
     which: &str,
@@ -411,6 +602,18 @@ pub(crate) fn assemble(
     dtau: f64,
     value: Complex,
 ) -> Complex {
+    let mut value = cut_factor(sk, cut, h, dtau) * value;
+    if which == "lmix" {
+        value = -Complex::new(xi, 0.0) * value.conj();
+    }
+    value
+}
+
+/// The factor of a cut before its conjugation to the left-mixing
+/// component: the base factor of the skeleton, the measures of the
+/// blocks of the cut and its contour phase (the first two lines of the
+/// rule in [`assemble`]).
+pub(crate) fn cut_factor(sk: &Chain, cut: [usize; 3], h: f64, dtau: f64) -> Complex {
     let (nl, ni, nr) = (cut[0], cut[1], cut[2]);
     let mut meas = Complex::ONE;
     for _ in 0..nl + nr {
@@ -419,12 +622,9 @@ pub(crate) fn assemble(
     for _ in 0..ni {
         meas *= Complex::new(dtau, 0.0);
     }
-    let mut value = sk.phase * meas * cut_phase(nl, ni) * value;
+    let mut value = sk.phase * meas * cut_phase(nl, ni);
     if sk.order % 2 == 0 {
         value = -value;
-    }
-    if which == "lmix" {
-        value = -Complex::new(xi, 0.0) * value.conj();
     }
     value
 }
@@ -471,6 +671,10 @@ pub(crate) fn cut_of(idx: &[usize]) -> [usize; 3] {
 #[derive(Clone)]
 pub(crate) struct Weights<'a> {
     pub w: Vec<&'a Vec<Vec<f64>>>,
+    /// The first point and the point after the last one that carry a
+    /// weight in every row of `w`: `w[b][p][q]` is zero for `q` outside
+    /// `bands[b][p]`
+    pub bands: Vec<&'a [(usize, usize)]>,
     /// The order of the integrator and its Gregory row of `k`
     /// intervals: the fine sub-grid of the start-up rows of the
     /// imaginary blocks (`chain::integrate`), which read no point
@@ -483,11 +687,19 @@ pub(crate) struct Weights<'a> {
 /// points, computed once per kind and length and shared by every
 /// entry of a step (`h` and `dtau` the time steps of the real and the
 /// Matsubara axis).
+/// The integration weights of the blocks of one kind and length: the
+/// rows `w[p][q]` and, for every row, the band of its points of
+/// nonzero weight (the half-open range `bands[p]`).
+struct Rows {
+    w: Vec<Vec<f64>>,
+    bands: Vec<(usize, usize)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct WeightCache {
     h: f64,
     dtau: f64,
-    table: HashMap<(Seg, usize), Rc<Vec<Vec<f64>>>>,
+    table: HashMap<(Seg, usize), Rc<Rows>>,
 }
 
 impl WeightCache {
@@ -516,7 +728,15 @@ impl WeightCache {
                 wb[p][q] = poly_integral_scalar(&e, 0, p, integ).re;
             }
         }
-        self.table.insert((seg, np), Rc::new(wb));
+        let bands: Vec<(usize, usize)> = wb
+            .iter()
+            .map(|row| {
+                let first = row.iter().position(|&v| v != 0.0).unwrap_or(np);
+                let last = row.iter().rposition(|&v| v != 0.0).map_or(first, |q| q + 1);
+                (first, last)
+            })
+            .collect();
+        self.table.insert((seg, np), Rc::new(Rows { w: wb, bands }));
     }
 
     /// The weights of the blocks of `arc`.
@@ -528,12 +748,15 @@ impl WeightCache {
                 self.insert(seg, np, integ);
             }
         }
-        let w = (0..arc.n_blocks())
+        let rows: Vec<&Rows> = (0..arc.n_blocks())
             .map(|b| Rc::as_ref(self.table.get(&kind(b)).unwrap()))
             .collect();
+        let w = rows.iter().map(|r| &r.w).collect();
+        let bands = rows.iter().map(|r| r.bands.as_slice()).collect();
         let k = integ.k as usize;
         Weights {
             w,
+            bands,
             k,
             greg_k: (0..=k).map(|l| integ.giw.at(k, l)).collect(),
         }

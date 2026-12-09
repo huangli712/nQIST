@@ -2109,3 +2109,157 @@ exact (1.4e-17) and the direct-transcription deviation is 0.24%.
 What is still missing for m >= 3 + Holstein is not a sign check but an
 **external physics reference** (an ED with a phonon mode), which
 `ed.rs` does not currently provide.
+
+## Session 2026-12-07 -> 12-09: the chain evaluator of the crossing orders on the real-time axis - single-band, matrix sectors, performance
+
+### What was built
+
+`Solver::Xca` takes the orders >= 3 in real time through the chain
+evaluator of `src/xca_rt` (`chain.rs` and `arc.rs`; `recursion.rs` is a
+reference recursion kept for the tests only). Every two-point kernel
+of a skeleton is a separable low-rank form on the block pairs of an
+arc, the ordered integral from the fixed point outward is a dynamic
+programme, a cut is the block assignment of the internal vertices. The
+self-energy (`set_sigma_tstp_xca`) and the Green's function loops
+(`get_spgf_xca`) both go through it. Pure fermion baths only: a boson
+bath is refused from the order 3 on. The operators are blocks on the
+states of the sectors (`Chain.ops: Vec<DenseMat>`), so the single-band
+and the multi-band models take the same code. WP5 (the single-band
+evaluator and its wiring) is the commit 582905b; the matrix evaluator
+and the performance work of these two days are uncommitted on top of
+it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
+
+### Calibration (release, final bytes)
+
+- The chain evaluator against the two-time kernels (the kernels that
+  reproduce the native NCA/OCA ones) at the order 2, every step and
+  every entry, 24/64, k = 5: ret 1.3e-13 of 5.2e-3, less 7.1e-13 of
+  2.4e-2, lmix 1.4e-10 of 2.4e-2; the loops of the orders 1 and 2
+  against the Green's kernels: 2.3e-10 of 0.155.
+- Against the reference recursion: the order 2 on all its skeletons
+  and the order 3 on all 32 (les 2.8e-10 and 7.4e-13, lmix 7.1e-10 and
+  2.1e-12 on the two grids); the order 4 on the 27 topologies (les
+  5.5e-10, lmix 3.2e-9 on the coarse grid).
+- Against TRIQS/xca through `xca_dlr` on the Matsubara axis: the
+  reference recursion at the order 4 (3.8e-2 at the first time, then
+  7.7e-4, 2.5e-4, 6.0e-4 on ntau 32); the matrix evaluator of the
+  two-band model at the orders 1 to 3 (the order 1 below 6e-12 element
+  by element; the order 3 1.6e-4, 6.9e-5, 5.1e-5 at 48 imaginary
+  points and 6.0e-6, 2.6e-6, 2.0e-6 at 96).
+- The single-band dimer twin against the exact diagonalization at the
+  order 3 (`singleband_dimer_realtime_xca3_vs_ed`): the atomic-limit
+  drift 1.8e-12, the stationarity drift 3.1e-8 (3.6e-6 before the
+  start steps were set on the start window), the U quench 7.9e-4
+  against 7.0e-2 and 4.8e-3 at the orders 1 and 2.
+- The two-band model: the self-energy and the loops at the order 2
+  against the kernels on a self-consistent stationary state, every
+  step and every entry (5.6e-8 and 2.9e-8 at worst, on the lmix
+  component).
+- The two-band model at the order 3 through the solver
+  (`twoband_realtime_sigma_order3_is_the_chain_evaluator`,
+  `twoband_realtime_green_order3_is_the_chain_evaluator`): the solver
+  paths against the chain evaluator called directly on the same
+  propagators, 1.1e-15 (4224 skeletons) and 8.7e-16 (1056 loops).
+- The two-band Kanamori dimer twin against the exact diagonalization
+  at the order 3 (`kanamori_dimer_realtime_xca3_vs_ed`, 6 real-time
+  and 96 imaginary-time points, the chain evaluator): the
+  atomic-limit drift 1.1e-9, the stationarity drift 5.7e-8 and
+  6.7e-8 (density and Kanamori), the J quench 1.7e-5 against
+  5.8e-2 / 5.9e-2 and 3.9e-3 / 5.6e-3 at the orders 1 and 2; 35
+  minutes on a loaded machine.
+
+### Rules that cost a day each
+
+- The imaginary-time grid must resolve every Matsubara component: the
+  start-up rows of the imaginary axis interpolate the factors of the
+  separable form, and an ill-determined fit spoils the interpolation.
+  The criterion is a least-squares misfit below a hundred times the
+  tolerance (at the tolerance itself the rounding noise was flagged,
+  and the finer the grid the more); an unresolved component panics in
+  `add_sigma_tstp_chain`. The two-band fixture needs 48 imaginary
+  points.
+- A last block shorter than k+1 points takes the complete start-up
+  stencils (the lesser and mixed blocks are lengthened, the retarded
+  one is a difference of two integrals on the window), and the steps
+  `tstp < k` live on the start window `0..=k`.
+- A pseudo pole far away (a residue at the rounding level) must be
+  pruned: balanced around the middle of the axis its single factor
+  reaches 1e20, and the interpolation of the factors produces garbage.
+- The factors of one kernel pair by their index (`Cut::step` summed
+  the index of the first internal vertex early; the one-exponential
+  fixtures of rank 1 hid it).
+- `hs.flavor(orb, spin, false) = spin * norb + orb` is the order of
+  TRIQS/xca; a bath given to `xca_dlr` with the other order swaps the
+  flavours 1 and 2 of the two-band fixture.
+- The equilibrium engine behind `Solver::Xca` needs at least
+  `beta * xca_w_max` imaginary-time points (50 at the defaults), and
+  the chain evaluator a grid that resolves the Matsubara components:
+  the two-band twin runs on 96, the constant of the order-2 twin.
+
+### Performance (2026-12-09)
+
+Four changes, none of which changes a printed number of any gate: the
+DLR grids are cached per thread by (beta, lambda, eps); `integrate`
+computes the left factors once and walks the non-zero band of every
+weight row; the lesser and the left-mixing entries of a self-energy
+skeleton are evaluated as columns (the levels of a cut do not depend on
+the output point, only the closing does); the three loop Tables share
+their kernel fits. Timed back to back on frozen
+binaries; every cell is one before/after pair of one run and every
+column is one run, and the neighbouring cells of a row come from
+different runs:
+
+| gate | DLR grids | integrate | columns |
+|---|---|---|---|
+| G every step, 24/64 | 18 -> 4 s | 4 -> 6 s | 2 -> 2 s |
+| stationary state (the order-3 chain) | 24 -> 22 s | 22 -> 20 s | 7 -> 2 s |
+| loops converge (the order 3) | 66 -> 58 s | 86 -> 60 s | 29 -> 28 s |
+| two-band G every step | 164 -> 85 s | 78 -> 74 s | 49 -> 47 s |
+| two-band Matsubara axis | 48 -> 45 s | 28 -> 19 s | 14 -> 13 s |
+| two-band Sigma every step | 252 -> 255 s | 246 -> 185 s | 130 -> 74 s |
+| order-3 wiring test | - | 4 -> 2 s | 1 -> 1 s |
+| order-3 single-band twin | - | - | 126 -> 22 s |
+| control (a gate outside the changed code) | 35 -> 33 s | 36 -> 41 s | 11 -> 11 s |
+
+The third column is one consistent run (2026-12-09 10:07-10:22: a
+quiet machine before every pair, identical outputs before and after;
+two pairs flagged beside a foreign process at their end were measured
+again quietly). The column mode touches the self-energy only, so the
+gates of the loops do not change. The control gate took 33-41 s in the
+runs of the first two columns and 11 s in the third one: the machine was
+busier then, and only the ratios of a column compare.
+
+The fourth change: the three Tables of the loops (greater, lesser,
+left-mixing) fitted the same two-time function once per component. A
+block pair is now fitted once per two-time function and step
+(`chain::PairKey`, `chain::Fits`). Timed the same way, before and
+after it (2026-12-09 12:48, a quiet machine before every pair, the
+outputs identical):
+
+| gate | shared kernel fits |
+|---|---|
+| G every step, 24/64 | 2 -> 1 s |
+| two-band G every step | 48 -> 43 s (the fit phases 13.7 -> 8.8 s) |
+| two-band Sigma every step | 80 -> 72 s |
+| order-3 single-band twin | 19.7 -> 17.9 s |
+| control: two-band Matsubara axis (its own tables) | 13 -> 12 s |
+
+The twin pair was taken at 13:57, after the final regression, on both
+sides on a quiet machine (19.71 s before, 17.90 s after; the seven key
+lines identical).
+
+Both runs of the two-band G pair ended beside a foreign process, so
+the whole-gate difference is indicative; the fit phases are the sums
+of the "kernels are fitted" lines of the logs. Under identical perf
+sampling the single-band G gate took 7.9 s before and 4.7 s after,
+its SVD share down from 69% to 61% (the reference side of that gate
+still fits the order-2 kernels). Every gate prints the same lines
+before and after it: 18 against the baseline, 15 heavy ones against
+the previous run, the two order-3 wiring gates.
+
+The remaining cost is the dynamic programme itself on the self-energy
+side (74-76% of the two-band order 3 on the 4 x 48 grid) and, on the
+loop side, the block pairs that still differ between the components.
+The two-band order 3 through the solver runs and passes its ED twin,
+but is slow: about 31 s per self-energy update and 22 s per Green's
+function evaluation on the 4 x 48 grid, 35 minutes for the twin.

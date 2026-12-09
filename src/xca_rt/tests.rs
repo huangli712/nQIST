@@ -1684,12 +1684,7 @@ fn recursion_m2_reproduces_the_order2_families() {
                 order: 2,
                 gs: vec![&fx.pp_g[d.sc], &fx.pp_g[d.sb], &fx.pp_g[d.sa]],
                 lines: vec![(0, 2, d.lam2), (1, 3, d.lam1)],
-                ops: vec![
-                    d.op4.get(0, 0),
-                    d.op3.get(0, 0),
-                    d.op2.get(0, 0),
-                    d.op1.get(0, 0),
-                ],
+                ops: vec![d.op4.clone(), d.op3.clone(), d.op2.clone(), d.op1.clone()],
                 phase: d.prefactor,
             };
             for n in 0..=nt as i64 {
@@ -1865,12 +1860,7 @@ fn chain_m2_check(all: bool) {
                 order: 2,
                 gs: vec![&fx.pp_g[d.sc], &fx.pp_g[d.sb], &fx.pp_g[d.sa]],
                 lines: vec![(0, 2, d.lam2), (1, 3, d.lam1)],
-                ops: vec![
-                    d.op4.get(0, 0),
-                    d.op3.get(0, 0),
-                    d.op2.get(0, 0),
-                    d.op1.get(0, 0),
-                ],
+                ops: vec![d.op4.clone(), d.op3.clone(), d.op2.clone(), d.op1.clone()],
                 phase: d.prefactor,
             };
             let ks = Kernels::fit(&r, &full, BETA, EXACT, 64);
@@ -2222,7 +2212,7 @@ fn atom_deviation(order: usize, ntau: usize) -> Vec<f64> {
             order,
             gs: sk.gs.iter().map(|&s| &atom.pp_g[s]).collect(),
             lines: sk.lines.clone(),
-            ops: sk.ops.iter().map(|o| o.get(0, 0)).collect(),
+            ops: sk.ops.clone(),
             phase: sk.prefactor,
         };
         for (q, &j) in taus_idx.iter().enumerate() {
@@ -2357,7 +2347,7 @@ fn gate_skeletons(all: &[super::skeleton::SigmaM], pick: Pick) -> Vec<usize> {
 /// rows, where the two evaluators differ.
 fn chain_sigma_m_dev(order: usize, grids: &[(usize, usize)], pick: Pick) -> Vec<[f64; 3]> {
     use super::arc::WeightCache;
-    use super::chain::{ScalarSigma, Tables, add_skeletons};
+    use super::chain::{SigmaSkeleton, Tables, add_skeletons};
     use super::recursion::entry_cuts;
     use super::skeleton::{lines as skel_lines, sigma_m};
     const EXACT: f64 = 1.0e-12;
@@ -2378,9 +2368,9 @@ fn chain_sigma_m_dev(order: usize, grids: &[(usize, usize)], pick: Pick) -> Vec<
             .iter()
             .map(|&i| &all[i])
             .collect();
-        let scalars: Vec<ScalarSigma> = sks
+        let scalars: Vec<SigmaSkeleton> = sks
             .iter()
-            .map(|d| ScalarSigma::from_sigma_m(d, &fx.pp_g).expect("scalar sectors"))
+            .map(|d| SigmaSkeleton::from_sigma_m(d, &fx.pp_g))
             .collect();
         let mut buf = fx.sigma_buffers();
         let mut cache = WeightCache::new(h, dtau);
@@ -2633,7 +2623,7 @@ fn brute_gtr(
         .collect();
     let mut ops = Complex::ONE;
     for o in &sk.ops {
-        ops *= *o;
+        ops *= o.get(0, 0);
     }
     let mut times = vec![0.0f64; nint + 2];
     times[0] = h * j as f64;
@@ -2700,7 +2690,7 @@ fn brute_gtr(
 #[ignore = "heavy gate (release): the midpoint rule on sub-grids"]
 fn chain_matches_a_midpoint_rule() {
     use super::arc::{Arc, WeightCache};
-    use super::chain::{Kernels, ScalarSigma, entry_cuts as chain_entry_cuts};
+    use super::chain::{Kernels, SigmaSkeleton, entry_cuts as chain_entry_cuts};
     use super::recursion::entry_cuts;
     use super::skeleton::{lines as skel_lines, sigma_m};
     let (nt, ntau) = (16usize, 32usize);
@@ -2719,7 +2709,7 @@ fn chain_matches_a_midpoint_rule() {
             sks.len()
         );
         for (di, d) in sks.iter().enumerate().take(4) {
-            let sc = ScalarSigma::from_sigma_m(d, &fx.pp_g).expect("scalar sectors");
+            let sc = SigmaSkeleton::from_sigma_m(d, &fx.pp_g);
             let ks = Kernels::fit(&sc.chain, &arc, BETA, 1.0e-12, 64);
             assert_eq!(
                 ks.coarse, 0,
@@ -2777,15 +2767,14 @@ fn chain_matches_a_midpoint_rule() {
 /// functions as there are points, against the 128-point grid.
 #[test]
 fn imaginary_kernels_flag_an_under_resolved_grid() {
-    use super::chain::{ScalarSigma, Tables};
+    use super::chain::{SigmaSkeleton, Tables};
     use super::skeleton::{lines as skel_lines, sigma_m};
     let mut coarse = Vec::new();
     for &(nt, ntau) in &[(24usize, 16usize), (24, 128)] {
         let h = 0.6 / nt as f64;
         let fx = setup_at_tau(h, nt, ntau);
         let lines = skel_lines(&fx.pp_ints(), None);
-        let sc = ScalarSigma::from_sigma_m(&sigma_m(&fx.hs, &lines, 3)[0], &fx.pp_g)
-            .expect("scalar sectors");
+        let sc = SigmaSkeleton::from_sigma_m(&sigma_m(&fx.hs, &lines, 3)[0], &fx.pp_g);
         let mut tables = Tables::new(nt as i64, ntau as i64, BETA, 1.0e-12, 64);
         let _ks = tables.kernels(&sc.chain);
         coarse.push(tables.coarse);
@@ -2927,7 +2916,7 @@ fn loop_green_step(
         .collect();
     for order in 1..=k {
         for sk in &super::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap() {
-            let r = sk.chain(&fx.pp_g).unwrap();
+            let r = sk.chain(&fx.pp_g);
             let step = &mut out[sk.vertex];
             let entry = |which: &str, j: i64| {
                 super::recursion::green_entry(&r, sk.p, which, n, j, ntau, h, dtau, &integ)
@@ -3066,7 +3055,7 @@ fn fitted_matsubara_cut_constants(
             .iter()
             .find(|r| same_green_chain(r, d))
             .expect("the order-2 chain");
-        let ch = r.chain(&fx.pp_g).unwrap();
+        let ch = r.chain(&fx.pp_g);
         let line = PointLine {
             g: d.lam,
             width: (n.max(KT) + 1) as usize,
@@ -3205,7 +3194,7 @@ fn atom_green_pair(order: usize, ntau: usize) -> (Vec<Complex>, Vec<Complex>) {
     let mut rec = vec![Complex::ZERO; taus_idx.len()];
     let start = std::time::Instant::now();
     for (i, sk) in sks.iter().enumerate() {
-        let r = sk.chain(&atom.pp_g).unwrap();
+        let r = sk.chain(&atom.pp_g);
         for (q, &j) in taus_idx.iter().enumerate() {
             rec[q] += green_entry(
                 &r,
@@ -3386,7 +3375,7 @@ fn setup_two_pole(h: f64, nt: usize, ntau: usize) -> Fixture {
 /// to the largest entry of the component.
 fn two_pole_deviation(order: usize, nt: usize, ntau: usize) -> [f64; 3] {
     use super::arc::{Arc, WeightCache};
-    use super::chain::{Kernels, ScalarSigma, entry_cuts as chain_entry};
+    use super::chain::{Kernels, SigmaSkeleton, entry_cuts as chain_entry};
     use super::recursion::entry_cuts as ref_entry;
     use super::skeleton::{lines as skel_lines, sigma_m};
     let h = 0.6 / nt as f64;
@@ -3400,7 +3389,7 @@ fn two_pole_deviation(order: usize, nt: usize, ntau: usize) -> [f64; 3] {
     let arc = Arc::les(n.max(KT), n.max(KT), ntau);
     let (mut worst, mut scale) = ([0.0f64; 3], [0.0f64; 3]);
     for d in &all {
-        let sc = ScalarSigma::from_sigma_m(d, &fx.pp_g).expect("scalar sectors");
+        let sc = SigmaSkeleton::from_sigma_m(d, &fx.pp_g);
         let sk = &sc.chain;
         let ks = Kernels::fit(sk, &arc, BETA, 1.0e-12, 64);
         assert_eq!(
@@ -3489,7 +3478,7 @@ fn chain_loop_deviation(order: usize, nt: usize, ntau: usize, two_pole: bool) ->
     let loops = green_k(&fx.hs, &verts, &lines, order).unwrap();
     let (mut worst, mut scale) = ([0.0f64; 3], [0.0f64; 3]);
     for (i, g) in loops.iter().enumerate() {
-        let sk = g.chain(&fx.pp_g).unwrap();
+        let sk = g.chain(&fx.pp_g);
         for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
             let mut tables = Tables::new_loops(which, n.max(KT), ntau, BETA, 1.0e-12, 64);
             let ks = tables.kernels(&sk);
@@ -3589,18 +3578,125 @@ fn chain_loops_converge_to_the_reference() {
     }
 }
 
+/// The static analytic single level `eps` on the contour of the grid
+/// `(nt, ntau, kt, beta, h)`: a free level solved on the contour by
+/// the KB Dyson equation (the construction of the single-band dimer
+/// bench).
+fn free_level(eps: f64, grid: (usize, usize, usize, f64, f64)) -> ContourGreen {
+    let (nt, ntau, kt, beta, h) = grid;
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut g = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let sig = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let mut hf = kadanoffbaym::types::TimeFunction::zeros(nt, 1, 1);
+    for tstp in -1..=(nt as i64) {
+        hf.block_mut(tstp)[0] = Complex::new(eps, 0.0);
+    }
+    kadanoffbaym::dyson::dyson_mat(
+        &mut g,
+        &sig,
+        0.0,
+        &hf,
+        beta,
+        kt as i64,
+        kadanoffbaym::base::MatsubaraMethod::Fixpoint,
+        true,
+        None,
+        1e-12,
+    );
+    kadanoffbaym::dyson::dyson_start(&mut g, 0.0, &hf, &sig, beta, h, kt as i64);
+    for tstp in (kt as i64 + 1)..=(nt as i64) {
+        kadanoffbaym::dyson::dyson_timestep(tstp, &mut g, 0.0, &hf, &sig, beta, h, kt as i64);
+    }
+    g
+}
+
+/// A single-particle Green's function scaled by `w`, component by
+/// component.
+fn scaled_level(g: &ContourGreen, w: f64, grid: (usize, usize, usize, f64, f64)) -> ContourGreen {
+    let (nt, ntau, _, beta, h) = grid;
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let wc = Complex::new(w, 0.0);
+    let mut out = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for n in 0..=(nt as i64) {
+        for jj in 0..=n {
+            out.ret.block_mut(out.ret.idx(n, jj))[0] = g.ret.block(g.ret.idx(n, jj))[0] * wc;
+            out.less.block_mut(out.less.idx(jj, n))[0] = g.less.block(g.less.idx(jj, n))[0] * wc;
+        }
+        for m in 0..=(ntau as i64) {
+            out.lmix.raw_block_at_mut(n, m)[0] = g.lmix.raw_block_at(n, m)[0] * wc;
+        }
+    }
+    for m in 0..=(ntau as i64) {
+        out.mat.block_mut(m as usize)[0] = g.mat.block(m as usize)[0] * wc;
+    }
+    out
+}
+
+/// The hybridization `w g` of a single-particle Green's function `g`
+/// and its conjugate channel (the standard construction).
+fn hybridization_pair(
+    g: &ContourGreen,
+    w: f64,
+    grid: (usize, usize, usize, f64, f64),
+) -> (ContourGreen, ContourGreen) {
+    let (nt, ntau, _, beta, h) = grid;
+    let fwd = scaled_level(g, w, grid);
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut cc = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    crate::dmft::set_bwd_from_fwd_mat(&mut cc, &fwd);
+    for t in 0..=(nt as i64) {
+        crate::dmft::set_bwd_from_fwd_tstp(t, &mut cc, &fwd);
+    }
+    (fwd, cc)
+}
+
+/// The solvers of [`with_stationary_state`] on the hybridizations
+/// `pp_ints` (`make` builds one of a solver and an order): `Solver::Xca`
+/// at the orders 1, 2 and 3 and the native OCA kernel of `Solver::Ppsc`
+/// at the order 2 on the same state -- the control the two-time kernels
+/// match --, each with its atomic propagators on the real-time rows,
+/// propagated without a bath to the end of the grid; `f` gets them, the
+/// hybridizations and the grid.
+fn stationary_solvers<R>(
+    make: impl Fn(crate::solver::Solver, usize) -> crate::solver::ImpuritySolver,
+    pp_ints: &[Hybridization],
+    grid: (usize, usize, usize, f64, f64),
+    f: impl FnOnce(
+        &mut [crate::solver::ImpuritySolver; 4],
+        &[Hybridization],
+        (usize, usize, usize, f64, f64),
+    ) -> R,
+) -> R {
+    let (nt, _, kt, _, _) = grid;
+    let xca = crate::solver::Solver::Xca;
+    let (mut s1, mut s2, mut s3) = (make(xca, 1), make(xca, 2), make(xca, 3));
+    // the native OCA kernel of `Solver::Ppsc` at the order 2 on the same
+    // state: the control (the two-time kernels match it)
+    let mut p2 = make(crate::solver::Solver::Ppsc, 2);
+    for sol in [&mut s1, &mut s2, &mut s3, &mut p2] {
+        sol.solve_atomic();
+        // the real-time rows of the atomic propagators: the solver's own
+        // propagation without a bath (as in the atomic leg of the bench)
+        sol.set_t0();
+        for tstp in 0..=nt as i64 {
+            if tstp > kt as i64 {
+                sol.extrapolate_timestep(tstp - 1);
+            }
+            sol.pp_step(tstp, &[]);
+        }
+    }
+    f(&mut [s1, s2, s3, p2], pp_ints, grid)
+}
+
 /// A stationary state for the self-energy of the real-time route: the
 /// atomic propagators (the solver's own propagation without a bath) and
 /// the static single-level bath of the single-band dimer bench (a free
 /// level solved on the contour by the KB Dyson equation, scaled by
 /// `V^2`, its conjugate channel by the standard construction). A bath
-/// filled in by hand does not do: it drifts itself. The solvers of
-/// `Solver::Xca` at the orders 1, 2 and 3 and the native OCA kernel of
-/// `Solver::Ppsc` at the order 2 (the control the two-time kernels
-/// match) are propagated to the end of the grid `grid`, `(nt, ntau, kt,
-/// beta, h)` (32 imaginary points are the least that resolves the
-/// Matsubara components for the order 3); `f` gets them, their
-/// hybridizations and the grid.
+/// filled in by hand does not do: it drifts itself. `f` gets the
+/// solvers ([`stationary_solvers`]), their hybridizations and the grid
+/// `grid`, `(nt, ntau, kt, beta, h)` (32 imaginary points are the least
+/// that resolves the Matsubara components for the order 3).
 fn with_stationary_state<R>(
     grid: (usize, usize, usize, f64, f64),
     f: impl FnOnce(
@@ -3611,8 +3707,7 @@ fn with_stationary_state<R>(
 ) -> R {
     use crate::hamilton::LocalHamiltonian::SingleBand;
     use crate::solver::ImpuritySolver;
-    use kadanoffbaym::types::{Contour, ContourGreen, Sign};
-
+    let (nt, ntau, kt, beta, h) = grid;
     fn ints_of<'a>(
         p: &'a [(ContourGreen, ContourGreen)],
         hs: &crate::hilbert::HilbertSpace,
@@ -3637,7 +3732,6 @@ fn with_stationary_state<R>(
         v
     }
 
-    let (nt, ntau, kt, beta, h) = grid;
     let (eps_b, v_b) = ([0.5f64, -0.3], [0.40f64, 0.35]);
     let ham = SingleBand {
         mu: 0.0,
@@ -3658,85 +3752,113 @@ fn with_stationary_state<R>(
             ham.clone(),
         )
     };
-
     let hs = build(1, SectorClass::SpinResolved);
-    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+
     // the static analytic single-level bath on the full contour (the
     // construction of the single-band dimer bench)
-    let mk_level = |eps: f64| -> ContourGreen {
-        let mut g = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
-        let sig = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
-        let mut hf = kadanoffbaym::types::TimeFunction::zeros(nt, 1, 1);
-        for tstp in -1..=(nt as i64) {
-            hf.block_mut(tstp)[0] = Complex::new(eps, 0.0);
-        }
-        kadanoffbaym::dyson::dyson_mat(
-            &mut g,
-            &sig,
-            0.0,
-            &hf,
-            beta,
-            kt as i64,
-            kadanoffbaym::base::MatsubaraMethod::Fixpoint,
-            true,
-            None,
-            1e-12,
-        );
-        kadanoffbaym::dyson::dyson_start(&mut g, 0.0, &hf, &sig, beta, h, kt as i64);
-        for tstp in (kt as i64 + 1)..=(nt as i64) {
-            kadanoffbaym::dyson::dyson_timestep(tstp, &mut g, 0.0, &hf, &sig, beta, h, kt as i64);
-        }
-        g
-    };
-    let scale_green = |g: &ContourGreen, w: f64| -> ContourGreen {
-        let wc = Complex::new(w, 0.0);
-        let mut out = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
-        for n in 0..=(nt as i64) {
-            for jj in 0..=n {
-                out.ret.block_mut(out.ret.idx(n, jj))[0] = g.ret.block(g.ret.idx(n, jj))[0] * wc;
-                out.less.block_mut(out.less.idx(jj, n))[0] =
-                    g.less.block(g.less.idx(jj, n))[0] * wc;
-            }
-            for m in 0..=(ntau as i64) {
-                out.lmix.raw_block_at_mut(n, m)[0] = g.lmix.raw_block_at(n, m)[0] * wc;
-            }
-        }
-        for m in 0..=(ntau as i64) {
-            out.mat.block_mut(m as usize)[0] = g.mat.block(m as usize)[0] * wc;
-        }
-        out
-    };
-    let mk_pair = |spin: usize| -> (ContourGreen, ContourGreen) {
-        let lvl = mk_level(eps_b[spin]);
-        let fwd = scale_green(&lvl, v_b[spin] * v_b[spin]);
-        let mut cc = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
-        crate::dmft::set_bwd_from_fwd_mat(&mut cc, &fwd);
-        for t in 0..=(nt as i64) {
-            crate::dmft::set_bwd_from_fwd_tstp(t, &mut cc, &fwd);
-        }
-        (fwd, cc)
-    };
-    let pairs: Vec<(ContourGreen, ContourGreen)> = (0..2usize).map(mk_pair).collect();
+    let pairs: Vec<(ContourGreen, ContourGreen)> = (0..2usize)
+        .map(|spin| hybridization_pair(&free_level(eps_b[spin], grid), v_b[spin] * v_b[spin], grid))
+        .collect();
     let pp_ints = ints_of(&pairs, &hs);
+    stationary_solvers(make, &pp_ints, grid, f)
+}
 
-    let xca = crate::solver::Solver::Xca;
-    let (mut s1, mut s2, mut s3) = (make(xca, 1), make(xca, 2), make(xca, 3));
-    // the native OCA kernel of `Solver::Ppsc` at the order 2 on the same
-    // state: the control (the two-time kernels match it)
-    let mut p2 = make(crate::solver::Solver::Ppsc, 2);
-    for sol in [&mut s1, &mut s2, &mut s3, &mut p2] {
-        sol.solve_atomic();
-        // the real-time rows of the atomic propagators: the solver's own
-        // propagation without a bath (as in the atomic leg of the bench)
-        sol.set_t0();
-        for tstp in 0..=nt as i64 {
-            if tstp > kt as i64 {
-                sol.extrapolate_timestep(tstp - 1);
-            }
-            sol.pp_step(tstp, &[]);
+/// The two-band model of [`with_stationary_state_2b`]: the Kanamori
+/// interaction `U = 2`, `J = 0.4` and the crystal field `delta = 0.8`
+/// of the two-band fixture.
+fn twoband_hamiltonian(nt: usize) -> crate::hamilton::LocalHamiltonian {
+    use crate::hamilton::LocalHamiltonian::TwoBand;
+    TwoBand {
+        mu: 0.0,
+        u: vec![2.0; nt + 2],
+        j: vec![0.4; nt + 2],
+        delta: vec![0.8; nt + 2],
+        bz: vec![0.0; nt + 2],
+    }
+}
+
+/// The bath of [`with_stationary_state_2b`]: the energy and the
+/// coupling of the level of every flavour, in the layout
+/// `2 * orb + spin`.
+const TWOBAND_BATH: ([f64; 4], [f64; 4]) = ([0.5, -0.3, 0.9, -0.7], [0.40, 0.35, 0.25, 0.30]);
+
+/// [`with_stationary_state`] for the two-band model
+/// ([`twoband_hamiltonian`], the bath [`TWOBAND_BATH`]): one bath level
+/// per flavour, the channels in the layout `2 * orb + spin` of the
+/// two-band fixture.
+fn with_stationary_state_2b<R>(
+    grid: (usize, usize, usize, f64, f64),
+    f: impl FnOnce(
+        &mut [crate::solver::ImpuritySolver; 4],
+        &[Hybridization],
+        (usize, usize, usize, f64, f64),
+    ) -> R,
+) -> R {
+    use crate::solver::ImpuritySolver;
+    let (nt, ntau, kt, beta, h) = grid;
+    let (eps_b, v_b) = TWOBAND_BATH;
+    let make = |solver: crate::solver::Solver, order: usize| {
+        ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            solver,
+            order,
+            build(2, SectorClass::SpinResolved),
+            twoband_hamiltonian(nt),
+        )
+    };
+    let hs = build(2, SectorClass::SpinResolved);
+    let pairs: Vec<(ContourGreen, ContourGreen)> = (0..4usize)
+        .map(|flavor| {
+            hybridization_pair(
+                &free_level(eps_b[flavor], grid),
+                v_b[flavor] * v_b[flavor],
+                grid,
+            )
+        })
+        .collect();
+    let mut pp_ints = Vec::new();
+    for orb in 0..2usize {
+        for spin in 0..2usize {
+            let (c, a) = (hs.flavor(orb, spin, false), hs.flavor(orb, spin, true));
+            let (fwd, cc) = &pairs[2 * orb + spin];
+            pp_ints.push(Hybridization {
+                delta: fwd,
+                op_cre_fl: a,
+                op_ann_fl: c,
+                fermion: true,
+                backward: false,
+            });
+            pp_ints.push(Hybridization {
+                delta: cc,
+                op_cre_fl: c,
+                op_ann_fl: a,
+                fermion: true,
+                backward: true,
+            });
         }
     }
-    f(&mut [s1, s2, s3, p2], &pp_ints, (nt, ntau, kt, beta, h))
+    stationary_solvers(make, &pp_ints, grid, f)
+}
+
+/// [`with_stationary_state`] or [`with_stationary_state_2b`].
+fn on_stationary_state<R>(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    f: impl FnOnce(
+        &mut [crate::solver::ImpuritySolver; 4],
+        &[Hybridization],
+        (usize, usize, usize, f64, f64),
+    ) -> R,
+) -> R {
+    if twoband {
+        with_stationary_state_2b(grid, f)
+    } else {
+        with_stationary_state(grid, f)
+    }
 }
 
 /// The largest change of the retarded and the lesser self-energy at
@@ -3809,13 +3931,10 @@ fn chain_sigma_order2_matches_the_kernels_on_every_entry() {
                 }
             }
             let lines = super::skeleton::lines(ints, None);
-            let sks: Vec<super::chain::ScalarSigma<'_>> =
+            let sks: Vec<super::chain::SigmaSkeleton<'_>> =
                 super::skeleton::sigma_m(&s2.hs, &lines, 2)
                     .iter()
-                    .map(|d| {
-                        super::chain::ScalarSigma::from_sigma_m(d, &s2.pp_g)
-                            .expect("scalar sectors")
-                    })
+                    .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s2.pp_g))
                     .collect();
             let integ = Integrator::new(kt as i64);
             let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
@@ -4069,9 +4188,9 @@ fn chain_green_order2_matches_the_kernels_on_every_entry() {
     let skeletons: Vec<_> = (1..=2)
         .flat_map(|order| super::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap())
         .collect();
-    let loops: Vec<super::chain::ScalarLoop> = skeletons
+    let loops: Vec<super::chain::GreenLoop> = skeletons
         .iter()
-        .map(|g| super::chain::ScalarLoop::from_green_k(g, &fx.pp_g).unwrap())
+        .map(|g| super::chain::GreenLoop::from_green_k(g, &fx.pp_g))
         .collect();
     let mut got: Vec<kadanoffbaym::types::GreenTimeStep> = (0..verts.len())
         .map(|_| empty_green_step(&fx.contour, n))
@@ -4116,19 +4235,22 @@ fn chain_green_order2_matches_the_kernels_on_every_entry() {
 
 /// The self-energy of the order 2 through the chain evaluator against
 /// the two-time kernels on every entry of every step of a stationary
-/// state on the grid `(nt, ntau, kt, beta, h)`, the steps `tstp < k`
+/// state of the single-band or the two-band model (`twoband`) on the grid
+/// `(nt, ntau, kt, beta, h)`, the steps `tstp < k`
 /// included: they lie in the start window, where the real-axis blocks
 /// have fewer points than the start-up stencils need, and the chain
 /// takes the window of the kernels ([`chain::entry_cuts`]). The
 /// deviations are relative to the largest entry of the order-2 part
 /// over all the steps and must stay below `tol` (retarded, lesser,
 /// mixed).
-fn check_sigma_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: [f64; 3]) {
+fn check_sigma_order2_at_every_step(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    tol: [f64; 3],
+) {
     use kadanoffbaym::types::PseudoGreen;
-    with_stationary_state(grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [s1, s2, ..] = sols;
-        let contour =
-            kadanoffbaym::types::Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
         let integ = Integrator::new(kt as i64);
         let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
         let ns = s2.hs.ns();
@@ -4141,52 +4263,104 @@ fn check_sigma_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: 
                 sol.update_sigma(tstp, ints);
             }
             let lines = super::skeleton::lines(ints, None);
-            let sks: Vec<super::chain::ScalarSigma<'_>> =
+            let sks: Vec<super::chain::SigmaSkeleton<'_>> =
                 super::skeleton::sigma_m(&s2.hs, &lines, 2)
                     .iter()
-                    .map(|d| {
-                        super::chain::ScalarSigma::from_sigma_m(d, &s2.pp_g)
-                            .expect("scalar sectors")
-                    })
+                    .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s2.pp_g))
                     .collect();
+            // a block on the states of the sector of every skeleton
             let mut buf: Vec<PseudoGreen> = (0..ns)
-                .map(|s| PseudoGreen::new(&contour, s2.hs.sectors[s].sig, Complex::ZERO))
+                .map(|s| {
+                    let dim = s2.hs.sectors[s].dim as i64;
+                    let contour =
+                        Contour::new(nt as i64, ntau as i64, dim, dim, nt as f64 * h, beta);
+                    PseudoGreen::new(&contour, s2.hs.sectors[s].sig, Complex::ZERO)
+                })
                 .collect();
-            super::chain::add_sigma_tstp_chain(
-                tstp,
-                &sks,
-                beta,
-                kt as i64,
-                &integ,
-                &mut cache,
-                s2.rt_twotime_tol,
-                s2.rt_twotime_max_rank,
-                &mut buf,
-            );
+            if twoband {
+                // skeleton by skeleton in batches (the progress) through
+                // the tables of the two-point functions
+                let mut tables = super::chain::Tables::new(
+                    tstp.max(kt as i64),
+                    ntau as i64,
+                    beta,
+                    s2.rt_twotime_tol,
+                    s2.rt_twotime_max_rank,
+                );
+                let mut done = 0usize;
+                for batch in sks.chunks(64) {
+                    super::chain::add_skeletons(
+                        tstp,
+                        batch,
+                        &mut tables,
+                        &integ,
+                        &mut cache,
+                        &mut buf,
+                    );
+                    done += batch.len();
+                    eprintln!(
+                        "[progress] two-band order 2, step {tstp}: {done}/{} skeletons, {:.1} s",
+                        sks.len(),
+                        start.elapsed().as_secs_f32()
+                    );
+                }
+                assert_eq!(
+                    tables.coarse, 0,
+                    "the grid resolves the Matsubara components"
+                );
+            } else {
+                super::chain::add_sigma_tstp_chain(
+                    tstp,
+                    &sks,
+                    beta,
+                    kt as i64,
+                    &integ,
+                    &mut cache,
+                    s2.rt_twotime_tol,
+                    s2.rt_twotime_max_rank,
+                    &mut buf,
+                );
+            }
             let (mut dev, mut scale) = ([0.0f64; 3], [0.0f64; 3]);
             for s in 0..ns {
                 let (c, k, o) = (&buf[s], &s2.pp_sigma[s], &s1.pp_sigma[s]);
+                // entry by entry of the blocks on the states of the sector
                 for j in 0..=tstp {
-                    let (a, b) = (
-                        c.ret.raw_block_at(tstp, j)[0],
-                        k.ret.raw_block_at(tstp, j)[0] - o.ret.raw_block_at(tstp, j)[0],
-                    );
-                    dev[0] = dev[0].max((a - b).abs());
-                    scale[0] = scale[0].max(b.abs());
-                    let (a, b) = (
-                        c.less.raw_block_at(j, tstp)[0],
-                        k.less.raw_block_at(j, tstp)[0] - o.less.raw_block_at(j, tstp)[0],
-                    );
-                    dev[1] = dev[1].max((a - b).abs());
-                    scale[1] = scale[1].max(b.abs());
+                    for ((x, y), z) in c
+                        .ret
+                        .raw_block_at(tstp, j)
+                        .iter()
+                        .zip(k.ret.raw_block_at(tstp, j))
+                        .zip(o.ret.raw_block_at(tstp, j))
+                    {
+                        let b = *y - *z;
+                        dev[0] = dev[0].max((*x - b).abs());
+                        scale[0] = scale[0].max(b.abs());
+                    }
+                    for ((x, y), z) in c
+                        .less
+                        .raw_block_at(j, tstp)
+                        .iter()
+                        .zip(k.less.raw_block_at(j, tstp))
+                        .zip(o.less.raw_block_at(j, tstp))
+                    {
+                        let b = *y - *z;
+                        dev[1] = dev[1].max((*x - b).abs());
+                        scale[1] = scale[1].max(b.abs());
+                    }
                 }
                 for m in 0..=ntau as i64 {
-                    let (a, b) = (
-                        c.lmix.raw_block_at(tstp, m)[0],
-                        k.lmix.raw_block_at(tstp, m)[0] - o.lmix.raw_block_at(tstp, m)[0],
-                    );
-                    dev[2] = dev[2].max((a - b).abs());
-                    scale[2] = scale[2].max(b.abs());
+                    for ((x, y), z) in c
+                        .lmix
+                        .raw_block_at(tstp, m)
+                        .iter()
+                        .zip(k.lmix.raw_block_at(tstp, m))
+                        .zip(o.lmix.raw_block_at(tstp, m))
+                    {
+                        let b = *y - *z;
+                        dev[2] = dev[2].max((*x - b).abs());
+                        scale[2] = scale[2].max(b.abs());
+                    }
                 }
             }
             for i in 0..3 {
@@ -4236,7 +4410,7 @@ fn check_sigma_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: 
 /// against the boundary convolution of the kernels).
 #[test]
 fn chain_sigma_order2_matches_the_kernels_at_every_step() {
-    check_sigma_order2_at_every_step((8, 64, 3, 5.0, 0.05), [1.0e-8, 1.0e-6, 1.0e-5]);
+    check_sigma_order2_at_every_step(false, (8, 64, 3, 5.0, 0.05), [1.0e-8, 1.0e-6, 1.0e-5]);
 }
 
 /// [`check_sigma_order2_at_every_step`] on a fine grid (`k = 5`: the
@@ -4249,29 +4423,34 @@ fn chain_sigma_order2_matches_the_kernels_at_every_step() {
 #[test]
 #[ignore = "the chain evaluator over the fine grid: about a minute in a debug build, seconds in a release build"]
 fn chain_sigma_order2_matches_the_kernels_at_every_step_fine_grid() {
-    check_sigma_order2_at_every_step((24, 64, 5, 5.0, 0.025), [3.0e-10, 3.0e-10, 1.0e-7]);
+    check_sigma_order2_at_every_step(false, (24, 64, 5, 5.0, 0.025), [3.0e-10, 3.0e-10, 1.0e-7]);
 }
 
 /// The Green's function loops of the orders 1 and 2 through the chain
 /// evaluator against the kernels of `green.rs` on every entry of every
-/// step of a stationary state on the grid `(nt, ntau, kt, beta, h)`,
-/// the steps `tstp < k` included: they lie in the start window and the
-/// loops take the windows of the kernels ([`chain::green_entry_cuts`]).
+/// step of a stationary state of the single-band or the two-band model
+/// (`twoband`) on the grid `(nt, ntau, kt, beta, h)`, the steps `tstp < k`
+/// included: they lie in the start window, where the loops take the
+/// windows of the kernels ([`chain::green_entry_cuts`]).
 /// The deviations are relative to the largest entry of the order-2 part
 /// over all the steps and must stay below `tol` (retarded, lesser,
 /// mixed).
-fn check_green_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: [f64; 3]) {
+fn check_green_order2_at_every_step(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    tol: [f64; 3],
+) {
     use kadanoffbaym::types::{Contour, GreenTimeStep};
-    with_stationary_state(grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [s1, s2, ..] = sols;
-        let verts = verts_up(&s2.hs, 1);
+        let verts = verts_up(&s2.hs, if twoband { 2 } else { 1 });
         let lines = super::skeleton::lines(ints, None);
         let skeletons: Vec<_> = (1..=2)
             .flat_map(|order| super::skeleton::green_k(&s2.hs, &verts, &lines, order).unwrap())
             .collect();
-        let loops: Vec<super::chain::ScalarLoop> = skeletons
+        let loops: Vec<super::chain::GreenLoop> = skeletons
             .iter()
-            .map(|g| super::chain::ScalarLoop::from_green_k(g, &s2.pp_g).unwrap())
+            .map(|g| super::chain::GreenLoop::from_green_k(g, &s2.pp_g))
             .collect();
         let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
         let integ = Integrator::new(kt as i64);
@@ -4297,30 +4476,41 @@ fn check_green_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: 
             );
             let (mut dev, mut scale) = ([0.0f64; 3], [0.0f64; 3]);
             for (g, (w, b)) in got.iter().zip(want.iter().zip(&bare)) {
+                // entry by entry of the blocks (one per Green's function
+                // vertex)
                 for j in 0..=tstp {
-                    let (a, wj, bj) = (
-                        g.ret.raw_block_at(tstp, j)[0],
-                        w.ret.raw_block_at(tstp, j)[0],
-                        b.ret.raw_block_at(tstp, j)[0],
-                    );
-                    dev[0] = dev[0].max((a - wj).abs());
-                    scale[0] = scale[0].max((wj - bj).abs());
-                    let (a, wj, bj) = (
-                        g.less.raw_block_at(j, tstp)[0],
-                        w.less.raw_block_at(j, tstp)[0],
-                        b.less.raw_block_at(j, tstp)[0],
-                    );
-                    dev[1] = dev[1].max((a - wj).abs());
-                    scale[1] = scale[1].max((wj - bj).abs());
+                    for ((x, y), z) in g
+                        .ret
+                        .raw_block_at(tstp, j)
+                        .iter()
+                        .zip(w.ret.raw_block_at(tstp, j))
+                        .zip(b.ret.raw_block_at(tstp, j))
+                    {
+                        dev[0] = dev[0].max((*x - *y).abs());
+                        scale[0] = scale[0].max((*y - *z).abs());
+                    }
+                    for ((x, y), z) in g
+                        .less
+                        .raw_block_at(j, tstp)
+                        .iter()
+                        .zip(w.less.raw_block_at(j, tstp))
+                        .zip(b.less.raw_block_at(j, tstp))
+                    {
+                        dev[1] = dev[1].max((*x - *y).abs());
+                        scale[1] = scale[1].max((*y - *z).abs());
+                    }
                 }
                 for m in 0..=ntau as i64 {
-                    let (a, wm, bm) = (
-                        g.lmix.raw_block_at(0, ntau as i64 - m)[0],
-                        w.lmix.raw_block_at(0, ntau as i64 - m)[0],
-                        b.lmix.raw_block_at(0, ntau as i64 - m)[0],
-                    );
-                    dev[2] = dev[2].max((a - wm).abs());
-                    scale[2] = scale[2].max((wm - bm).abs());
+                    for ((x, y), z) in g
+                        .lmix
+                        .raw_block_at(0, ntau as i64 - m)
+                        .iter()
+                        .zip(w.lmix.raw_block_at(0, ntau as i64 - m))
+                        .zip(b.lmix.raw_block_at(0, ntau as i64 - m))
+                    {
+                        dev[2] = dev[2].max((*x - *y).abs());
+                        scale[2] = scale[2].max((*y - *z).abs());
+                    }
                 }
             }
             for i in 0..3 {
@@ -4360,7 +4550,7 @@ fn check_green_order2_at_every_step(grid: (usize, usize, usize, f64, f64), tol: 
 /// boundary convolution of the kernels).
 #[test]
 fn chain_green_order2_matches_the_kernels_at_every_step() {
-    check_green_order2_at_every_step((8, 64, 3, 5.0, 0.05), [1.0e-9, 1.0e-9, 2.0e-6]);
+    check_green_order2_at_every_step(false, (8, 64, 3, 5.0, 0.05), [1.0e-9, 1.0e-9, 2.0e-6]);
 }
 
 /// [`check_green_order2_at_every_step`] on a fine grid (`k = 5`: the
@@ -4370,5 +4560,788 @@ fn chain_green_order2_matches_the_kernels_at_every_step() {
 #[test]
 #[ignore = "the chain evaluator over the fine grid: minutes in a debug build, seconds in a release build"]
 fn chain_green_order2_matches_the_kernels_at_every_step_fine_grid() {
-    check_green_order2_at_every_step((24, 64, 5, 5.0, 0.025), [1.0e-8; 3]);
+    check_green_order2_at_every_step(false, (24, 64, 5, 5.0, 0.025), [1.0e-8; 3]);
+}
+
+/// [`check_sigma_order2_at_every_step`] on the two-band model (nine
+/// matrix sectors, `224` skeletons at the order 2) on a fine grid
+/// (`k = 5`, the time step `0.025`). The deviations of the chain
+/// against the kernels are the start-up rows (of the imaginary axis in
+/// `dtau E`, of the lesser rows of the first steps in `h E`), larger
+/// than on one state by the spread of the sector energies: they fall
+/// with both steps (the lesser and mixed rows `2.0e-6` and `7.2e-5` on
+/// the grid `8 x 48` of the time step `0.05`). A heavy gate (the
+/// matrix chain evaluator on every entry of every step). Measured
+/// (release): `1.0e-10`, `5.0e-10`, `5.6e-8`; eight minutes.
+#[test]
+#[ignore = "heavy gate (release): the matrix chain evaluator of the 224 skeletons of the order 2 on every entry of every step"]
+fn chain_twoband_sigma_order2_matches_the_kernels_at_every_step() {
+    check_sigma_order2_at_every_step(true, (16, 96, 5, 5.0, 0.025), [1.0e-8, 1.0e-7, 1.0e-5]);
+}
+
+/// [`check_green_order2_at_every_step`] on the two-band model (nine
+/// matrix sectors, both Green's function vertices of the up spin) on a
+/// fine grid (`k = 5`, the time step `0.025`; the mixed rows are
+/// `3.2e-5` on the grid `8 x 48` of the time step `0.05`): a heavy
+/// gate (the matrix chain evaluator on every entry of every step).
+/// Measured (release): `5.5e-9`, `4.8e-9`, `2.9e-8`; three minutes.
+#[test]
+#[ignore = "heavy gate (release): the matrix chain evaluator of the Green's function loops on every entry of every step"]
+fn chain_twoband_green_order2_matches_the_kernels_at_every_step() {
+    check_green_order2_at_every_step(true, (16, 96, 5, 5.0, 0.025), [5.0e-7, 5.0e-7, 3.0e-6]);
+}
+
+// ------------------------------------------------------------------
+// The chain evaluator on sectors of several states: the element reads
+// against the block reads of the native kernels and against the scalar
+// reads on one state (the gates of the evaluator itself on the
+// two-band model are the "every step" gates above).
+// ------------------------------------------------------------------
+
+/// The element reads of the propagators of the two-band fixture
+/// against the block reads of the native kernels: every pair of points
+/// (inside and outside the triangle), every element.
+#[test]
+fn element_reads_match_the_native_block_reads() {
+    let fx = setup_2b();
+    let (nt, ntau) = (fx.nt as i64, fx.ntau as i64);
+    let mut worst = 0.0f64;
+    let mut see = |x: Complex, y: Complex| worst = worst.max((x - y).abs());
+    for g in &fx.pp_g {
+        let d = g.size1;
+        let mut blk = vec![Complex::ZERO; d * d];
+        for n in 0..=nt {
+            for j in 0..=nt {
+                crate::oca::psc_blk_into(g, n, j, d, &mut blk);
+                for mu in 0..d {
+                    for nu in 0..d {
+                        see(super::gtr_el(g, n, j, mu, nu), blk[mu * d + nu]);
+                    }
+                }
+                crate::oca::pls_blk_into(g, j, n, d, &mut blk);
+                for mu in 0..d {
+                    for nu in 0..d {
+                        see(super::les_el(g, j, n, mu, nu), blk[mu * d + nu]);
+                    }
+                }
+            }
+            for m in 0..=ntau {
+                crate::oca::ptv_dir_blk(g, n, m, d, &mut blk);
+                for mu in 0..d {
+                    for nu in 0..d {
+                        see(super::tv_el(g, n, m, mu, nu), blk[mu * d + nu]);
+                    }
+                }
+                crate::oca::ptv_blk_into(g, m, n, d, &mut blk);
+                for mu in 0..d {
+                    for nu in 0..d {
+                        see(super::vt_el(g, m, n, mu, nu), blk[mu * d + nu]);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("element reads vs the native block reads (two-band): worst {worst:.3e}");
+    assert!(
+        worst == 0.0,
+        "the element reads deviate from the native block reads by {worst:.3e}"
+    );
+}
+
+/// The element reads on sectors of one state against the scalar reads
+/// (the single-band fixture): the propagators and the bath line, every
+/// pair of points.
+#[test]
+fn element_reads_match_the_scalar_reads_on_one_state() {
+    let fx = setup_at_tau(0.1, 16, 32);
+    let (nt, ntau) = (fx.nt as i64, fx.d1.ntau as i64);
+    for g in &fx.pp_g {
+        for n in 0..=nt {
+            for j in 0..=nt {
+                assert_eq!(
+                    super::gtr_el(g, n, j, 0, 0),
+                    super::gtr(g, n, j),
+                    "gtr ({n}, {j})"
+                );
+                assert_eq!(
+                    super::les_el(g, j, n, 0, 0),
+                    super::les_pp(g, j, n),
+                    "les ({j}, {n})"
+                );
+            }
+            for m in 0..=ntau {
+                assert_eq!(
+                    super::tv_el(g, n, m, 0, 0),
+                    super::tv_pp(g, n, m),
+                    "tv ({n}, {m})"
+                );
+                assert_eq!(
+                    super::vt_el(g, m, n, 0, 0),
+                    super::vt_pp(g, m, n),
+                    "vt ({m}, {n})"
+                );
+            }
+        }
+    }
+    for n in 0..=nt {
+        for j in 0..=nt {
+            assert_eq!(
+                super::gtr_c_el(&fx.d1, n, j, 0, 0),
+                super::gtr_c(&fx.d1, n, j),
+                "bath gtr ({n}, {j})"
+            );
+            assert_eq!(
+                super::les_c_el(&fx.d1, j, n, 0, 0),
+                super::les_c(&fx.d1, j, n),
+                "bath les ({j}, {n})"
+            );
+        }
+        for m in 0..=ntau {
+            assert_eq!(
+                super::tv_c_el(&fx.d1, n, m, 0, 0),
+                super::tv_c(&fx.d1, n, m),
+                "bath tv ({n}, {m})"
+            );
+            assert_eq!(
+                super::vt_c_el(&fx.d1, m, n, 0, 0),
+                super::vt_c(&fx.d1, m, n),
+                "bath vt ({m}, {n})"
+            );
+        }
+    }
+}
+
+/// The chain evaluator of the order `order` of the self-energy on the
+/// Matsubara axis of the two-band model against the equilibrium
+/// evaluator `xca_dlr` (validated against TRIQS/xca), the analogue of
+/// [`atom_deviation`] for sectors of several states: with every
+/// internal vertex on the Matsubara axis the left-mixing component of
+/// the step 0 is `Sigma^lceil(0, tau) = i xi Sigma^M(tau)` per sector,
+/// a block on the states of the sector. The chain evaluator runs on
+/// the propagators of the stationary two-band state
+/// ([`with_stationary_state_2b`]), their row 0 set from the Matsubara
+/// components again: the entries of the step 0 read the row 0 and the
+/// Matsubara components only, and the start routine of the Dyson
+/// equation computes the rows `0..=k` by its quadrature along the
+/// Matsubara axis (the deviation of the row 0 from `i xi` times the
+/// Matsubara components is printed). `xca_dlr` runs on the atomic
+/// propagators of the model (the Matsubara components of the state) and
+/// the bath of the state as a pole form. Returns the worst deviation
+/// per time, relative to the largest entry of `xca_dlr` at that time
+/// over the sectors; the times are `tau = beta / 4, beta / 2,
+/// 3 beta / 4`.
+fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
+    use super::chain::{SigmaSkeleton, Tables, entry_blocks};
+    use crate::xca_bridge::{Model, evaluate};
+    use crate::xca_dlr::evaluator::Evaluator;
+    use crate::xca_dlr::imtime::ImTimeOps;
+    use crate::xca_dlr::sectors::atomic_ppgf;
+    // the cutoff covers the poles of the order 3
+    const W_MAX: f64 = 24.0;
+    const EPS: f64 = 1.0e-12;
+    let kt = 3;
+    with_stationary_state_2b(
+        (kt, ntau, kt, 5.0, 0.05),
+        |sols, ints, (nt, ntau, kt, beta, h)| {
+            let [_, _, s3, ..] = sols;
+            let ns = s3.hs.ns();
+            // the left-mixing row 0 of the propagators of the state against
+            // `i xi` times their Matsubara components (the relation of a
+            // stationary state): the start routine of the Dyson equation
+            // computes the rows 0..=k again, by its quadrature along the
+            // Matsubara axis
+            let mut gap = 0.0f64;
+            for s in 0..ns {
+                let d = s3.hs.sectors[s].dim;
+                let xi = Complex::new(0.0, s3.hs.sectors[s].sig.as_i64() as f64);
+                for m in 0..=ntau {
+                    let mat = s3.pp_g[s].mat.block(ntau - m);
+                    for mu in 0..d {
+                        for nu in 0..d {
+                            let v = super::tv_el(&s3.pp_g[s], 0, m as i64, mu, nu);
+                            gap = gap.max((v - xi * mat[mu * d + nu]).abs());
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "two-band Matsubara axis, order {order}, ntau {ntau}: the left-mixing row 0 of the state against i xi times the Matsubara component: worst {gap:.3e}"
+            );
+            // the entries of the step 0 read the row 0 and the Matsubara
+            // components only: the row 0 from the Matsubara component (as
+            // `set_t0` sets it) lets the comparison measure the chain
+            // evaluator alone
+            s3.set_t0();
+            let hs = &s3.hs;
+            let kt = kt as i64;
+            let model = Model::new(hs, &twoband_hamiltonian(nt), -1).unwrap();
+            let itops = ImTimeOps::new(beta, beta * W_MAX, EPS);
+            let (g0, _) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
+            // the atomic propagators of `xca_dlr` on the grid points against
+            // the Matsubara components of the state (the same functions when
+            // the blocks are on the same states in the same order)
+            let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
+            let grid_on = evaluate(&itops, &model.fock, &g0, &taus);
+            let mut gap = 0.0f64;
+            let mut scale = 0.0f64;
+            for s in 0..ns {
+                let d = hs.sectors[s].dim;
+                let on = &grid_on[model.block_of_sector[s]];
+                for m in 0..=ntau {
+                    for e in 0..d * d {
+                        let v = s3.pp_g[s].mat.block(m)[e];
+                        gap = gap.max((v - on[m * d * d + e]).abs());
+                        scale = scale.max(v.abs());
+                    }
+                }
+            }
+            eprintln!(
+                "two-band Matsubara axis, order {order}, ntau {ntau}: the Matsubara components of the state against the atomic propagators of xca_dlr: worst {gap:.3e} of {scale:.3e}"
+            );
+            assert!(
+                gap < 1.0e-10,
+                "the Matsubara components of the state are not the atomic propagators of xca_dlr on the same states in the same order: {gap:.3e}"
+            );
+            // the bath of the state as a pole form, one pole per flavour
+            let n = model.fock.n;
+            let (eps_b, v_b) = TWOBAND_BATH;
+            let (mut poles, mut coeffs) = (Vec::new(), Vec::new());
+            for orb in 0..2usize {
+                for spin in 0..2usize {
+                    // the flavour of the Fock space of `xca_dlr` is the
+                    // operator of the Hilbert space
+                    let a = hs.flavor(orb, spin, false);
+                    poles.push(eps_b[2 * orb + spin]);
+                    let mut c = vec![Complex::ZERO; n * n];
+                    let v = v_b[2 * orb + spin];
+                    c[a * n + a] = Complex::new(v * v, 0.0);
+                    coeffs.push(c);
+                }
+            }
+            let mut ev = Evaluator::new(&itops, &model.fock, &poles, &coeffs).unwrap();
+            let sigma = ev.self_energy_order(&g0, order).unwrap();
+            let taus_idx: Vec<usize> = (1..=3).map(|q| ntau * q / 4).collect();
+            let taus_q: Vec<f64> = taus_idx
+                .iter()
+                .map(|&j| beta * j as f64 / ntau as f64)
+                .collect();
+            let dlr = evaluate(&itops, &model.fock, &sigma, &taus_q);
+            // the chain evaluator on the left-mixing row of the step 0
+            let lines = super::skeleton::lines(ints, None);
+            let sks: Vec<SigmaSkeleton<'_>> = super::skeleton::sigma_m(hs, &lines, order)
+                .iter()
+                .map(|d| SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
+                .collect();
+            eprintln!(
+                "[progress] two-band Matsubara axis, order {order}, ntau {ntau}: {} skeletons",
+                sks.len()
+            );
+            let integ = Integrator::new(kt);
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            let mut tables = Tables::new(
+                kt,
+                ntau as i64,
+                beta,
+                s3.rt_twotime_tol,
+                s3.rt_twotime_max_rank,
+            );
+            // per sector and time: the block of the chain evaluator
+            let mut rec: Vec<Vec<Vec<Complex>>> = (0..ns)
+                .map(|s| {
+                    (0..taus_idx.len())
+                        .map(|_| vec![Complex::ZERO; hs.sectors[s].dim.pow(2)])
+                        .collect()
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            for (i, sk) in sks.iter().enumerate() {
+                let ks = tables.kernels(&sk.chain);
+                for (q, &j) in taus_idx.iter().enumerate() {
+                    for c in entry_blocks(
+                        &sk.chain,
+                        &ks,
+                        "lmix",
+                        0,
+                        j as i64,
+                        ntau as i64,
+                        sk.xi,
+                        &mut cache,
+                        &integ,
+                    ) {
+                        for (r, v) in c.value.iter().enumerate() {
+                            rec[sk.out][q][r] += *v;
+                        }
+                    }
+                }
+                if i % 256 == 255 {
+                    eprintln!(
+                        "[progress] two-band Matsubara axis, order {order}, ntau {ntau}: {}/{}, {:.1} s",
+                        i + 1,
+                        sks.len(),
+                        start.elapsed().as_secs_f32()
+                    );
+                }
+            }
+            assert_eq!(
+                tables.coarse, 0,
+                "the grid resolves the Matsubara components"
+            );
+            let mut worst = vec![0.0f64; taus_idx.len()];
+            for s in 0..ns {
+                let d2 = hs.sectors[s].dim.pow(2);
+                let on = &dlr[model.block_of_sector[s]];
+                let xi = hs.sectors[s].sig.as_i64() as f64;
+                for q in 0..taus_idx.len() {
+                    let large = (0..d2).map(|e| on[q * d2 + e].abs()).fold(0.0f64, f64::max);
+                    for e in 0..d2 {
+                        let want = Complex::new(0.0, xi) * on[q * d2 + e];
+                        worst[q] = worst[q].max((rec[s][q][e] - want).abs() / large.max(1.0e-300));
+                    }
+                }
+            }
+            let shown: Vec<String> = worst.iter().map(|r| format!("{r:.3e}")).collect();
+            eprintln!(
+                "two-band Matsubara axis, order {order} ntau {ntau}: {} skeletons, worst relative deviation per time {shown:?}, {:.1} s",
+                sks.len(),
+                start.elapsed().as_secs_f32()
+            );
+            worst
+        },
+    )
+}
+
+/// The matrix chain evaluator against the equilibrium evaluator
+/// `xca_dlr` (validated against TRIQS/xca) on the Matsubara axis of
+/// the two-band model: [`recursion_matches_xca_dlr_on_the_matsubara_axis`]
+/// for sectors of several states ([`twoband_matsubara_deviation`]).
+/// Order 1 has no integral: every block is the `i xi` times the
+/// Matsubara self-energy of `xca_dlr`, element by element (the sectors
+/// on the same states in the same order, the flavours of the bath the
+/// operators of the Hilbert space). Orders 2 and 3 follow up to the
+/// error of the imaginary-time grid: below `FINE` on the fine grid, at
+/// least `DROP` lower than on the coarse grid. Measured (release):
+/// order 1 `6.0e-12`; order 2 `1.2e-5` then `4.2e-7`; order 3 `1.6e-4`
+/// then `6.0e-6` (26 to 30 per halving); half a minute.
+#[test]
+#[ignore = "heavy gate (release): the 4224 skeletons of the order 3 on two imaginary-time grids"]
+fn chain_twoband_matches_xca_dlr_on_the_matsubara_axis() {
+    const DROP: f64 = 16.0;
+    for (order, fine) in [(1usize, 1.0e-10f64), (2, 1.0e-5), (3, 1.0e-4)] {
+        let coarse = twoband_matsubara_deviation(order, 48);
+        let fine_dev = twoband_matsubara_deviation(order, 96);
+        for q in 0..coarse.len() {
+            assert!(fine_dev[q] < fine, "order {order}, time {q}: {fine_dev:?}");
+            if order > 1 {
+                assert!(
+                    fine_dev[q] * DROP <= coarse[q],
+                    "order {order}, time {q}: {coarse:?} against {fine_dev:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The columns of the lesser and the left-mixing entries of the chain
+/// evaluator ([`super::chain::entry_column`], the production path of
+/// [`super::chain::add_skeletons`]) are the entries one by one
+/// ([`super::chain::entry_blocks`]): the same cuts, every block equal
+/// to the number. The levels of a cut do not depend on the output
+/// point; the left-mixing entries before [`super::chain::column_start`]
+/// take another arc and are left out. On the stationary state of the
+/// model (`twoband`: sectors of several states), the orders 1 to 3,
+/// one skeleton in `strides[order - 1]` of every order, every step,
+/// the start steps included, and every entry.
+fn check_columns_of_entries(
+    twoband: bool,
+    grid: (usize, usize, usize, f64, f64),
+    strides: [usize; 3],
+) {
+    let start = std::time::Instant::now();
+    on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
+        let [_, _, s3, ..] = sols;
+        let integ = Integrator::new(kt as i64);
+        let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+        let lines = super::skeleton::lines(ints, None);
+        let name = if twoband { "two-band" } else { "single-band" };
+        // the entries compared block by block, and the left-mixing
+        // entries before the columns
+        let (mut compared, mut left_out) = (0usize, 0usize);
+        for order in 1..=3usize {
+            let diagrams = super::skeleton::sigma_m(&s3.hs, &lines, order);
+            for (i, d) in diagrams
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % strides[order - 1] == 0)
+            {
+                let sk = super::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g);
+                let mut tables = super::chain::Tables::new(
+                    nt as i64,
+                    ntau as i64,
+                    beta,
+                    s3.rt_twotime_tol,
+                    s3.rt_twotime_max_rank,
+                );
+                let ks = tables.kernels(&sk.chain);
+                for tstp in 0..=nt as i64 {
+                    for which in ["les", "lmix"] {
+                        let (lo, hi) = if which == "les" {
+                            (0usize, tstp as usize)
+                        } else {
+                            (super::chain::column_start(kt, ntau), ntau)
+                        };
+                        let column = super::chain::entry_column(
+                            &sk.chain,
+                            &ks,
+                            which,
+                            tstp,
+                            ntau as i64,
+                            sk.xi,
+                            &mut cache,
+                            &integ,
+                        );
+                        for j in lo..=hi {
+                            let entries = super::chain::entry_blocks(
+                                &sk.chain,
+                                &ks,
+                                which,
+                                tstp,
+                                j as i64,
+                                ntau as i64,
+                                sk.xi,
+                                &mut cache,
+                                &integ,
+                            );
+                            assert_eq!(
+                                column.len(),
+                                entries.len(),
+                                "{which}, order {order}, step {tstp}, entry {j}: the cuts differ in number"
+                            );
+                            for (c, e) in column.iter().zip(&entries) {
+                                assert_eq!(
+                                    c.cut, e.cut,
+                                    "{which}, order {order}, step {tstp}, entry {j}: a cut differs"
+                                );
+                                assert_eq!(
+                                    c.values[j], e.value,
+                                    "{which}, order {order}, step {tstp}, entry {j}, cut {:?}: the column and the entry differ",
+                                    c.cut
+                                );
+                            }
+                            compared += 1;
+                        }
+                        if which == "lmix" {
+                            left_out += lo;
+                        }
+                    }
+                }
+                eprintln!(
+                    "[progress] columns of entries, {name}: order {order}, skeleton {i} of {}: {compared} entries compared, {left_out} left out, {:.1} s",
+                    diagrams.len(),
+                    start.elapsed().as_secs_f32()
+                );
+            }
+        }
+        eprintln!(
+            "columns of entries, {name}: {compared} entries compared block by block, {left_out} left-mixing entries before the columns, {:.1} s",
+            start.elapsed().as_secs_f32()
+        );
+    });
+}
+
+/// [`check_columns_of_entries`] on the stationary state of one state
+/// per sector: every skeleton of the orders 1 and 2, one in four of
+/// the order 3 (the cuts are the same for every skeleton of an order).
+/// Measured: two seconds in release, fifteen in debug.
+#[test]
+fn columns_of_entries_are_the_entries() {
+    check_columns_of_entries(false, (8, 32, 3, 5.0, 0.05), [1, 1, 4]);
+}
+
+/// [`check_columns_of_entries`] on every skeleton of the stationary
+/// state of one state per sector, then on one in a stride of the large
+/// sets of the two-band model (sectors of several states). Measured
+/// (release): sixteen seconds.
+#[test]
+#[ignore = "heavy gate (release): every skeleton of the single-band model and a stride of the two-band one, entry by entry"]
+fn columns_of_entries_are_the_entries_all_skeletons() {
+    check_columns_of_entries(false, (8, 32, 3, 5.0, 0.05), [1, 1, 1]);
+    check_columns_of_entries(true, (4, 48, 3, 5.0, 0.05), [16, 8, 64]);
+}
+
+/// The orders >= 3 of `Solver::Xca` through the solver on the two-band
+/// model: the self-energy of the order-3 solver beyond that of the
+/// order-2 one (`update_sigma`) is the chain evaluator of the order-3
+/// skeletons on the same propagators ([`chain::add_skeletons`]) -- the
+/// wiring of `set_sigma_tstp_xca` with the operators as blocks on the
+/// states of the sectors (the single-band wiring is gated by
+/// `solver::tests::realtime_sigma_order3_is_the_chain_evaluator`).
+/// Every entry of the last step of the grid is compared, entry by
+/// entry of the blocks; the deviation is judged against the larger of
+/// the orders-1 and 2 part (cancelled in the difference) and the
+/// order-3 part itself. A heavy gate: the matrix chain evaluator of
+/// the 4224 skeletons of the order 3 twice (through the solver and
+/// alone) on the grid `4 x 48`, the smallest whose Matsubara
+/// components are resolved. Measured (release): the deviation
+/// `1.1e-15`; about a minute.
+#[test]
+#[ignore = "heavy gate (release): the matrix chain evaluator of the order-3 self-energy twice over 4224 skeletons"]
+fn twoband_realtime_sigma_order3_is_the_chain_evaluator() {
+    use kadanoffbaym::types::PseudoGreen;
+    on_stationary_state(
+        true,
+        (4, 48, 3, 5.0, 0.05),
+        |sols, ints, (nt, ntau, kt, beta, h)| {
+            let [_, s2, s3, ..] = sols;
+            let tstp = nt as i64;
+            let start = std::time::Instant::now();
+            for (order, sol) in [(2, &mut *s2), (3, &mut *s3)] {
+                sol.update_sigma(tstp, ints);
+                eprintln!(
+                    "[progress] two-band order 3 through the solver: update_sigma at the order {order}, {:.1} s",
+                    start.elapsed().as_secs_f32()
+                );
+            }
+
+            // the order-3 part alone: the chain evaluator on the same
+            // propagators, into fresh buffers
+            let lines = super::skeleton::lines(ints, None);
+            let sks: Vec<super::chain::SigmaSkeleton<'_>> =
+                super::skeleton::sigma_m(&s3.hs, &lines, 3)
+                    .iter()
+                    .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
+                    .collect();
+            let ns = s3.hs.ns();
+            let mut buf: Vec<PseudoGreen> = (0..ns)
+                .map(|s| {
+                    let dim = s3.hs.sectors[s].dim as i64;
+                    let contour =
+                        Contour::new(nt as i64, ntau as i64, dim, dim, nt as f64 * h, beta);
+                    PseudoGreen::new(&contour, s3.hs.sectors[s].sig, Complex::ZERO)
+                })
+                .collect();
+            let integ = Integrator::new(kt as i64);
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            let mut tables = super::chain::Tables::new(
+                tstp.max(kt as i64),
+                ntau as i64,
+                beta,
+                s3.rt_twotime_tol,
+                s3.rt_twotime_max_rank,
+            );
+            // skeleton by skeleton in batches (the progress) through one
+            // set of tables
+            let mut done = 0usize;
+            for batch in sks.chunks(64) {
+                super::chain::add_skeletons(tstp, batch, &mut tables, &integ, &mut cache, &mut buf);
+                done += batch.len();
+                eprintln!(
+                    "[progress] two-band order 3, the chain evaluator alone: {done}/{} skeletons, {:.1} s",
+                    sks.len(),
+                    start.elapsed().as_secs_f32()
+                );
+            }
+            assert_eq!(
+                tables.coarse, 0,
+                "the grid resolves the Matsubara components"
+            );
+
+            // entry by entry of the blocks on the states of the sector
+            let (mut worst, mut scale, mut scale12) = (0.0f64, 0.0f64, 0.0f64);
+            let mut note = |through: Complex, alone: Complex, low: Complex| {
+                assert!(
+                    through.re.is_finite()
+                        && through.im.is_finite()
+                        && alone.re.is_finite()
+                        && alone.im.is_finite(),
+                    "{through:?} vs {alone:?}"
+                );
+                scale = scale.max(alone.abs());
+                scale12 = scale12.max(low.abs());
+                worst = worst.max((through - alone).abs());
+            };
+            for s in 0..ns {
+                let (c, k, o) = (&buf[s], &s3.pp_sigma[s], &s2.pp_sigma[s]);
+                for j in 0..=tstp {
+                    for ((x, y), z) in c
+                        .ret
+                        .raw_block_at(tstp, j)
+                        .iter()
+                        .zip(k.ret.raw_block_at(tstp, j))
+                        .zip(o.ret.raw_block_at(tstp, j))
+                    {
+                        note(*y - *z, *x, *z);
+                    }
+                    for ((x, y), z) in c
+                        .less
+                        .raw_block_at(j, tstp)
+                        .iter()
+                        .zip(k.less.raw_block_at(j, tstp))
+                        .zip(o.less.raw_block_at(j, tstp))
+                    {
+                        note(*y - *z, *x, *z);
+                    }
+                }
+                for m in 0..=ntau as i64 {
+                    for ((x, y), z) in c
+                        .lmix
+                        .raw_block_at(tstp, m)
+                        .iter()
+                        .zip(k.lmix.raw_block_at(tstp, m))
+                        .zip(o.lmix.raw_block_at(tstp, m))
+                    {
+                        note(*y - *z, *x, *z);
+                    }
+                }
+            }
+            eprintln!(
+                "[two-band order 3 self-energy, grid 4 x 48] the order-3 part: magnitude {scale:.3e}, the orders 1 and 2: {scale12:.3e}, deviation {:.3e}",
+                worst / scale.max(scale12)
+            );
+            assert!(
+                scale > 1.0e-14,
+                "the order-3 part of the self-energy is zero"
+            );
+            assert!(
+                worst <= 1.0e-12 * scale.max(scale12),
+                "relative deviation {:.3e}",
+                worst / scale.max(scale12)
+            );
+        },
+    );
+}
+
+/// The orders >= 3 of `Solver::Xca` through the solver on the two-band
+/// model: the Green's functions of the order-3 solver beyond those of
+/// the order-2 one (`get_spgf`) are the chain evaluator of the order-3
+/// loops on the same propagators ([`chain::add_green_tstp_chain`]) --
+/// the wiring of `get_spgf_xca` with the operators as blocks on the
+/// states of the sectors (the single-band wiring is gated by
+/// `solver::tests::realtime_green_order3_is_the_chain_evaluator`).
+/// Both Green's function vertices of the up spin, every entry of the
+/// last step of the grid; the deviation is judged as in
+/// [`twoband_realtime_sigma_order3_is_the_chain_evaluator`]. A heavy
+/// gate: the matrix chain evaluator of the 1056 loops of the order 3
+/// (those of both Green's function vertices of the up spin) twice on
+/// the grid `4 x 48`. Measured (release): the deviation `8.7e-16`;
+/// about three quarters of a minute.
+#[test]
+#[ignore = "heavy gate (release): the matrix chain evaluator of the order-3 loops twice over 1056 loops"]
+fn twoband_realtime_green_order3_is_the_chain_evaluator() {
+    use kadanoffbaym::types::GreenTimeStep;
+    on_stationary_state(
+        true,
+        (4, 48, 3, 5.0, 0.05),
+        |sols, ints, (nt, ntau, kt, beta, h)| {
+            let [_, s2, s3, ..] = sols;
+            let tstp = nt as i64;
+            let start = std::time::Instant::now();
+            let verts = verts_up(&s3.hs, 2);
+            let g2 = s2.get_spgf(&verts, tstp, ints);
+            eprintln!(
+                "[progress] two-band order 3 through the solver: get_spgf at the order 2, {:.1} s",
+                start.elapsed().as_secs_f32()
+            );
+            let g3 = s3.get_spgf(&verts, tstp, ints);
+            eprintln!(
+                "[progress] two-band order 3 through the solver: get_spgf at the order 3, {:.1} s",
+                start.elapsed().as_secs_f32()
+            );
+
+            // the order-3 part alone: the chain evaluator on the same
+            // propagators, into fresh time steps
+            let lines = super::skeleton::lines(ints, None);
+            let loops: Vec<super::chain::GreenLoop> =
+                super::skeleton::green_k(&s3.hs, &verts, &lines, 3)
+                    .expect("fermionic lines only")
+                    .iter()
+                    .map(|g| super::chain::GreenLoop::from_green_k(g, &s3.pp_g))
+                    .collect();
+            eprintln!(
+                "[progress] two-band order 3: {} loops through the chain evaluator alone",
+                loops.len()
+            );
+            let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+            let mut buf: Vec<GreenTimeStep> = (0..verts.len())
+                .map(|_| empty_green_step(&contour, tstp))
+                .collect();
+            let integ = Integrator::new(kt as i64);
+            let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
+            super::chain::add_green_tstp_chain(
+                tstp,
+                &loops,
+                beta,
+                kt as i64,
+                &integ,
+                &mut cache,
+                s3.rt_twotime_tol,
+                s3.rt_twotime_max_rank,
+                &mut buf,
+            );
+            eprintln!(
+                "[progress] two-band order 3: the chain evaluator alone done, {:.1} s",
+                start.elapsed().as_secs_f32()
+            );
+
+            // entry by entry of the blocks (one per Green's function vertex)
+            let (mut worst, mut scale, mut scale12) = (0.0f64, 0.0f64, 0.0f64);
+            let mut note = |through: Complex, alone: Complex, low: Complex| {
+                assert!(
+                    through.re.is_finite()
+                        && through.im.is_finite()
+                        && alone.re.is_finite()
+                        && alone.im.is_finite(),
+                    "{through:?} vs {alone:?}"
+                );
+                scale = scale.max(alone.abs());
+                scale12 = scale12.max(low.abs());
+                worst = worst.max((through - alone).abs());
+            };
+            for ((a3, a2), b) in g3.iter().zip(&g2).zip(&buf) {
+                for j in 0..=tstp {
+                    for ((x, y), z) in a3
+                        .ret
+                        .raw_block_at(tstp, j)
+                        .iter()
+                        .zip(b.ret.raw_block_at(tstp, j))
+                        .zip(a2.ret.raw_block_at(tstp, j))
+                    {
+                        note(*x - *z, *y, *z);
+                    }
+                    for ((x, y), z) in a3
+                        .less
+                        .raw_block_at(j, tstp)
+                        .iter()
+                        .zip(b.less.raw_block_at(j, tstp))
+                        .zip(a2.less.raw_block_at(j, tstp))
+                    {
+                        note(*x - *z, *y, *z);
+                    }
+                }
+                for m in 0..=ntau as i64 {
+                    for ((x, y), z) in a3
+                        .lmix
+                        .raw_block_at(0, m)
+                        .iter()
+                        .zip(b.lmix.raw_block_at(0, m))
+                        .zip(a2.lmix.raw_block_at(0, m))
+                    {
+                        note(*x - *z, *y, *z);
+                    }
+                }
+            }
+            eprintln!(
+                "[two-band order 3 loops, grid 4 x 48] the order-3 part: magnitude {scale:.3e}, the orders 1 and 2: {scale12:.3e}, deviation {:.3e}",
+                worst / scale.max(scale12)
+            );
+            assert!(
+                scale > 1.0e-14,
+                "the order-3 part of the Green's function is zero"
+            );
+            assert!(
+                worst <= 1.0e-12 * scale.max(scale12),
+                "relative deviation {:.3e}",
+                worst / scale.max(scale12)
+            );
+        },
+    );
 }

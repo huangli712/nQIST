@@ -1,8 +1,8 @@
 // Project : nQIST (real-time XCA)
 // File    : src/xca_rt/chain.rs
 // Purpose : the chain evaluator of the general-order real-time XCA
-//           (scalar blocks): the production counterpart of the
-//           reference recursion (`recursion.rs`, tests).
+//           (blocks): the production counterpart of the reference
+//           recursion (`recursion.rs`, tests, scalar blocks).
 //
 //           Every kernel between two vertices of a skeleton - a
 //           propagator between consecutive ones, a bath line between
@@ -43,24 +43,49 @@
 //           grid. The start-ups of the two evaluators differ in the
 //           Matsubara rows below `k` only.
 //
+//           On the Matsubara axis a block reads no point outside its
+//           interval: one shorter than `k` is integrated on the fine
+//           sub-grid of the reference recursion, the kernel factor and
+//           the level interpolated from `k + 1` coarse nodes inside the
+//           axis (the start-up rows would read the kernel at negative
+//           distances, where an ill-conditioned fit puts spurious large
+//           poles: the grid must resolve the components,
+//           [`imaginary`], their pole forms being interpolated factor
+//           by factor).
+//
+//           Blocks. Every sector of the model may hold several states: a
+//           propagator is then a matrix on them, fitted as one kernel
+//           over the pairs (point, state), and the operator of a vertex
+//           is the block that joins the states in front of the vertex
+//           to those behind it. The chain value is the ordered product
+//           of the operators and the propagators: a self-energy is the
+//           block of the output sector (its row the state at the top,
+//           its column the state at the base), a loop the trace over
+//           the sector it closes in. With one state per sector (a
+//           single-band model) the products run in the order of the
+//           scalar evaluator.
+//
 //           The cut values are assembled into the component exactly
 //           as those of the reference (`arc::assemble`).
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::{ContourGreen, GreenTimeStep, PseudoGreen};
 use kadanoffbaym::weights::Integrator;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::xca_dlr::compress::{self, SumOfPoles};
 use super::super::xca_dlr::grid;
 use super::super::xca_dlr::imtime::ImTimeOps;
+#[cfg(test)]
+use super::arc::CutValue;
 use super::arc::{
-    Arc, Chain, CutValue, Pt, Seg, WeightCache, Weights, arc_of, assemble, assignments, cut_of,
-    cut_phase, green_full, read_loop_pt, read_pt,
+    Arc, Chain, Pt, Seg, WeightCache, Weights, arc_of, assignments, cut_factor, cut_of, cut_phase,
+    green_full, read_loop_pt_el, read_pt_el, same_stretch,
 };
-use super::twotime::{LowRank, fit_kernel};
-use super::{gtr, gtr_c, les_c, les_pp, tv_c, tv_pp, vt_c, vt_pp};
+use super::twotime::{LowRank, fit_kernel, fit_kernel_strided};
+use super::{gtr_c_el, gtr_el, les_c_el, les_el, tv_c_el, tv_el, vt_c_el, vt_el};
 
 /// Bracket steps adapol may try when the pole form of a Matsubara
 /// component is compressed.
@@ -69,6 +94,46 @@ const UPWIND_STEPS: usize = 4;
 /// The separable forms of one two-point function on every ordered
 /// pair of the blocks of the fitted arc.
 type Table = Vec<Vec<Option<LowRank>>>;
+
+/// What the fit of a block pair depends on ([`table`]): the two-point
+/// function (the address of its storage, and how it is read: `kind` 0
+/// a propagator, 1 a bath line along the chain, 2 one running back
+/// across the cut of a loop), whether the loops or the self-energy read
+/// it (`loops`), the two blocks by segment and by their first and last
+/// point, the region of the pair that is fitted, and -- the one thing
+/// beyond the points that the read of two real blocks takes from the
+/// indices of the blocks -- whether the blocks from the first to the
+/// second all lie on the real axis ([`same_stretch`]). Two pairs with
+/// one key are one fit.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PairKey {
+    f: usize,
+    kind: u8,
+    loops: bool,
+    seg: (Seg, Seg),
+    ext: ((i64, i64), (i64, i64)),
+    same_stretch: bool,
+    lower: bool,
+    upper: bool,
+    square: bool,
+    /// an imaginary pair read at the distance complement to `beta`
+    reflect: bool,
+}
+
+/// The block pairs fitted in one step, by [`PairKey`]: the separable
+/// form and whether the grid resolves it (see [`imaginary`]). The
+/// tables fitted in one step share one, so that the pairs of two arcs
+/// that are the same pair of blocks -- those the three components of
+/// the loops share, the windows of the entries of one step -- are
+/// fitted once. A clone shares the entries.
+#[derive(Clone)]
+pub(crate) struct Fits(RefCell<HashMap<PairKey, (Rc<LowRank>, bool)>>);
+
+impl Fits {
+    fn new() -> Fits {
+        Fits(RefCell::new(HashMap::new()))
+    }
+}
 
 /// The separable forms of the two-point functions of one step on the
 /// full blocks of a fitted arc: one table per propagator and per bath
@@ -98,6 +163,9 @@ pub(crate) struct Tables {
     /// The kernels of the bath lines that run back across the cut of a
     /// loop (`start > end`), by function.
     backs: HashMap<usize, Rc<Table>>,
+    /// The block pairs fitted so far, shared with the tables fitted in
+    /// the same step (see [`Fits`]).
+    fits: Fits,
     /// The Matsubara kernels fitted so far that the grid does not
     /// resolve (see [`imaginary`]): their continuation to the negative
     /// distances of the start-up rows is unreliable.
@@ -113,7 +181,10 @@ impl Tables {
     }
 
     /// [`Tables::new`] for the loops of the component `which` (`"gtr"`,
-    /// `"les"` or `"lmix"`), fitted on [`green_full`].
+    /// `"les"` or `"lmix"`), fitted on [`green_full`]. For the tests:
+    /// the loops through the production entry share the fitted block
+    /// pairs ([`Tables::new_loops_in`]).
+    #[cfg(test)]
     pub(crate) fn new_loops(
         which: &str,
         nt: i64,
@@ -124,6 +195,24 @@ impl Tables {
     ) -> Tables {
         let (arc, pb) = green_full(which, nt, ntau);
         Tables::on(arc, true, Some(pb), beta, tol_rel, max_rank)
+    }
+
+    /// [`Tables::new_loops`] on the fitted block pairs `fits`, shared
+    /// with the tables of the other components of the loops (see
+    /// [`Fits`]).
+    pub(crate) fn new_loops_in(
+        which: &str,
+        nt: i64,
+        ntau: i64,
+        beta: f64,
+        tol_rel: f64,
+        max_rank: usize,
+        fits: &Fits,
+    ) -> Tables {
+        let (arc, pb) = green_full(which, nt, ntau);
+        let mut tables = Tables::on(arc, true, Some(pb), beta, tol_rel, max_rank);
+        tables.fits = fits.clone();
+        tables
     }
 
     /// The tables fitted on the arc `arc`.
@@ -145,6 +234,7 @@ impl Tables {
             props: HashMap::new(),
             lines: HashMap::new(),
             backs: HashMap::new(),
+            fits: Fits::new(),
             coarse: 0,
         }
     }
@@ -162,6 +252,7 @@ impl Tables {
             props,
             lines,
             backs,
+            fits,
             coarse,
         } = self;
         let props = sk
@@ -180,11 +271,16 @@ impl Tables {
                             0.0,
                             &read,
                             g.mat.raw(),
+                            g.size1,
                             *beta,
                             *tol_rel,
                             *max_rank,
                             coarse,
                             None,
+                            &mut fits.0.borrow_mut(),
+                            *g as *const PseudoGreen as usize,
+                            0,
+                            *loops,
                         ))
                     })
                     .clone()
@@ -206,11 +302,16 @@ impl Tables {
                             0.0,
                             &read,
                             d.mat.raw(),
+                            1,
                             *beta,
                             *tol_rel,
                             *max_rank,
                             coarse,
                             None,
+                            &mut fits.0.borrow_mut(),
+                            *d as *const ContourGreen as usize,
+                            1,
+                            *loops,
                         ))
                     })
                     .clone()
@@ -236,11 +337,16 @@ impl Tables {
                                 d.sign.as_i64() as f64,
                                 &read,
                                 d.mat.raw(),
+                                1,
                                 *beta,
                                 *tol_rel,
                                 *max_rank,
                                 coarse,
                                 None,
+                                &mut fits.0.borrow_mut(),
+                                d as *const ContourGreen as usize,
+                                2,
+                                *loops,
                             ))
                         })
                         .clone()
@@ -252,6 +358,7 @@ impl Tables {
             props,
             lines,
             backs,
+            fits: fits.clone(),
             beta: *beta,
             tol_rel: *tol_rel,
             max_rank: *max_rank,
@@ -277,9 +384,9 @@ pub(crate) struct Kernels {
     /// The kernels of the bath lines that run back, `None` for a line
     /// running along the chain.
     backs: Vec<Option<Rc<Table>>>,
-    /// The Matsubara kernels the grid does not resolve, counted while
-    /// they were fitted (see [`Tables::coarse`]): the tests assert on
-    /// it, the production entry checks [`Tables::coarse`] instead.
+    /// The block pairs fitted in the step, for the tables of the
+    /// windows (see [`with_square`] and [`Fits`]).
+    fits: Fits,
     /// The fitting settings of the tables (see [`Tables`]), for the
     /// tables of a window fitted on an entry (see [`cuts`]).
     beta: f64,
@@ -341,10 +448,10 @@ impl Kernels {
         let shift = (arc.pts[arc.seg_start[b]].x - self.arc.pts[self.arc.seg_start[kb]].x)
             .unsigned_abs() as usize;
         let len = self.arc.n_points(kb);
-        let place = |fitted: &LowRank| -> LowRank {
+        let place = |d: usize, fitted: &LowRank| -> LowRank {
             let moved = |v: &[Complex]| -> Vec<Complex> {
-                let mut padded = vec![Complex::ZERO; len];
-                padded[shift..shift + v.len()].copy_from_slice(v);
+                let mut padded = vec![Complex::ZERO; len * d];
+                padded[shift * d..(shift + v.len() / d) * d].copy_from_slice(v);
                 padded
             };
             LowRank {
@@ -353,8 +460,12 @@ impl Kernels {
                 max_abs: fitted.max_abs,
             }
         };
-        // one kernel on the single pair `(b, b)`, fitted on its whole square
-        let one = |read: &dyn Fn(usize, Pt, usize, Pt) -> Complex,
+        // one kernel on the single pair `(b, b)`, fitted on its whole
+        // square (`d` the states of a point of the function)
+        let one = |d: usize,
+                   f: usize,
+                   kind: u8,
+                   read: &dyn Fn(usize, Pt, usize, Pt, usize, usize) -> Complex,
                    mat: &[Complex],
                    sign: f64,
                    back: bool|
@@ -367,26 +478,63 @@ impl Kernels {
                 sign,
                 read,
                 mat,
+                d,
                 self.beta,
                 self.tol_rel,
                 self.max_rank,
                 &mut 0,
                 Some((b, b)),
+                &mut self.fits.0.borrow_mut(),
+                f,
+                kind,
+                loops,
             );
-            place(table[b][b].as_ref().expect("the fitted pair"))
+            place(d, table[b][b].as_ref().expect("the fitted pair"))
         };
         for (g, t) in sk.gs.iter().zip(&mut out.props) {
             let read = prop_read(g, loops, arc);
-            *t = retable(t, kb, one(&read, g.mat.raw(), 0.0, false));
+            *t = retable(
+                t,
+                kb,
+                one(
+                    g.size1,
+                    *g as *const PseudoGreen as usize,
+                    0,
+                    &read,
+                    g.mat.raw(),
+                    0.0,
+                    false,
+                ),
+            );
         }
         for ((_, _, d), t) in sk.lines.iter().zip(&mut out.lines) {
             let read = line_read(d, loops, arc);
-            *t = retable(t, kb, one(&read, d.mat.raw(), 0.0, false));
+            *t = retable(
+                t,
+                kb,
+                one(
+                    1,
+                    *d as *const ContourGreen as usize,
+                    1,
+                    &read,
+                    d.mat.raw(),
+                    0.0,
+                    false,
+                ),
+            );
         }
         for ((s, e, d), t) in sk.lines.iter().zip(&mut out.backs) {
             if s > e {
                 let read = back_read(d, arc);
-                let fitted = one(&read, d.mat.raw(), d.sign.as_i64() as f64, true);
+                let fitted = one(
+                    1,
+                    *d as *const ContourGreen as usize,
+                    2,
+                    &read,
+                    d.mat.raw(),
+                    d.sign.as_i64() as f64,
+                    true,
+                );
                 let t = t.as_mut().expect("the tables of a line running back");
                 *t = retable(t, kb, fitted);
             }
@@ -405,18 +553,19 @@ fn retable(t: &Rc<Table>, b: usize, fitted: LowRank) -> Rc<Table> {
 
 /// The contour-ordered read of the propagator `g` between a point of
 /// the block `ba` and one of the block `bb` of the fitted arc `arc`:
-/// through [`read_loop_pt`] for the arcs of the loops, [`read_pt`] for
-/// the self-energy arcs.
+/// the element `(mu, nu)` of its block, through [`read_loop_pt_el`]
+/// for the arcs of the loops, [`read_pt_el`] for the self-energy arcs.
 fn prop_read<'a>(
     g: &'a PseudoGreen,
     loops: bool,
     arc: &'a Arc,
-) -> impl Fn(usize, Pt, usize, Pt) -> Complex + 'a {
-    move |ba, a, bb, b| {
+) -> impl Fn(usize, Pt, usize, Pt, usize, usize) -> Complex + 'a {
+    move |ba, a, bb, b, mu, nu| {
         if loops {
-            read_loop_pt(
+            read_loop_pt_el(
                 g,
                 g.mat.raw(),
+                g.size1,
                 g.ntau as i64,
                 g.sign.as_i64() as f64,
                 arc,
@@ -424,28 +573,43 @@ fn prop_read<'a>(
                 a,
                 bb,
                 b,
-                gtr,
-                vt_pp,
-                les_pp,
-                tv_pp,
+                gtr_el,
+                vt_el,
+                les_el,
+                tv_el,
+                mu,
+                nu,
             )
         } else {
-            read_pt(g, g.mat.raw(), a, b, gtr, vt_pp, les_pp, tv_pp)
+            read_pt_el(
+                g,
+                g.mat.raw(),
+                g.size1,
+                a,
+                b,
+                gtr_el,
+                vt_el,
+                les_el,
+                tv_el,
+                mu,
+                nu,
+            )
         }
     }
 }
 
-/// [`prop_read`] for the bath line `d`.
+/// [`prop_read`] for the bath line `d` (a number: the element `(0, 0)`).
 fn line_read<'a>(
     d: &'a ContourGreen,
     loops: bool,
     arc: &'a Arc,
-) -> impl Fn(usize, Pt, usize, Pt) -> Complex + 'a {
-    move |ba, a, bb, b| {
+) -> impl Fn(usize, Pt, usize, Pt, usize, usize) -> Complex + 'a {
+    move |ba, a, bb, b, mu, nu| {
         if loops {
-            read_loop_pt(
+            read_loop_pt_el(
                 d,
                 d.mat.raw(),
+                1,
                 d.ntau as i64,
                 d.sign.as_i64() as f64,
                 arc,
@@ -453,13 +617,27 @@ fn line_read<'a>(
                 a,
                 bb,
                 b,
-                gtr_c,
-                vt_c,
-                les_c,
-                tv_c,
+                gtr_c_el,
+                vt_c_el,
+                les_c_el,
+                tv_c_el,
+                mu,
+                nu,
             )
         } else {
-            read_pt(d, d.mat.raw(), a, b, gtr_c, vt_c, les_c, tv_c)
+            read_pt_el(
+                d,
+                d.mat.raw(),
+                1,
+                a,
+                b,
+                gtr_c_el,
+                vt_c_el,
+                les_c_el,
+                tv_c_el,
+                mu,
+                nu,
+            )
         }
     }
 }
@@ -470,11 +648,12 @@ fn line_read<'a>(
 fn back_read<'a>(
     d: &'a ContourGreen,
     arc: &'a Arc,
-) -> impl Fn(usize, Pt, usize, Pt) -> Complex + 'a {
-    move |ba, a, bb, b| {
-        read_loop_pt(
+) -> impl Fn(usize, Pt, usize, Pt, usize, usize) -> Complex + 'a {
+    move |ba, a, bb, b, mu, nu| {
+        read_loop_pt_el(
             d,
             d.mat.raw(),
+            1,
             d.ntau as i64,
             d.sign.as_i64() as f64,
             arc,
@@ -482,35 +661,56 @@ fn back_read<'a>(
             b,
             ba,
             a,
-            gtr_c,
-            vt_c,
-            les_c,
-            tv_c,
+            gtr_c_el,
+            vt_c_el,
+            les_c_el,
+            tv_c_el,
+            mu,
+            nu,
         )
     }
 }
 
-/// The kernel on the Matsubara axis as a separable form: the DLR
-/// pole form of the Matsubara component, `mat(tau) = sum_q c_q
-/// K(tau, w_q)` in the least-squares sense on the grid points, gives
-/// `i mat(tau_b - tau_a) = sum_q a[q][b] b[q][a]` (the chain-earlier
-/// point `b`, the chain-later one `a`), defined on every pair of grid
-/// points (a sum of exponentials is exact on any pair; any other
-/// component is represented to the accuracy of the basis, of accuracy
-/// `eps`). The basis is the smallest whose fit
-/// reaches `eps` on the grid points among the bases the grid
-/// oversamples twofold at least (starting from the cutoff `lambda`):
-/// a twofold-oversampled least-squares fit is determined by the points
-/// and between them, so its analytic continuation is sound, while a
-/// fit with about as many basis functions as grid points is determined
-/// by the points only and its continuation can be garbage. The pole
-/// form is compressed by adapol when the compressed form stays within
-/// `100 (eps + the residual of the full form)` on the triangle; the
-/// residual is the largest deviation on the triangle, relative to the
-/// largest magnitude of `mat`. Returns the kernel and whether the grid
-/// resolves the component: the fit of the largest twofold-oversampled
-/// basis reaches `eps`.
-fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> (LowRank, bool) {
+thread_local! {
+    /// The DLR grids of the Matsubara kernels by `(beta, lambda, eps)`.
+    static GRIDS: RefCell<HashMap<(u64, u64, u64), Rc<ImTimeOps>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The DLR grid of the cutoff `lambda` at `beta` and `eps`
+/// ([`ImTimeOps::new`]), kept per thread: the selection of the
+/// frequencies is the expensive step of the fit of a Matsubara kernel
+/// ([`imaginary_poles`]), and every fit asks for the same cutoffs (the
+/// halvings of its starting one), so the grids are built once. The map
+/// is cleared when it holds `64` grids (a run asks for a handful).
+fn grid(beta: f64, lambda: f64, eps: f64) -> Rc<ImTimeOps> {
+    GRIDS.with(|grids| {
+        let mut grids = grids.borrow_mut();
+        if grids.len() >= 64 {
+            grids.clear();
+        }
+        grids
+            .entry((beta.to_bits(), lambda.to_bits(), eps.to_bits()))
+            .or_insert_with(|| Rc::new(ImTimeOps::new(beta, lambda, eps)))
+            .clone()
+    })
+}
+
+/// The DLR pole form [`imaginary`] takes for the Matsubara component
+/// `mat` on `0..=ntau` (a function of the distance, `ntau + 1` values)
+/// at the inverse temperature `beta`: the poles with their
+/// coefficients (the full form of the smallest sufficient basis, or
+/// its adapol compression when that stays within the tolerance), the
+/// largest deviation of the factors of the form on the triangle
+/// relative to the largest magnitude of the component, and whether the
+/// grid resolves the component. The rules are those of [`imaginary`].
+fn imaginary_poles(
+    mat: &[Complex],
+    ntau: usize,
+    beta: f64,
+    lambda: f64,
+    eps: f64,
+) -> (Vec<(f64, Complex)>, f64, bool) {
     let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
     let scale = mat.iter().map(|z| z.abs()).fold(0.0f64, f64::max);
     // the largest deviation of a fit from the component on the grid
@@ -526,7 +726,7 @@ fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> 
     // the largest cutoff whose basis the grid oversamples twofold
     let mut lambda = lambda.min(500.0);
     let (mut itops, mut coefs) = loop {
-        let trial = ImTimeOps::new(beta, lambda, eps);
+        let trial = grid(beta, lambda, eps);
         if 2 * trial.r <= taus.len() || trial.r == 1 {
             if let Ok(c) = trial.fit_coefs(&taus, mat) {
                 break (trial, c);
@@ -535,12 +735,12 @@ fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> 
         lambda /= 2.0;
     };
     // the component is resolved when that fit reaches the tolerance
-    let resolved = misfit(&itops, &coefs) <= eps;
+    let resolved = misfit(&itops, &coefs) <= 100.0 * eps;
     if resolved {
         // the smallest cutoff that still reaches the tolerance: fewer
         // terms
         loop {
-            let trial = ImTimeOps::new(beta, lambda / 2.0, eps);
+            let trial = grid(beta, lambda / 2.0, eps);
             let Ok(c) = trial.fit_coefs(&taus, mat) else {
                 break;
             };
@@ -597,36 +797,12 @@ fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> 
                 .collect::<Vec<_>>()
         })
         .filter(|form| !form.is_empty());
-    let dtau = beta / ntau as f64;
-    let half = beta / 2.0;
-    // K(d, w) = -exp(-omega d) / (1 + exp(-omega beta)) splits into the
-    // factor `i c exp(omega tau)` of the chain-earlier point and
-    // `exp(-omega tau)` of the chain-later one, both balanced around the
-    // middle of the axis
-    let factors = |form: &[(f64, Complex)]| -> (Vec<Vec<Complex>>, Vec<Vec<Complex>>) {
-        let mut a: Vec<Vec<Complex>> = Vec::new();
-        let mut b: Vec<Vec<Complex>> = Vec::new();
-        for &(omega, coef) in form {
-            let c = -coef / Complex::new(1.0 + (-omega * beta).exp(), 0.0);
-            a.push(
-                (0..=ntau)
-                    .map(|m| {
-                        Complex::I * c * Complex::new((omega * (dtau * m as f64 - half)).exp(), 0.0)
-                    })
-                    .collect(),
-            );
-            b.push(
-                (0..=ntau)
-                    .map(|m| Complex::new((-omega * (dtau * m as f64 - half)).exp(), 0.0))
-                    .collect(),
-            );
-        }
-        (a, b)
-    };
+    // the largest deviation of the factors of a form on the triangle,
+    // relative to the largest magnitude of the component
     let residual = |a: &[Vec<Complex>], b: &[Vec<Complex>]| -> f64 {
         let mut worst = 0.0f64;
         for j in 0..=ntau {
-            for i in 0..=j {
+            for i in 0..j {
                 let v = a
                     .iter()
                     .zip(b)
@@ -636,16 +812,210 @@ fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> 
         }
         if scale > 0.0 { worst / scale } else { 0.0 }
     };
-    let (mut a, mut b) = factors(&full);
+    // K(d, w) = -exp(-omega d) / (1 + exp(-omega beta)) splits into the
+    // factor `i c exp(omega tau)` of the chain-earlier point and
+    // `exp(-omega tau)` of the chain-later one, both balanced around the
+    // middle of the axis ([`pole_factors`]); the compressed form is
+    // taken when it stays within `100 (eps + the residual of the full
+    // form)` on the triangle
+    let (a, b) = pole_factors(&full, ntau, beta);
     let mut res = residual(&a, &b);
-    if let Some(form) = compressed {
-        let (ca, cb) = factors(&form);
+    let mut form = full;
+    if let Some(compressed) = compressed {
+        let (ca, cb) = pole_factors(&compressed, ntau, beta);
         let cres = residual(&ca, &cb);
         if cres <= 100.0 * (res + eps) {
-            (a, b) = (ca, cb);
             res = cres;
+            form = compressed;
         }
     }
+    (form, res, resolved)
+}
+
+/// The factors of a pole form on the points `0..=ntau` of the step
+/// `dtau = beta / ntau` of the Matsubara axis: `a[q][m] = i c_q
+/// exp(omega_q (tau_m - beta / 2))` at the chain-earlier point and
+/// `b[q][m] = exp(-omega_q (tau_m - beta / 2))` at the chain-later
+/// one, with `c_q = -coef_q / (1 + exp(-omega_q beta))`.
+fn pole_factors(
+    form: &[(f64, Complex)],
+    ntau: usize,
+    beta: f64,
+) -> (Vec<Vec<Complex>>, Vec<Vec<Complex>>) {
+    let dtau = beta / ntau as f64;
+    let half = beta / 2.0;
+    let mut a: Vec<Vec<Complex>> = Vec::new();
+    let mut b: Vec<Vec<Complex>> = Vec::new();
+    for &(omega, coef) in form {
+        let c = -coef / Complex::new(1.0 + (-omega * beta).exp(), 0.0);
+        a.push(
+            (0..=ntau)
+                .map(|m| {
+                    Complex::I * c * Complex::new((omega * (dtau * m as f64 - half)).exp(), 0.0)
+                })
+                .collect(),
+        );
+        b.push(
+            (0..=ntau)
+                .map(|m| Complex::new((-omega * (dtau * m as f64 - half)).exp(), 0.0))
+                .collect(),
+        );
+    }
+    (a, b)
+}
+
+/// The kernel on the Matsubara axis as a separable form: the DLR
+/// pole form of the Matsubara component, `mat(tau) = sum_q c_q
+/// K(tau, w_q)` in the least-squares sense on the grid points, gives
+/// `i mat(tau_b - tau_a) = sum_q a[q][b] b[q][a]` (the chain-earlier
+/// point `b`, the chain-later one `a`), defined on every pair of grid
+/// points (a sum of exponentials is exact on any pair; any other
+/// component is represented to the accuracy of the basis, of accuracy
+/// `eps`). The basis is the smallest whose fit
+/// reaches `eps` on the grid points among the bases the grid
+/// oversamples twofold at least (starting from the cutoff `lambda`):
+/// a twofold-oversampled least-squares fit is determined by the points
+/// and between them, so its analytic continuation is sound, while a
+/// fit with about as many basis functions as grid points is determined
+/// by the points only and its continuation can be garbage. The pole
+/// form is compressed by adapol when the compressed form stays within
+/// `100 (eps + the residual of the full form)` on the triangle; the
+/// residual is the largest deviation on the triangle, relative to the
+/// largest magnitude of `mat`. Returns the kernel and whether the grid
+/// resolves the component: the fit of the largest twofold-oversampled
+/// basis stays within `100 eps` on the grid points. That fit is itself
+/// accurate only to a few times `eps` there (the rounding of a basis
+/// whose singular values reach down to `eps`), while a component the
+/// grid does not resolve misses by orders of magnitude (`1e-6` and
+/// above, measured).
+fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> (LowRank, bool) {
+    let (form, res, resolved) = imaginary_poles(mat, ntau, beta, lambda, eps);
+    let (a, b) = pole_factors(&form, ntau, beta);
+    (LowRank::from_factors(a, b, res), resolved)
+}
+
+/// [`imaginary`] for a Matsubara component in blocks, `d x d` per
+/// distance (`ntau + 1` distances, row-major): every element takes its
+/// own pole form ([`imaginary_poles`]) and the poles are united, every
+/// pole carrying its coefficient matrix `M` as the separable term
+/// `i exp(-omega (tau_b - tau_a)) M[mu, nu]`: one term when `M` has a
+/// single entry (a diagonal component), the decomposition of `M`
+/// otherwise (at most `max_rank` terms). The kernel is resolved when
+/// the grid resolves every element. A block of one state is
+/// [`imaginary`].
+fn imaginary_matrix(
+    mat: &[Complex],
+    d: usize,
+    ntau: usize,
+    beta: f64,
+    lambda: f64,
+    eps: f64,
+    max_rank: usize,
+) -> (LowRank, bool) {
+    if d == 1 {
+        return imaginary(mat, ntau, beta, lambda, eps);
+    }
+    // the pole form of every element, by `mu * d + nu`
+    let mut forms: Vec<Vec<(f64, Complex)>> = Vec::with_capacity(d * d);
+    let mut resolved = true;
+    let mut element = vec![Complex::ZERO; ntau + 1];
+    for e in 0..d * d {
+        for (i, m) in element.iter_mut().enumerate() {
+            *m = mat[i * d * d + e];
+        }
+        let (form, _, ok) = imaginary_poles(&element, ntau, beta, lambda, eps);
+        resolved &= ok;
+        forms.push(form);
+    }
+    // the poles in the order of their first appearance, each with its
+    // coefficient matrix
+    let mut poles: Vec<(f64, Vec<Complex>)> = Vec::new();
+    for (e, form) in forms.iter().enumerate() {
+        for &(omega, coef) in form {
+            match poles.iter().position(|(w, _)| *w == omega) {
+                Some(k) => poles[k].1[e] = coef,
+                None => {
+                    let mut m = vec![Complex::ZERO; d * d];
+                    m[e] = coef;
+                    poles.push((omega, m));
+                }
+            }
+        }
+    }
+    let dtau = beta / ntau as f64;
+    let half = beta / 2.0;
+    let mut a: Vec<Vec<Complex>> = Vec::new();
+    let mut b: Vec<Vec<Complex>> = Vec::new();
+    for (omega, m) in &poles {
+        // the coefficient of `K(d, w)` at the pole ([`pole_factors`]),
+        // by `mu * d + nu`
+        let mut c = vec![Complex::ZERO; d * d];
+        for e in 0..d * d {
+            c[e] = -m[e] / Complex::new(1.0 + (-omega * beta).exp(), 0.0);
+        }
+        // the term factors `u[nu]` of the chain-earlier point and
+        // `v[mu]` of the chain-later one, `M[mu, nu] = sum u[nu] v[mu]`
+        let terms: Vec<(Vec<Complex>, Vec<Complex>)> =
+            match (0..d * d).find(|&e| c[e] != Complex::ZERO) {
+                None => Vec::new(),
+                Some(e) if (e + 1..d * d).all(|f| c[f] == Complex::ZERO) => {
+                    let (mut u, mut v) = (vec![Complex::ZERO; d], vec![Complex::ZERO; d]);
+                    u[e % d] = Complex::I * c[e];
+                    v[e / d] = Complex::ONE;
+                    vec![(u, v)]
+                }
+                Some(_) => {
+                    let scale = c.iter().map(|z| z.abs()).fold(0.0f64, f64::max);
+                    let low = fit_kernel(&c, d, d, false, 1.0e-15 * scale, max_rank);
+                    low.a
+                        .iter()
+                        .zip(&low.b)
+                        .map(|(l, r)| {
+                            let u: Vec<Complex> = r.iter().map(|z| Complex::I * *z).collect();
+                            let v: Vec<Complex> = l.clone();
+                            (u, v)
+                        })
+                        .collect()
+                }
+            };
+        for (u, v) in terms {
+            let (u, v) = (&u, &v);
+            a.push(
+                (0..=ntau)
+                    .flat_map(|m| {
+                        let e = Complex::new((omega * (dtau * m as f64 - half)).exp(), 0.0);
+                        (0..d).map(move |nu| u[nu] * e)
+                    })
+                    .collect(),
+            );
+            b.push(
+                (0..=ntau)
+                    .flat_map(|m| {
+                        let e = Complex::new((-omega * (dtau * m as f64 - half)).exp(), 0.0);
+                        (0..d).map(move |mu| v[mu] * e)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    // the largest deviation of the kernel on the triangle, relative to
+    // the largest magnitude of the component
+    let scale = mat.iter().map(|z| z.abs()).fold(0.0f64, f64::max);
+    let mut worst = 0.0f64;
+    for j in 0..=ntau {
+        for i in 0..j {
+            for mu in 0..d {
+                for nu in 0..d {
+                    let v = a
+                        .iter()
+                        .zip(&b)
+                        .fold(Complex::ZERO, |s, (x, y)| s + x[i * d + nu] * y[j * d + mu]);
+                    worst = worst.max((v - Complex::I * mat[(j - i) * d * d + mu * d + nu]).abs());
+                }
+            }
+        }
+    }
+    let res = if scale > 0.0 { worst / scale } else { 0.0 };
     (LowRank::from_factors(a, b, res), resolved)
 }
 
@@ -673,7 +1043,17 @@ fn imaginary(mat: &[Complex], ntau: usize, beta: f64, lambda: f64, eps: f64) -> 
 /// when the grid does not resolve it. With `square`, a same-block pair
 /// is fitted on its whole square: the window of a short block, whose
 /// origin the chain reads from both sides. `only` keeps a single
-/// block pair.
+/// block pair. `fits` keeps the forms fitted in the step by
+/// [`PairKey`] (`f`, `kind` and `loops` naming what is read): a pair
+/// fitted already is taken from it.
+///
+/// The data are in blocks of `d` states on a side (a propagator of
+/// sectors of several states; `d = 1` for a bath line): the rows of a
+/// pair are the pairs (point, state) of the chain-earlier block, the
+/// columns those of the chain-later one; the region of a pair is
+/// decided per pair of points and fitted through
+/// `fit_kernel_strided` (`twotime`), whose completion of a triangle
+/// transposes the states with the times.
 #[allow(clippy::too_many_arguments)]
 fn table(
     arc: &Arc,
@@ -681,13 +1061,18 @@ fn table(
     pin: Option<usize>,
     square: bool,
     sign: f64,
-    read: &dyn Fn(usize, Pt, usize, Pt) -> Complex,
+    read: &dyn Fn(usize, Pt, usize, Pt, usize, usize) -> Complex,
     mat: &[Complex],
+    d: usize,
     beta: f64,
     tol_rel: f64,
     max_rank: usize,
     coarse: &mut usize,
     only: Option<(usize, usize)>,
+    fits: &mut HashMap<PairKey, (Rc<LowRank>, bool)>,
+    f: usize,
+    kind: u8,
+    loops: bool,
 ) -> Table {
     let nseg = arc.n_blocks();
     let mut out = vec![vec![None; nseg]; nseg];
@@ -712,55 +1097,135 @@ fn table(
             let opens_behind_pin = pin.map(|p| p + 1) == Some(b);
             let lower = a != b && both_r && Some(a) == pin && !opens_behind_pin;
             let upper = (a == b && !square) || (a != b && (both_i || (both_r && opens_behind_pin)));
-            let mut data = vec![Complex::ZERO; rows * cols];
+            // the pair as the step has fitted it, if it has
+            let key = PairKey {
+                f,
+                kind,
+                loops,
+                seg: (arc.pts[sa].seg, arc.pts[sb].seg),
+                ext: (
+                    (arc.pts[sa].x, arc.pts[ea].x),
+                    (arc.pts[sb].x, arc.pts[eb].x),
+                ),
+                // the read of a line running back takes the blocks in
+                // the other order
+                same_stretch: if back {
+                    same_stretch(arc, b, a)
+                } else {
+                    same_stretch(arc, a, b)
+                },
+                lower,
+                upper,
+                square,
+                reflect: both_i && back && a != b,
+            };
+            if let Some((hit, resolved)) = fits.get(&key) {
+                // fitted in this step already; the count of the
+                // Matsubara kernels the grid does not resolve is that
+                // of the fits made
+                if !*resolved {
+                    *coarse += 1;
+                }
+                out[a][b] = Some((**hit).clone());
+                continue;
+            }
+            // the data over the pairs (point, state) of the two blocks,
+            // the rows those of the chain-earlier block
+            let mut data = vec![Complex::ZERO; rows * d * cols * d];
             let mut scale = 0.0f64;
             for i in 0..rows {
                 for j in 0..cols {
                     if (upper && j < i) || (lower && j > i) {
                         continue;
                     }
-                    let v = read(a, arc.pts[sa + i], b, arc.pts[sb + j]);
-                    data[i * cols + j] = v;
-                    scale = scale.max(v.abs());
+                    for mu in 0..d {
+                        for nu in 0..d {
+                            let v = read(a, arc.pts[sa + i], b, arc.pts[sb + j], mu, nu);
+                            data[(i * d + mu) * (cols * d) + (j * d + nu)] = v;
+                            scale = scale.max(v.abs());
+                        }
+                    }
                 }
             }
-            let fit = if both_i {
+            let (fit, resolved) = if both_i {
                 let span = eb - sb;
                 let (fit, resolved) = if back && a != b {
                     // the block behind the wrap comes first: the pair is
                     // read at the distance complement to `beta`
+                    let n = mat.len() / (d * d);
                     let reflected: Vec<Complex> = (0..=span)
-                        .map(|d| Complex::new(sign, 0.0) * mat[mat.len() - 1 - d])
+                        .flat_map(|i| {
+                            (0..d * d).map(move |e| {
+                                Complex::new(sign, 0.0) * mat[(n - 1 - i) * d * d + e]
+                            })
+                        })
                         .collect();
-                    imaginary(&reflected, span, beta, span as f64, tol_rel)
+                    imaginary_matrix(&reflected, d, span, beta, span as f64, tol_rel, max_rank)
                 } else {
-                    imaginary(mat, span, beta, span as f64, tol_rel)
+                    imaginary_matrix(mat, d, span, beta, span as f64, tol_rel, max_rank)
                 };
-                if !resolved {
-                    *coarse += 1;
-                }
-                fit
+                (fit, resolved)
             } else if lower {
                 // the fitter reads the lower triangle: the row is the
                 // chain-earlier point of the pair here
-                fit_kernel(&data, rows, cols, true, tol_rel * scale, max_rank)
+                (
+                    fit_kernel_strided(
+                        &data,
+                        rows * d,
+                        cols * d,
+                        true,
+                        tol_rel * scale,
+                        max_rank,
+                        d,
+                        d,
+                    ),
+                    true,
+                )
             } else if upper {
                 // the fitter reads the lower triangle of a square
-                // pair: the chain-later point is the row there, so
-                // the data are transposed and the two factors swap
-                let mut tr = vec![Complex::ZERO; rows * cols];
-                for i in 0..rows {
-                    for j in i..cols {
-                        tr[j * rows + i] = data[i * cols + j];
+                // pair: the chain-later point is the row there, so the
+                // data are transposed (the pairs (point, state) of the
+                // chain-later block become the rows) and the two factors
+                // swap
+                let mut tr = vec![Complex::ZERO; rows * d * cols * d];
+                for r in 0..rows * d {
+                    for c in 0..cols * d {
+                        tr[c * (rows * d) + r] = data[r * (cols * d) + c];
                     }
                 }
-                let mut k = fit_kernel(&tr, rows, cols, true, tol_rel * scale, max_rank);
+                let mut k = fit_kernel_strided(
+                    &tr,
+                    cols * d,
+                    rows * d,
+                    true,
+                    tol_rel * scale,
+                    max_rank,
+                    d,
+                    d,
+                );
                 std::mem::swap(&mut k.a, &mut k.b);
-                k
+                (k, true)
             } else {
-                fit_kernel(&data, rows, cols, false, tol_rel * scale, max_rank)
+                (
+                    fit_kernel_strided(
+                        &data,
+                        rows * d,
+                        cols * d,
+                        false,
+                        tol_rel * scale,
+                        max_rank,
+                        d,
+                        d,
+                    ),
+                    true,
+                )
             };
-            out[a][b] = Some(if scale == 0.0 { LowRank::empty() } else { fit });
+            if !resolved {
+                *coarse += 1;
+            }
+            let form = if scale == 0.0 { LowRank::empty() } else { fit };
+            fits.insert(key, (Rc::new(form.clone()), resolved));
+            out[a][b] = Some(form);
         }
     }
     out
@@ -768,8 +1233,13 @@ fn table(
 
 /// One level of the chain: the partial integrals over `v_1..=v_k`
 /// (grid units) on the block of `v_k`, for every tuple `t` of indices
-/// of the bath lines open across `v_k` and every index `q` of the
-/// propagator toward `v_{k+1}`: `data[(t * rp + q) * np + p]`.
+/// of the bath lines open across `v_k`, every index `q` of the
+/// propagator toward `v_{k+1}`, every state `s` of that propagator
+/// (`ds` of them) and every state `alpha` of the output sector (`da`
+/// of them):
+/// `data[((t * rp + q) * np + x) * max(ds, 1) * da + s * da + alpha]`.
+/// The level of the base and the one a pinned vertex leaves carry no
+/// propagator index (`ds = 0`: there is no slot `s`).
 struct Level {
     /// The open bath lines, in the order of the skeleton.
     ids: Vec<usize>,
@@ -778,7 +1248,23 @@ struct Level {
     ntup: usize,
     rp: usize,
     np: usize,
+    ds: usize,
+    da: usize,
     data: Vec<Complex>,
+}
+
+impl Level {
+    /// The number of states per slot `(t, q, x)`.
+    #[inline]
+    fn width(&self) -> usize {
+        self.ds.max(1) * self.da
+    }
+
+    /// The offset of the entry `(t, q, x, s, alpha)`.
+    #[inline]
+    fn at(&self, t: usize, q: usize, x: usize, s: usize, alpha: usize) -> usize {
+        ((t * self.rp + q) * self.np + x) * self.width() + s * self.da + alpha
+    }
 }
 
 /// The values of the mixed-radix number `id`, the first slot least
@@ -818,12 +1304,15 @@ fn lagrange(tau: f64, first: usize, i: usize, k: usize) -> f64 {
 
 /// The integrals `J[q][t][x]` over the block of the previous level up
 /// to the point `x` of block `blk` (over the whole previous block when
-/// it differs), with the left factor `a[q]` of the next propagator:
-/// `S[t][y] = sum_q' prev[t][q'][y]` and `J = sum_y W(x, y) a[q][y]
-/// S[t][y]`. The offsets `xo` map a point of an entry block to its
-/// point of the fitted block. The integrals run from the start of the
-/// previous block, or from its origin when it has one (`origin` is the
-/// index of the origin then).
+/// it differs), a vector over the states `alpha` of the output sector,
+/// `J = sum_y W(x, y) sum_s a[q][y, s] S[t][y][s, alpha]` with `S[t]`
+/// the previous level summed over its propagator index: the left
+/// factor `a[q]` of the next propagator closes the index the previous
+/// level keeps open. The offsets `xo` map a point of an entry block to
+/// its point of the fitted block (times the number of states of a
+/// point). The integrals run from the start of the previous block, or
+/// from its origin when it has one (`origin` is the index of the
+/// origin then).
 ///
 /// A real block takes the weights of [`Weights`]: its start-up stencils
 /// read on past the entry (the block was lengthened, or is a window
@@ -835,6 +1324,9 @@ fn lagrange(tau: f64, first: usize, i: usize, k: usize) -> f64 {
 /// ends with the kernel factor and the level interpolated from the `k
 /// + 1` coarse nodes around each of them, and the Gregory row of `k`
 /// intervals. The block then carries `k + 1` points for the levels.
+///
+/// With one state per sector (`ds = da = 1`) the products run in the
+/// order `w a s`, `(g a) b`: that of the scalar evaluator.
 fn integrate(
     w: &Weights,
     prev: &Level,
@@ -848,80 +1340,158 @@ fn integrate(
 ) -> (Vec<Complex>, usize) {
     let np_prev = prev.np;
     let nt = prev.ntup;
-    let mut s = vec![Complex::ZERO; nt * np_prev];
+    // the states of the index the previous level keeps open (those of
+    // the propagator toward the vertex being integrated) and the states
+    // of the output sector
+    let (ds, da) = (prev.ds, prev.da);
+    assert!(
+        ds > 0,
+        "the level to integrate carries an open propagator index"
+    );
+    let width = ds * da;
+    // S[t][y][s][alpha]
+    let mut s = vec![Complex::ZERO; nt * np_prev * width];
     for t in 0..nt {
         for y in 0..np_prev {
-            let mut acc = Complex::ZERO;
-            for q in 0..prev.rp {
-                acc += prev.data[(t * prev.rp + q) * np_prev + y];
+            for e in 0..width {
+                let mut acc = Complex::ZERO;
+                for q in 0..prev.rp {
+                    acc += prev.data[prev.at(t, q, y, e / da, e % da)];
+                }
+                s[(t * np_prev + y) * width + e] = acc;
             }
-            s[t * np_prev + y] = acc;
         }
     }
     let rows = &w.w[blk_prev];
-    // the integral from the start of the previous block up to the point
-    // `x` of it, on the coarse nodes
-    let up_to = |row: &[f64], q: usize, t: usize| -> Complex {
-        let mut acc = Complex::ZERO;
-        for y in 0..np_prev {
-            let wgt = row[y];
-            if wgt != 0.0 {
-                acc += Complex::new(wgt, 0.0) * (kk.a[q][xo_prev[y]] * s[t * np_prev + y]);
+    let bands = &w.bands[blk_prev];
+    // the points of the previous block whose left factors the rows
+    // integrated here read: those of the whole block when the level runs
+    // over the previous block itself, otherwise those of its last row;
+    // and those of the row of the origin when the integrals are
+    // differences
+    let (mut y0, mut y1) = (np_prev, 0usize);
+    let mut need = |x: usize| {
+        y0 = y0.min(bands[x].0);
+        y1 = y1.max(bands[x].1);
+    };
+    if blk == blk_prev {
+        for x in 0..xo.len() {
+            need(x);
+        }
+    } else {
+        need(np_prev - 1);
+    }
+    if let Some(o) = origin {
+        need(o);
+    }
+    // no row reads a point (all their weights are zero): nothing to take
+    let ny = y1.saturating_sub(y0);
+    // Z[q][t][y - y0][alpha] = sum_s a[q][y, s] S[t][y][s, alpha],
+    // taken once for every propagator index, tuple and point
+    let mut z = vec![Complex::ZERO; kk.rank() * nt * ny * da];
+    for q in 0..kk.rank() {
+        for t in 0..nt {
+            for y in y0..y1 {
+                for alpha in 0..da {
+                    let mut acc = Complex::ZERO;
+                    for si in 0..ds {
+                        acc += kk.a[q][xo_prev[y] * ds + si]
+                            * s[(t * np_prev + y) * width + si * da + alpha];
+                    }
+                    z[((q * nt + t) * ny + (y - y0)) * da + alpha] = acc;
+                }
             }
         }
-        acc
+    }
+    // the integral from the start of the previous block up to the point
+    // `x` of it, on the coarse nodes: the band of the points of nonzero
+    // weight of the row
+    let up_to = |row: &[f64], band: (usize, usize), q: usize, t: usize, out: &mut [Complex]| {
+        out.fill(Complex::ZERO);
+        for y in band.0..band.1 {
+            let wgt = row[y];
+            if wgt != 0.0 {
+                for alpha in 0..da {
+                    out[alpha] +=
+                        Complex::new(wgt, 0.0) * z[((q * nt + t) * ny + (y - y0)) * da + alpha];
+                }
+            }
+        }
     };
     let o = origin.unwrap_or(0);
     let k = w.k;
     // the fine sub-grid between two points of the previous block less
     // than `k` apart
-    let fine = |lo: usize, hi: usize, q: usize, t: usize| -> Complex {
+    let fine = |lo: usize, hi: usize, q: usize, t: usize, out: &mut [Complex]| {
         let step = (hi as f64 - lo as f64) / k as f64;
-        let mut acc = Complex::ZERO;
+        out.fill(Complex::ZERO);
+        let (mut a, mut b) = (vec![Complex::ZERO; ds], vec![Complex::ZERO; width]);
         for (l, &g) in w.greg_k.iter().enumerate() {
             let tau = lo as f64 + l as f64 * step;
             let first = ((tau.floor() as i64 - k as i64 / 2).max(0) as usize).min(np_prev - 1 - k);
-            let (mut a, mut b) = (Complex::ZERO, Complex::ZERO);
+            a.fill(Complex::ZERO);
+            b.fill(Complex::ZERO);
             for i in 0..=k {
                 let li = Complex::new(lagrange(tau, first, i, k), 0.0);
-                a += li * kk.a[q][xo_prev[first + i]];
-                b += li * s[t * np_prev + first + i];
+                for si in 0..ds {
+                    a[si] += li * kk.a[q][xo_prev[first + i] * ds + si];
+                }
+                for e in 0..width {
+                    b[e] += li * s[(t * np_prev + first + i) * width + e];
+                }
             }
-            acc += Complex::new(g * step, 0.0) * a * b;
+            let g = Complex::new(g * step, 0.0);
+            for e in 0..width {
+                out[e % da] += (g * a[e / da]) * b[e];
+            }
         }
-        acc
     };
     // the integral up to the point `x` of the previous block
-    let to = |x: usize, q: usize, t: usize| -> Complex {
+    let to = |x: usize, q: usize, t: usize, out: &mut [Complex]| {
         let d = x as i64 - o as i64;
         if imag && np_prev > k && d.abs() < k as i64 {
             if d == 0 {
-                Complex::ZERO
+                out.fill(Complex::ZERO);
             } else if d > 0 {
-                fine(o, x, q, t)
+                fine(o, x, q, t, out);
             } else {
-                -fine(x, o, q, t)
+                fine(x, o, q, t, out);
+                for z in out.iter_mut() {
+                    *z = -*z;
+                }
             }
         } else {
-            up_to(&rows[x], q, t) - origin.map_or(Complex::ZERO, |o| up_to(&rows[o], q, t))
+            up_to(&rows[x], bands[x], q, t, out);
+            if let Some(o) = origin {
+                let mut sub = vec![Complex::ZERO; da];
+                up_to(&rows[o], bands[o], q, t, &mut sub);
+                for alpha in 0..da {
+                    out[alpha] -= sub[alpha];
+                }
+            }
         }
     };
     let np = xo.len();
-    let mut j = vec![Complex::ZERO; kk.rank() * nt * np];
+    let mut j = vec![Complex::ZERO; kk.rank() * nt * np * da];
+    let mut acc = vec![Complex::ZERO; da];
     if blk == blk_prev {
         for q in 0..kk.rank() {
             for t in 0..nt {
-                let jrow = (q * nt + t) * np;
+                let jrow = (q * nt + t) * np * da;
                 for x in 0..np {
-                    j[jrow + x] = to(x, q, t);
+                    to(x, q, t, &mut acc);
+                    j[jrow + x * da..jrow + (x + 1) * da].copy_from_slice(&acc);
                 }
             }
         }
     } else {
         for q in 0..kk.rank() {
             for t in 0..nt {
-                let jrow = (q * nt + t) * np;
-                j[jrow..jrow + np].fill(to(np_prev - 1, q, t));
+                to(np_prev - 1, q, t, &mut acc);
+                let jrow = (q * nt + t) * np * da;
+                for x in 0..np {
+                    j[jrow + x * da..jrow + (x + 1) * da].copy_from_slice(&acc);
+                }
             }
         }
     }
@@ -1009,23 +1579,32 @@ impl<'a> Cut<'a> {
     /// level of `v_{k-1}`: the left factors of the lines starting at
     /// `v_k` are taken up, the indices of the lines ending at `v_k`
     /// are summed with their right factors, the propagator `k - 1` is
-    /// integrated over the block of `v_{k-1}`.
+    /// integrated over the block of `v_{k-1}`. The operator of `v_k`
+    /// joins the states in front of the vertex (the index the
+    /// propagator `k - 1` closes with its right factor) to those behind
+    /// it (the index the level keeps open toward `v_{k+1}`).
     fn step(&self, prev: &Level, k: usize) -> Level {
         let blk = self.blocks[k];
         let kk = self.prop(k - 1);
+        let da = prev.da;
         let (j, np) = if k == 1 || self.pin.is_some_and(|(p, _)| p + 1 == k) {
             // the base, or the pinned vertex of a loop, is no integration
             // vertex: the first internal vertex behind it takes the
-            // factors of the fixed vertex as they are, each index of the
-            // propagator out of it with its own left factor (the right
-            // one pairs up with it below)
+            // factors of the fixed vertex as they are, on every point of
+            // its block, each index of the propagator out of it with its
+            // own left factor (the right one pairs up with it below)
             let np = self.xo[blk].len();
-            let j: Vec<Complex> = (0..kk.rank())
-                .flat_map(|q| {
-                    (0..prev.ntup)
-                        .flat_map(move |t| std::iter::repeat_n(prev.data[t * prev.rp + q], np))
-                })
-                .collect();
+            let mut j = vec![Complex::ZERO; kk.rank() * prev.ntup * np * da];
+            for q in 0..kk.rank() {
+                for t in 0..prev.ntup {
+                    let from = (t * prev.rp + q) * da;
+                    let jrow = (q * prev.ntup + t) * np * da;
+                    for x in 0..np {
+                        j[jrow + x * da..jrow + (x + 1) * da]
+                            .copy_from_slice(&prev.data[from..from + da]);
+                    }
+                }
+            }
             (j, np)
         } else {
             integrate(
@@ -1044,7 +1623,13 @@ impl<'a> Cut<'a> {
         let radix: Vec<usize> = ids.iter().map(|&li| self.line(li).rank()).collect();
         let ntup = radix.iter().product();
         let rp = kk.rank();
-        let mut data = vec![Complex::ZERO; ntup * rp * np];
+        // the states of the sector behind `v_k` (those of the index the
+        // level keeps open) and of the sector in front of it (those of
+        // the index the propagator `k - 1` closes)
+        let (ds, d_in) = (self.sk.dim(k), self.sk.dim(k - 1));
+        let op = &self.sk.ops[k];
+        debug_assert_eq!((op.nrows(), op.ncols()), (ds, d_in));
+        let mut data = vec![Complex::ZERO; ntup * rp * np * ds * da];
         // the lines open across `v_{k-1}` that end at `v_k`, and those
         // that stay open: (slot in the previous level, slot here); a
         // line running back ends before it starts along the chain
@@ -1071,40 +1656,59 @@ impl<'a> Cut<'a> {
         let closing_radix: Vec<usize> = closing.iter().map(|&ps| prev.radix[ps]).collect();
         let nclose: usize = closing_radix.iter().product();
         let xo = &self.xo[blk];
+        // start[x][s][mu]: the operator of `v_k` with the left factors
+        // of the lines starting at `v_k`
+        let mut start = vec![Complex::ZERO; np * ds * d_in];
+        let mut fac = vec![Complex::ONE; np];
+        let mut w = vec![Complex::ZERO; ds];
+        let mut pv = vec![0usize; prev.ids.len()];
         for t in 0..ntup {
             let vals = decode(t, &radix);
-            // the operator and the left factors of the lines starting
-            // at `v_k`
-            let mut start = vec![self.sk.ops[k]; np];
+            start.copy_from_slice(&op.raw().repeat(np));
             for &ns in &opening {
                 let kl = self.line(ids[ns]);
                 for x in 0..np {
-                    start[x] *= kl.a[vals[ns]][xo[x]];
+                    let l = kl.a[vals[ns]][xo[x]];
+                    for e in 0..ds * d_in {
+                        start[x * ds * d_in + e] *= l;
+                    }
                 }
             }
-            for q in 0..rp {
-                let row = (t * rp + q) * np;
-                for c in 0..nclose {
-                    let cv = decode(c, &closing_radix);
-                    let mut pv = vec![0usize; prev.ids.len()];
-                    for (i, &ps) in closing.iter().enumerate() {
-                        pv[ps] = cv[i];
-                    }
-                    for &(ps, ns) in &still {
-                        pv[ps] = vals[ns];
-                    }
-                    let tp = encode(&pv, &prev.radix);
-                    // the right factors of the lines ending at `v_k`
-                    let mut fac = vec![Complex::ONE; np];
-                    for (i, &ps) in closing.iter().enumerate() {
-                        let kl = self.line(prev.ids[ps]);
-                        for x in 0..np {
-                            fac[x] *= kl.b[cv[i]][xo[x]];
-                        }
-                    }
-                    let jrow = (q * prev.ntup + tp) * np;
+            for c in 0..nclose {
+                let cv = decode(c, &closing_radix);
+                for (i, &ps) in closing.iter().enumerate() {
+                    pv[ps] = cv[i];
+                }
+                for &(ps, ns) in &still {
+                    pv[ps] = vals[ns];
+                }
+                let tp = encode(&pv, &prev.radix);
+                // the right factors of the lines ending at `v_k`
+                fac.fill(Complex::ONE);
+                for (i, &ps) in closing.iter().enumerate() {
+                    let kl = self.line(prev.ids[ps]);
                     for x in 0..np {
-                        data[row + x] += start[x] * kk.b[q][xo[x]] * fac[x] * j[jrow + x];
+                        fac[x] *= kl.b[cv[i]][xo[x]];
+                    }
+                }
+                for q in 0..rp {
+                    let jrow = (q * prev.ntup + tp) * np * da;
+                    for x in 0..np {
+                        // w[s] = sum_mu start[x][s][mu] b[q][x, mu]
+                        for s in 0..ds {
+                            let mut acc = Complex::ZERO;
+                            for mu in 0..d_in {
+                                acc += start[(x * ds + s) * d_in + mu] * kk.b[q][xo[x] * d_in + mu];
+                            }
+                            w[s] = acc;
+                        }
+                        for s in 0..ds {
+                            let f = w[s] * fac[x];
+                            let base = ((t * rp + q) * np + x) * ds * da + s * da;
+                            for alpha in 0..da {
+                                data[base + alpha] += f * j[jrow + x * da + alpha];
+                            }
+                        }
                     }
                 }
             }
@@ -1115,6 +1719,8 @@ impl<'a> Cut<'a> {
             ntup,
             rp,
             np,
+            ds,
+            da,
             data,
         }
     }
@@ -1127,35 +1733,156 @@ impl<'a> Cut<'a> {
 
     /// The ordered integral of the cut: the last propagator is
     /// integrated up to the top, which closes the remaining bath
-    /// lines.
-    fn finish(&self, prev: &Level, k: usize, xtop: usize) -> Complex {
+    /// lines, and the closing operator follows. The block of the
+    /// output sector: its row the state at the top, its column the
+    /// state at the base.
+    fn finish(&self, prev: &Level, k: usize) -> Vec<Complex> {
+        let (j, np) = self.to_top(prev, k);
+        self.close(prev, k, &j, np, self.xtop)
+    }
+
+    /// The last propagator of [`Self::finish`], integrated from the
+    /// block of `v_k` up to every point of the block of the top: the
+    /// level data `J` over the points of the top and their number
+    /// `np`. Nothing in it depends on the output point.
+    fn to_top(&self, prev: &Level, k: usize) -> (Vec<Complex>, usize) {
         let blk = self.blocks[self.sk.gs.len()];
-        let kk = self.prop(k);
-        let (j, np) = integrate(
+        integrate(
             self.w,
             prev,
             &self.xo[self.blocks[k]],
             self.blocks[k],
             blk,
             &self.xo[blk],
-            kk,
+            self.prop(k),
             self.origin_at(self.blocks[k]),
             self.segs[self.blocks[k]] == Seg::I,
-        );
+        )
+    }
+
+    /// The closing of [`Self::finish`] at the point `xtop` of the block
+    /// of the top, on the integral `J` of [`Self::to_top`].
+    fn close(&self, prev: &Level, k: usize, j: &[Complex], np: usize, xtop: usize) -> Vec<Complex> {
+        let blk = self.blocks[self.sk.gs.len()];
+        let kk = self.prop(k);
         let xoff = self.xo[blk][xtop];
-        let mut out = Complex::ZERO;
+        // the states of the last propagator and of the output sector
+        let (db, da) = (self.sk.dim(k), prev.da);
+        debug_assert_eq!(prev.ds, db);
+        let mut out = vec![Complex::ZERO; db * da];
         for q in 0..kk.rank() {
-            let b = kk.b[q][xoff];
             for t in 0..prev.ntup {
                 let vals = decode(t, &prev.radix);
                 let mut fac = Complex::ONE;
                 for (ps, &li) in prev.ids.iter().enumerate() {
                     fac *= self.line(li).b[vals[ps]][xoff];
                 }
-                out += b * fac * j[(q * prev.ntup + t) * np + xtop];
+                let jtop = (q * prev.ntup + t) * np * da + xtop * da;
+                for mu in 0..db {
+                    let bf = kk.b[q][xoff * db + mu] * fac;
+                    for alpha in 0..da {
+                        out[mu * da + alpha] += bf * j[jtop + alpha];
+                    }
+                }
             }
         }
-        out
+        // the closing operator: the block of the output sector
+        let op = &self.sk.ops[self.sk.gs.len()];
+        let dn = op.nrows();
+        debug_assert_eq!((op.ncols(), dn), (db, self.sk.out_dim()));
+        let mut block = vec![Complex::ZERO; dn * da];
+        for nu in 0..dn {
+            for mu in 0..db {
+                let o = op.get(nu, mu);
+                for alpha in 0..da {
+                    block[nu * da + alpha] += o * out[mu * da + alpha];
+                }
+            }
+        }
+        block
+    }
+
+    /// [`Self::finish`] at every point of the block of the top taken
+    /// as the output point (its index in the block): the levels of the
+    /// chain do not depend on the output point, only the closing does
+    /// ([`Self::close`]), so they are taken once. The order 1 has no
+    /// level: its cut is [`Self::direct`] at each point.
+    fn column(&self) -> Vec<Vec<Complex>> {
+        let (n, nint) = (self.sk.gs.len(), self.sk.gs.len() - 1);
+        if n == 1 {
+            return (0..self.xo[self.blocks[1]].len())
+                .map(|x| self.direct(x))
+                .collect();
+        }
+        let mut cur = self.base();
+        for k in 1..=nint {
+            cur = self.step(&cur, k);
+        }
+        let (j, np) = self.to_top(&cur, nint);
+        (0..np).map(|x| self.close(&cur, nint, &j, np, x)).collect()
+    }
+
+    /// The cut of the order 1 at the output point `xtop` of the block
+    /// of the top: the propagator between the base and the top, the
+    /// bath lines as numbers, the operator of the base and the closing
+    /// one around the block. The block of the output sector: its row
+    /// the state at the top, its column the state at the base; a
+    /// number for sectors of one state.
+    fn direct(&self, xtop: usize) -> Vec<Complex> {
+        let sk = self.sk;
+        let (obase, otop) = (self.xo[0][0], self.xo[self.blocks[1]][xtop]);
+        let k0 = self.prop(0);
+        if sk.is_scalar() {
+            let mut v = sk.ops[0].get(0, 0) * sk.ops[1].get(0, 0);
+            let mut g = Complex::ZERO;
+            for q in 0..k0.rank() {
+                g += k0.a[q][obase] * k0.b[q][otop];
+            }
+            v *= g;
+            for li in 0..sk.lines.len() {
+                let kl = self.line(li);
+                let mut acc = Complex::ZERO;
+                for l in 0..kl.rank() {
+                    acc += kl.a[l][obase] * kl.b[l][otop];
+                }
+                v *= acc;
+            }
+            return vec![v];
+        }
+        // the propagator between the base and the top as a block (its
+        // row the state at the top), the lines as numbers
+        let (d0, da) = (sk.dim(0), sk.out_dim());
+        let mut g = vec![Complex::ZERO; d0 * d0];
+        for q in 0..k0.rank() {
+            for mu in 0..d0 {
+                for nu in 0..d0 {
+                    g[mu * d0 + nu] += k0.b[q][otop * d0 + mu] * k0.a[q][obase * d0 + nu];
+                }
+            }
+        }
+        let mut s = Complex::ONE;
+        for li in 0..sk.lines.len() {
+            let kl = self.line(li);
+            let mut acc = Complex::ZERO;
+            for l in 0..kl.rank() {
+                acc += kl.a[l][obase] * kl.b[l][otop];
+            }
+            s *= acc;
+        }
+        // the operator of the base and the closing one around the block
+        let mut block = vec![Complex::ZERO; da * da];
+        for nu_t in 0..da {
+            for alpha in 0..da {
+                let mut acc = Complex::ZERO;
+                for mu in 0..d0 {
+                    for nu in 0..d0 {
+                        acc += sk.ops[1].get(nu_t, mu) * g[mu * d0 + nu] * sk.ops[0].get(nu, alpha);
+                    }
+                }
+                block[nu_t * da + alpha] = acc * s;
+            }
+        }
+        block
     }
 
     /// Level 0: the base with its operator, the left factor of its
@@ -1167,15 +1894,28 @@ impl<'a> Cut<'a> {
         let k0 = self.prop(0);
         let ntup0: usize = radix0.iter().product();
         let obase = self.xo[0][self.origin_at(0).unwrap_or(0)];
-        let mut data0 = vec![Complex::ZERO; ntup0 * k0.rank()];
+        // the states of the first propagator and of the output sector
+        let (d0, da) = (sk.dim(0), sk.out_dim());
+        debug_assert_eq!((sk.ops[0].nrows(), sk.ops[0].ncols()), (d0, da));
+        let mut data0 = vec![Complex::ZERO; ntup0 * k0.rank() * da];
+        let mut v = vec![Complex::ZERO; da];
         for t in 0..ntup0 {
             let vals = decode(t, &radix0);
             for q in 0..k0.rank() {
-                let mut v = sk.ops[0] * k0.a[q][obase];
-                for (slot, &li) in ids0.iter().enumerate() {
-                    v *= self.line(li).a[vals[slot]][obase];
+                for alpha in 0..da {
+                    let mut acc = Complex::ZERO;
+                    for nu in 0..d0 {
+                        acc += k0.a[q][obase * d0 + nu] * sk.ops[0].get(nu, alpha);
+                    }
+                    v[alpha] = acc;
                 }
-                data0[t * k0.rank() + q] = v;
+                for (slot, &li) in ids0.iter().enumerate() {
+                    let l = self.line(li).a[vals[slot]][obase];
+                    for alpha in 0..da {
+                        v[alpha] *= l;
+                    }
+                }
+                data0[(t * k0.rank() + q) * da..(t * k0.rank() + q + 1) * da].copy_from_slice(&v);
             }
         }
         Level {
@@ -1184,6 +1924,8 @@ impl<'a> Cut<'a> {
             ntup: ntup0,
             rp: k0.rank(),
             np: 1,
+            ds: 0,
+            da,
             data: data0,
         }
     }
@@ -1192,16 +1934,16 @@ impl<'a> Cut<'a> {
     /// `xpin` of the block `pb`: reached from the level of `v_{p-1}`,
     /// integrated up to the pin (over its whole block when it lies in
     /// an earlier one), or straight from the base when the first
-    /// stretch has no internal vertex (`p == 1`). The propagator
-    /// toward the pin closes there with its right factor; the bath
-    /// lines open across the pin keep their indices (none ends there:
-    /// the lines of a loop join internal vertices). The level sits on
-    /// one point and carries no propagator index.
+    /// stretch has no internal vertex (`p == 1`). The bath lines open
+    /// across the pin keep their indices (none ends there: the lines
+    /// of a loop join internal vertices). The level sits on one point,
+    /// carries no propagator index and keeps the index of the
+    /// propagator toward the pin open: it closes at the pin with its
+    /// right factor ([`Cut::depart`]).
     fn land(&self, prev: &Level, p: usize) -> Level {
         let pb = self.pin.expect("a loop").1;
         // the pin: the point `xpin` of the entry block `pb`
         let xpin = self.xpin;
-        let opin = self.xo[pb][xpin];
         let kk = self.prop(p - 1);
         debug_assert!(
             prev.ids.iter().all(|&li| {
@@ -1210,62 +1952,39 @@ impl<'a> Cut<'a> {
             }),
             "a bath line ends at the pinned vertex"
         );
+        if p == 1 {
+            return Level {
+                ids: prev.ids.clone(),
+                radix: prev.radix.clone(),
+                ntup: prev.ntup,
+                rp: prev.rp,
+                np: 1,
+                ds: 0,
+                da: prev.da,
+                data: prev.data.clone(),
+            };
+        }
         // J[q][t]: the level of `v_{p-1}` integrated up to the pin
-        let jj: Vec<Complex> = if p == 1 {
-            (0..kk.rank())
-                .flat_map(|q| (0..prev.ntup).map(move |t| prev.data[t * prev.rp + q]))
-                .collect()
-        } else {
-            let np = self.xo[pb].len();
-            let (j, _) = integrate(
-                self.w,
-                prev,
-                &self.xo[self.blocks[p - 1]],
-                self.blocks[p - 1],
-                pb,
-                &self.xo[pb],
-                kk,
-                self.origin_at(self.blocks[p - 1]),
-                self.segs[self.blocks[p - 1]] == Seg::I,
-            );
-            (0..kk.rank())
-                .flat_map(|q| {
-                    let j = &j;
-                    (0..prev.ntup).map(move |t| j[(q * prev.ntup + t) * np + xpin])
-                })
-                .collect()
-        };
-        let mut data = vec![Complex::ZERO; prev.ntup];
-        for t in 0..prev.ntup {
-            let mut acc = Complex::ZERO;
-            for q in 0..kk.rank() {
-                acc += kk.b[q][opin] * jj[q * prev.ntup + t];
-            }
-            data[t] = acc;
-        }
-        Level {
-            ids: prev.ids.clone(),
-            radix: prev.radix.clone(),
-            ntup: prev.ntup,
-            rp: 1,
-            np: 1,
-            data,
-        }
-    }
-
-    /// The level the pinned vertex `v_p` of a loop leaves toward its
-    /// second stretch: the pin read as the first point of the block
-    /// `pb + 1`, with its operator and the left factor of the
-    /// propagator out of it. A base level for the second stretch.
-    fn depart(&self, prev: &Level, p: usize) -> Level {
-        let pb = self.pin.expect("a loop").1;
-        let opin = self.xo[pb + 1][self.origin_at(pb + 1).unwrap_or(0)];
-        let kk = self.prop(p);
+        let da = prev.da;
+        let np = self.xo[pb].len();
+        let (j, _) = integrate(
+            self.w,
+            prev,
+            &self.xo[self.blocks[p - 1]],
+            self.blocks[p - 1],
+            pb,
+            &self.xo[pb],
+            kk,
+            self.origin_at(self.blocks[p - 1]),
+            self.segs[self.blocks[p - 1]] == Seg::I,
+        );
         let rp = kk.rank();
-        let mut data = vec![Complex::ZERO; prev.ntup * rp];
-        for t in 0..prev.ntup {
-            for q in 0..rp {
-                data[t * rp + q] = self.sk.ops[p] * kk.a[q][opin] * prev.data[t];
+        let mut data = vec![Complex::ZERO; prev.ntup * rp * da];
+        for q in 0..rp {
+            for t in 0..prev.ntup {
+                let from = (q * prev.ntup + t) * np * da + xpin * da;
+                let to = (t * rp + q) * da;
+                data[to..to + da].copy_from_slice(&j[from..from + da]);
             }
         }
         Level {
@@ -1274,6 +1993,88 @@ impl<'a> Cut<'a> {
             ntup: prev.ntup,
             rp,
             np: 1,
+            ds: 0,
+            da,
+            data,
+        }
+    }
+
+    /// The level the pinned vertex `v_p` of a loop leaves toward its
+    /// second stretch: the propagator toward the pin closes there with
+    /// its right factor through the operator of the pin (read at the
+    /// pin, the point `xpin` of the block `pb`), and the propagator out
+    /// of it opens with its left factor at the pin read as the first
+    /// point of the block `pb + 1` (its origin when it is a window). A
+    /// base level for the second stretch.
+    ///
+    /// With one state in the sectors at the pin the products run in the
+    /// order of the scalar evaluator: the propagator toward the pin
+    /// closes (its index summed), then follow the operator of the pin
+    /// and the left factor of the propagator out of it.
+    fn depart(&self, prev: &Level, p: usize) -> Level {
+        let pb = self.pin.expect("a loop").1;
+        let opin = self.xo[pb][self.xpin];
+        let opout = self.xo[pb + 1][self.origin_at(pb + 1).unwrap_or(0)];
+        let kin = self.prop(p - 1);
+        let kout = self.prop(p);
+        let da = prev.da;
+        // the states of the sector in front of the pin (those of the
+        // propagator toward it) and of the sector behind it
+        let (d_in, d_out) = (self.sk.dim(p - 1), self.sk.dim(p));
+        let op = &self.sk.ops[p];
+        debug_assert_eq!((op.nrows(), op.ncols()), (d_out, d_in));
+        debug_assert_eq!(prev.ds, 0);
+        let rp = kout.rank();
+        let mut data = vec![Complex::ZERO; prev.ntup * rp * da];
+        if d_in == 1 && d_out == 1 && da == 1 {
+            for t in 0..prev.ntup {
+                let mut acc = Complex::ZERO;
+                for q in 0..prev.rp {
+                    acc += kin.b[q][opin] * prev.data[t * prev.rp + q];
+                }
+                let l = op.get(0, 0);
+                for q in 0..rp {
+                    data[t * rp + q] = l * kout.a[q][opout] * acc;
+                }
+            }
+        } else {
+            // c_in[q][nu] = sum_mu op[nu, mu] b_in[q][mu]: the operator
+            // of the pin applied to the right factor of the propagator
+            // toward it
+            let mut c_in = vec![Complex::ZERO; prev.rp * d_out];
+            for q in 0..prev.rp {
+                for nu in 0..d_out {
+                    let mut acc = Complex::ZERO;
+                    for mu in 0..d_in {
+                        acc += op.get(nu, mu) * kin.b[q][opin * d_in + mu];
+                    }
+                    c_in[q * d_out + nu] = acc;
+                }
+            }
+            for t in 0..prev.ntup {
+                for q2 in 0..rp {
+                    for alpha in 0..da {
+                        let mut acc = Complex::ZERO;
+                        for q in 0..prev.rp {
+                            let mut m = Complex::ZERO;
+                            for nu in 0..d_out {
+                                m += kout.a[q2][opout * d_out + nu] * c_in[q * d_out + nu];
+                            }
+                            acc += m * prev.data[(t * prev.rp + q) * da + alpha];
+                        }
+                        data[(t * rp + q2) * da + alpha] = acc;
+                    }
+                }
+            }
+        }
+        Level {
+            ids: prev.ids.clone(),
+            radix: prev.radix.clone(),
+            ntup: prev.ntup,
+            rp,
+            np: 1,
+            ds: 0,
+            da,
             data,
         }
     }
@@ -1281,40 +2082,60 @@ impl<'a> Cut<'a> {
     /// The ordered integral of a loop whose second stretch has no
     /// internal vertex (`p == n - 1`): the pin is followed by the top
     /// at once and the propagator out of the pin closes there with its
-    /// right factor. No bath line is open by then.
+    /// right factor. No bath line is open by then. The closing vertex
+    /// carries the identity on the sector the loop started from: the
+    /// trace.
     fn arrive(&self, prev: &Level, p: usize) -> Complex {
         assert!(prev.ids.is_empty(), "a bath line is open behind the pin");
         let n = self.sk.gs.len();
         let blk = self.blocks[n];
         let otop = self.xo[blk][self.xtop];
         let kk = self.prop(p);
-        let mut out = Complex::ZERO;
+        // the states of the last propagator and of the closing sector
+        let (db, da) = (self.sk.dim(p), prev.da);
+        debug_assert_eq!(prev.ds, 0);
+        let mut out = vec![Complex::ZERO; db * da];
         for q in 0..kk.rank() {
             for t in 0..prev.ntup {
-                out += kk.b[q][otop] * prev.data[t * prev.rp + q];
+                for mu in 0..db {
+                    let b = kk.b[q][otop * db + mu];
+                    for alpha in 0..da {
+                        out[mu * da + alpha] += b * prev.data[(t * prev.rp + q) * da + alpha];
+                    }
+                }
             }
         }
-        out
+        let op = &self.sk.ops[n];
+        debug_assert_eq!((op.nrows(), op.ncols()), (da, db));
+        let mut value = Complex::ZERO;
+        for alpha in 0..da {
+            for mu in 0..db {
+                value += op.get(alpha, mu) * out[mu * da + alpha];
+            }
+        }
+        value
     }
 }
 
 /// The ordered integral (grid units, no phase, no measure) of one
-/// block assignment of the internal vertices.
-fn chain_cut(cut: &Cut, idx: &[usize]) -> Complex {
+/// block assignment of the internal vertices: the block of the output
+/// sector, its row the state at the top, its column the state at the
+/// base.
+fn chain_cut(cut: &Cut) -> Vec<Complex> {
     let sk = cut.sk;
     let n = sk.gs.len();
     let nint = n - 1;
-    debug_assert_eq!(idx.len(), nint);
     let mut cur = cut.base();
     for k in 1..=nint {
         cur = cut.step(&cur, k);
     }
-    sk.ops[n] * cut.finish(&cur, nint, cut.xtop)
+    cut.finish(&cur, nint)
 }
 
 /// [`chain_cut`] for a Green's function loop: the first stretch of
 /// the chain runs from the base to the pinned vertex `v_p`, the second
-/// one from the pin to the top.
+/// one from the pin to the top. The loop closes in the sector it
+/// started from: the trace of its block.
 fn loop_cut(cut: &Cut) -> Complex {
     let sk = cut.sk;
     let n = sk.gs.len();
@@ -1326,12 +2147,14 @@ fn loop_cut(cut: &Cut) -> Complex {
     cur = cut.land(&cur, p);
     cur = cut.depart(&cur, p);
     if p == n - 1 {
-        return sk.ops[n] * cut.arrive(&cur, p);
+        return cut.arrive(&cur, p);
     }
     for k in p + 1..n {
         cur = cut.step(&cur, k);
     }
-    sk.ops[n] * cut.finish(&cur, n - 1, cut.xtop)
+    let block = cut.finish(&cur, n - 1);
+    let d = sk.out_dim();
+    (0..d).fold(Complex::ZERO, |s, alpha| s + block[alpha * d + alpha])
 }
 
 /// One entry of a Green's function loop, cut by cut: the block counts
@@ -1433,12 +2256,22 @@ fn with_squares<'a>(
         })
 }
 
-/// The direct arc of one output entry of the skeleton, cut by cut
-/// (`only` keeps a single block assignment of the internal vertices).
+/// One cut of a self-energy skeleton with its value: the block counts
+/// `(nl, ni, nr)` of the internal vertices and the block of the
+/// ordered integral (grid units, no phase, no measure), its row the
+/// state at the top, its column the state at the base.
+pub(crate) struct BlockCut {
+    pub(crate) cut: [usize; 3],
+    pub(crate) value: Vec<Complex>,
+}
+
+/// The cuts of the arc of one output entry of the skeleton, with what
+/// `eval` takes on each: the contexts of [`Cut`] on every block
+/// assignment of the internal vertices (`only` keeps a single one).
 /// `xtop` is the index of the output point in the last block of `arc`
 /// and `origins` the windows of the arc ([`Cut::origins`], see
-/// [`entry_cuts`]).
-fn cuts(
+/// [`entry_blocks`]).
+fn cut_evals<T>(
     sk: &Chain,
     ks: &Kernels,
     arc: &Arc,
@@ -1446,7 +2279,8 @@ fn cuts(
     only: Option<[usize; 3]>,
     xtop: usize,
     origins: Vec<Option<usize>>,
-) -> Vec<CutValue> {
+    eval: impl Fn(&Cut) -> T,
+) -> Vec<([usize; 3], T)> {
     let n = sk.gs.len();
     let nseg = arc.n_blocks();
     let mut out = Vec::new();
@@ -1461,6 +2295,9 @@ fn cuts(
                 .map(|f| arc.offset_in(b, f, &ks.arc, kb[b]))
                 .collect()
         })
+        .collect();
+    let segs: Vec<Seg> = (0..arc.n_blocks())
+        .map(|b| arc.pts[arc.seg_start[b]].seg)
         .collect();
     if n == 1 {
         if only.is_some_and(|c| c != [0; 3]) {
@@ -1477,32 +2314,10 @@ fn cuts(
             pin: None,
             xtop,
             xpin: 0,
-            origins: origins.clone(),
-            segs: (0..arc.n_blocks())
-                .map(|b| arc.pts[arc.seg_start[b]].seg)
-                .collect(),
+            origins,
+            segs,
         };
-        let obase = cut.xo[0][0];
-        let otop = cut.xo[nseg - 1][xtop];
-        let k0 = cut.prop(0);
-        let mut v = sk.ops[0] * sk.ops[1];
-        let mut g = Complex::ZERO;
-        for q in 0..k0.rank() {
-            g += k0.a[q][obase] * k0.b[q][otop];
-        }
-        v *= g;
-        for li in 0..sk.lines.len() {
-            let kl = cut.line(li);
-            let mut acc = Complex::ZERO;
-            for l in 0..kl.rank() {
-                acc += kl.a[l][obase] * kl.b[l][otop];
-            }
-            v *= acc;
-        }
-        out.push(CutValue {
-            cut: [0; 3],
-            value: v,
-        });
+        out.push(([0; 3], eval(&cut)));
         return out;
     }
     for idx in assignments(n - 1, nseg) {
@@ -1524,25 +2339,55 @@ fn cuts(
             xtop,
             xpin: 0,
             origins: origins.clone(),
-            segs: (0..arc.n_blocks())
-                .map(|b| arc.pts[arc.seg_start[b]].seg)
-                .collect(),
+            segs: segs.clone(),
         };
-        out.push(CutValue {
-            cut: cut_id,
-            value: chain_cut(&cut, &idx),
-        });
+        out.push((cut_id, eval(&cut)));
     }
     out
 }
 
-/// One output entry of a scalar skeleton, cut by cut: `which` is
+/// The direct arc of one output entry of the skeleton, cut by cut:
+/// the ordered integral of every cut ([`chain_cut`]; the order 1 is
+/// taken directly at the output point).
+fn cuts(
+    sk: &Chain,
+    ks: &Kernels,
+    arc: &Arc,
+    w: &Weights,
+    only: Option<[usize; 3]>,
+    xtop: usize,
+    origins: Vec<Option<usize>>,
+) -> Vec<BlockCut> {
+    let order1 = sk.gs.len() == 1;
+    cut_evals(sk, ks, arc, w, only, xtop, origins, |c| {
+        if order1 { c.direct(xtop) } else { chain_cut(c) }
+    })
+    .into_iter()
+    .map(|(cut, value)| BlockCut { cut, value })
+    .collect()
+}
+
+/// [`cuts`] for a column of output points: the value of every cut at
+/// each point of the last block of `arc` ([`Cut::column`]), the cuts
+/// in the same order.
+fn cuts_column(
+    sk: &Chain,
+    ks: &Kernels,
+    arc: &Arc,
+    w: &Weights,
+    origins: Vec<Option<usize>>,
+) -> Vec<([usize; 3], Vec<Vec<Complex>>)> {
+    cut_evals(sk, ks, arc, w, None, 0, origins, |c| c.column())
+}
+
+/// One output entry of a self-energy skeleton, cut by cut: `which` is
 /// `"ret"`, `"les"` or `"lmix"`, with the arguments of the accessors
 /// (`n` and `j` for ret, `j` and `n` for les, `n` and `m` for lmix)
 /// and the statistics sign `xi` of the output sector; `cache` holds
-/// the integration weights of the time steps of the solver.
+/// the integration weights of the time steps of the solver. The value
+/// of a cut is its block in the output sector ([`BlockCut`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn entry_cuts(
+pub(crate) fn entry_blocks(
     sk: &Chain,
     ks: &Kernels,
     which: &str,
@@ -1552,7 +2397,7 @@ pub(crate) fn entry_cuts(
     xi: f64,
     cache: &mut WeightCache,
     integ: &Integrator,
-) -> Vec<CutValue> {
+) -> Vec<BlockCut> {
     let (h, dtau) = cache.steps();
     // The start-up stencils of a block read `k + 1` points from its
     // start. A block of fewer points cannot carry them. The steps
@@ -1621,9 +2466,157 @@ pub(crate) fn entry_cuts(
     }
     cuts(sk, ks, &arc, &w, None, xtop, origins)
         .into_iter()
+        .map(|c| {
+            // assembled as the reference recursion assembles a scalar
+            // cut ([`assemble`]): the left-mixing component takes the
+            // adjoint of the block, conjugated
+            let f = cut_factor(sk, c.cut, h, dtau);
+            let d = sk.out_dim();
+            let value = if which == "lmix" {
+                (0..d * d)
+                    .map(|e| {
+                        let (r, col) = (e / d, e % d);
+                        -Complex::new(xi, 0.0) * (f * c.value[col * d + r]).conj()
+                    })
+                    .collect()
+            } else {
+                c.value.iter().map(|v| f * *v).collect()
+            };
+            BlockCut { cut: c.cut, value }
+        })
+        .collect()
+}
+
+/// One cut of a column of output entries of a self-energy skeleton:
+/// the block counts of the internal vertices and the block of the
+/// ordered integral (grid units, no phase, no measure) at every output
+/// point of the column.
+pub(crate) struct BlockColumn {
+    #[cfg(test)]
+    pub(crate) cut: [usize; 3],
+    pub(crate) values: Vec<Vec<Complex>>,
+}
+
+/// The first entry `j` of the column of the left-mixing component
+/// (the entries are `j = ntau - mm`): the entries whose imaginary
+/// block `0..=j` is so short that the interpolation window of the
+/// start-up rows of [`integrate`] is clamped at its end stay out (the
+/// clamp `j - k` binds up to `j < k + (k - 1 - k / 2)`, in the start
+/// window as well): their arc is not that of the column.
+pub(crate) fn column_start(k: usize, ntau: usize) -> usize {
+    (k + (k - 1 - k / 2)).min(ntau + 1)
+}
+
+/// [`entry_blocks`] for a column of entries of a self-energy skeleton
+/// at the step `n`: the lesser component (`which = "les"`, the entries
+/// `j = 0..=n`) or the left-mixing one (`"lmix"`, `j = 0..=ntau`; the
+/// entries before [`column_start`] take their own arc in
+/// [`add_skeletons`]). The arcs of
+/// the entries of a column differ in the extent of their last block
+/// only, and the ordered integrals of a cut up to a point of that
+/// block do not depend on its extent: every cut is evaluated once, on
+/// the arc of the longest entry ([`Cut::column`]), and closed at each
+/// output point. The rules of [`entry_blocks`] for the steps of the
+/// start window are kept (the window of the base; the order 1 keeps
+/// its plain arc). The value of a cut is its block in the output
+/// sector at every output point ([`BlockColumn`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entry_column(
+    sk: &Chain,
+    ks: &Kernels,
+    which: &str,
+    n: i64,
+    ntau: i64,
+    xi: f64,
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> Vec<BlockColumn> {
+    let (h, dtau) = cache.steps();
+    let nk = integ.k as usize;
+    let order1 = sk.gs.len() == 1;
+    // a step of the start window (beyond the order 1): the base behind
+    // it sits in the window `0..=k`
+    let window = n < nk as i64 && !order1;
+    let (arc, mut origins) = match (which, window) {
+        ("les", true) => (
+            Arc::build(vec![
+                (Seg::L, nk as i64, 0),
+                (Seg::I, 0, ntau),
+                (Seg::R, 0, nk as i64),
+            ]),
+            vec![None; 3],
+        ),
+        ("les", false) => (Arc::les(n, n, ntau), vec![None; 3]),
+        ("lmix", true) => (
+            Arc::build(vec![(Seg::L, nk as i64, 0), (Seg::I, 0, ntau)]),
+            vec![None; 2],
+        ),
+        ("lmix", false) => (Arc::lmix(n, ntau), vec![None; 2]),
+        _ => unreachable!("unknown component"),
+    };
+    if window {
+        origins[0] = Some((nk as i64 - n) as usize);
+    }
+    let w = cache.weights(&arc, integ);
+    let d = sk.out_dim();
+    cuts_column(sk, ks, &arc, &w, origins)
+        .into_iter()
+        .map(|(cut, values)| {
+            // assembled as the reference recursion assembles a scalar
+            // cut ([`assemble`]): the left-mixing component takes the
+            // adjoint of the block, conjugated
+            let f = cut_factor(sk, cut, h, dtau);
+            let values = if which == "lmix" {
+                values
+                    .into_iter()
+                    .map(|v| {
+                        (0..d * d)
+                            .map(|e| {
+                                let (r, col) = (e / d, e % d);
+                                -Complex::new(xi, 0.0) * (f * v[col * d + r]).conj()
+                            })
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                values
+                    .into_iter()
+                    .map(|v| v.iter().map(|x| f * *x).collect())
+                    .collect()
+            };
+            BlockColumn {
+                #[cfg(test)]
+                cut,
+                values,
+            }
+        })
+        .collect()
+}
+
+/// [`entry_blocks`] for a skeleton in scalar blocks (every sector one
+/// state): the number of each cut.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entry_cuts(
+    sk: &Chain,
+    ks: &Kernels,
+    which: &str,
+    n: i64,
+    j: i64,
+    ntau: i64,
+    xi: f64,
+    cache: &mut WeightCache,
+    integ: &Integrator,
+) -> Vec<CutValue> {
+    assert!(
+        sk.is_scalar(),
+        "the entry of a skeleton in blocks is a block: `entry_blocks`"
+    );
+    entry_blocks(sk, ks, which, n, j, ntau, xi, cache, integ)
+        .into_iter()
         .map(|c| CutValue {
-            value: assemble(sk, which, c.cut, xi, h, dtau, c.value),
             cut: c.cut,
+            value: c.value[0],
         })
         .collect()
 }
@@ -1782,10 +2775,12 @@ pub(crate) fn green_entry_cuts(
         .collect()
 }
 
-/// A scalar self-energy skeleton of any order with the sector it
-/// contributes to: every operator is a number (the sectors of the
-/// model have one state each, a single-band model).
-pub(crate) struct ScalarSigma<'a> {
+/// A self-energy skeleton of any order with the sector it contributes
+/// to. Every sector of the model may hold several states: the
+/// self-energy is then a block on the states of its sector, its row
+/// the state at the first argument of the entry, its column the state
+/// at the second one.
+pub(crate) struct SigmaSkeleton<'a> {
     /// Self-energy sector the skeleton contributes to.
     pub out: usize,
     /// Statistics sign of that sector.
@@ -1794,54 +2789,58 @@ pub(crate) struct ScalarSigma<'a> {
     pub chain: Chain<'a>,
 }
 
-impl<'a> ScalarSigma<'a> {
-    /// The scalar form of a self-energy skeleton of the general order
-    /// (`skeleton::SigmaM`, its propagators taken from `pp_g`); errors
-    /// when an operator of the skeleton is not a number.
+impl<'a> SigmaSkeleton<'a> {
+    /// The chain of a self-energy skeleton of the general order
+    /// (`skeleton::SigmaM`, its propagators taken from `pp_g`).
     pub(crate) fn from_sigma_m(
         d: &super::skeleton::SigmaM<'a>,
         pp_g: &'a [PseudoGreen],
-    ) -> Result<ScalarSigma<'a>, String> {
-        let mut ops = Vec::with_capacity(d.ops.len());
-        for (k, o) in d.ops.iter().enumerate() {
-            if o.nrows() != 1 || o.ncols() != 1 {
-                return Err(format!(
-                    "the operator at v_{k} is a {} x {} block: the real-time chain evaluator takes scalar blocks (single-band models)",
-                    o.nrows(),
-                    o.ncols()
-                ));
-            }
-            ops.push(o.get(0, 0));
-        }
-        Ok(ScalarSigma {
+    ) -> SigmaSkeleton<'a> {
+        // the operators join their sectors: the columns of the one at
+        // `v_k` are the rows of the one at `v_{k-1}`, its rows the
+        // states of the propagator `k`; the chain returns to the
+        // output sector
+        assert!(
+            d.ops.windows(2).all(|w| w[1].ncols() == w[0].nrows())
+                && d.ops[d.ops.len() - 1].nrows() == d.ops[0].ncols()
+                && d.gs
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &s)| pp_g[s].size1 == d.ops[k].nrows()),
+            "the operators of the skeleton do not join the sectors of its propagators"
+        );
+        SigmaSkeleton {
             out: d.out,
             xi: d.sig,
             chain: Chain {
                 order: d.order,
                 gs: d.gs.iter().map(|&s| &pp_g[s]).collect(),
                 lines: d.lines.clone(),
-                ops,
+                ops: d.ops.clone(),
                 phase: d.prefactor,
             },
-        })
+        }
     }
 }
 
-/// The self-energy of the scalar skeletons at the real-time step
-/// `tstp`, added to `pp_sigma` (fresh rows are the caller's business:
-/// the entries accumulate): the greater, lesser and left-mixing
-/// component of every entry of the step. `kt` is the Gregory order of
-/// the solver and `cache` the integration weights of its time steps;
-/// the kernels are fitted once per two-point function and step, to the
-/// relative tolerance `tol_rel`, at most `max_rank` terms.
+/// The self-energy of the skeletons at the real-time step `tstp`,
+/// added to `pp_sigma` (fresh rows are the caller's business: the
+/// entries accumulate): the greater, lesser and left-mixing component
+/// of every entry of the step, as blocks on the states of the sector
+/// of the skeleton. `kt` is the Gregory order of the solver and `cache`
+/// the integration weights of its time steps; the kernels are fitted
+/// once per two-point function and step, to the relative tolerance
+/// `tol_rel`, at most `max_rank` terms. With `NQIST_PROGRESS` set
+/// ([`crate::progress`]), a line once the kernels are fitted and one
+/// every 32 skeletons.
 ///
 /// Panics when the imaginary-time grid does not resolve a Matsubara
 /// component at `tol_rel` ([`Tables::coarse`]): the start-up rows of
-/// the Matsubara axis continue its separable form to negative
-/// distances, which is unreliable then.
+/// the Matsubara axis interpolate the factors of its separable form,
+/// which an ill-determined fit spoils.
 pub(crate) fn add_sigma_tstp_chain(
     tstp: i64,
-    sks: &[ScalarSigma],
+    sks: &[SigmaSkeleton],
     beta: f64,
     kt: i64,
     integ: &Integrator,
@@ -1854,14 +2853,25 @@ pub(crate) fn add_sigma_tstp_chain(
         return;
     };
     let ntau = first.ntau as i64;
+    let start = std::time::Instant::now();
     let mut tables = Tables::new(tstp.max(kt), ntau, beta, tol_rel, max_rank);
     // every kernel is fitted before the first entry is evaluated
     for sk in sks {
         let _ = tables.kernels(&sk.chain);
     }
+    if !sks.is_empty() {
+        crate::progress::line(
+            "chain",
+            &format!(
+                "self-energy at step {tstp}: the kernels of {} skeletons are fitted, {:.1} s",
+                sks.len(),
+                start.elapsed().as_secs_f32()
+            ),
+        );
+    }
     assert!(
         tables.coarse == 0,
-        "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {} of them to the tolerance {tol_rel:.1e} by a well-determined fit (their pole forms are interpolated factor by factor on the fine sub-grid of the short imaginary intervals, which an ill-determined fit with poles of huge factors would spoil); raise `ntau` or loosen `rt_twotime_tol`",
+        "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {} of them within a hundredfold the tolerance {tol_rel:.1e} by a well-determined fit (their pole forms are interpolated factor by factor on the fine sub-grid of the short imaginary intervals, which an ill-determined fit with poles of huge factors would spoil); raise `ntau` or loosen `rt_twotime_tol`",
         tables.coarse
     );
     add_skeletons(tstp, sks, &mut tables, integ, cache, pp_sigma);
@@ -1871,10 +2881,11 @@ pub(crate) fn add_sigma_tstp_chain(
 /// kernels of `tables` (it fits the two-point functions it has not
 /// fitted yet): several calls with the same `tables` add up to the one
 /// call with all the skeletons. The caller checks [`Tables::coarse`]
-/// itself: nothing is refused here.
+/// itself: nothing is refused here. The lesser and the left-mixing
+/// entries are taken as columns ([`entry_column`]).
 pub(crate) fn add_skeletons(
     tstp: i64,
-    sks: &[ScalarSigma],
+    sks: &[SigmaSkeleton],
     tables: &mut Tables,
     integ: &Integrator,
     cache: &mut WeightCache,
@@ -1884,48 +2895,89 @@ pub(crate) fn add_skeletons(
         return;
     };
     let ntau = first.ntau as i64;
+    // the progress over the skeletons of the call
+    let progress = crate::progress::Progress::new("chain", sks.len());
+    let mut done = 0usize;
     for sk in sks {
         let ks = tables.kernels(&sk.chain);
         let out = &mut pp_sigma[sk.out];
+        // the states of the output sector
+        let d = sk.chain.out_dim();
+        assert_eq!(
+            out.size1 * out.size2,
+            d * d,
+            "the self-energy of the skeleton is not a block on the states of its output sector"
+        );
+        let mut acc = vec![Complex::ZERO; d * d];
         for j in 0..=tstp {
-            let greater: Complex =
-                entry_cuts(&sk.chain, &ks, "ret", tstp, j, ntau, sk.xi, cache, integ)
-                    .into_iter()
-                    .map(|c| c.value)
-                    .sum();
-            out.ret.raw_block_at_mut(tstp, j)[0] += greater;
-            let lesser: Complex =
-                entry_cuts(&sk.chain, &ks, "les", tstp, j, ntau, sk.xi, cache, integ)
-                    .into_iter()
-                    .map(|c| c.value)
-                    .sum();
-            out.less.raw_block_at_mut(j, tstp)[0] += lesser;
+            // the greater component at `(tstp, j)`
+            acc.fill(Complex::ZERO);
+            for c in entry_blocks(&sk.chain, &ks, "ret", tstp, j, ntau, sk.xi, cache, integ) {
+                for e in 0..d * d {
+                    acc[e] += c.value[e];
+                }
+            }
+            let blk = out.ret.raw_block_at_mut(tstp, j);
+            for e in 0..d * d {
+                blk[e] += acc[e];
+            }
         }
+        // the lesser component at `(j, tstp)`: a column, the cuts of
+        // the entries `j = 0..=tstp` evaluated once
+        let column = entry_column(&sk.chain, &ks, "les", tstp, ntau, sk.xi, cache, integ);
+        for j in 0..=tstp {
+            acc.fill(Complex::ZERO);
+            for c in &column {
+                for e in 0..d * d {
+                    acc[e] += c.values[j as usize][e];
+                }
+            }
+            let blk = out.less.raw_block_at_mut(j, tstp);
+            for e in 0..d * d {
+                blk[e] += acc[e];
+            }
+        }
+        // the left-mixing component at `(tstp, mm)`, the entries
+        // `j = ntau - mm`: those before `first` one by one, the others
+        // a column
+        let first = column_start(integ.k as usize, ntau as usize);
+        let column = entry_column(&sk.chain, &ks, "lmix", tstp, ntau, sk.xi, cache, integ);
         for mm in 0..=ntau {
-            let mixed: Complex = entry_cuts(
-                &sk.chain,
-                &ks,
-                "lmix",
-                tstp,
-                ntau - mm,
-                ntau,
-                sk.xi,
-                cache,
-                integ,
-            )
-            .into_iter()
-            .map(|c| c.value)
-            .sum();
-            out.lmix.raw_block_at_mut(tstp, mm)[0] += mixed;
+            let j = ntau - mm;
+            acc.fill(Complex::ZERO);
+            if (j as usize) < first {
+                for c in entry_blocks(&sk.chain, &ks, "lmix", tstp, j, ntau, sk.xi, cache, integ) {
+                    for e in 0..d * d {
+                        acc[e] += c.value[e];
+                    }
+                }
+            } else {
+                for c in &column {
+                    for e in 0..d * d {
+                        acc[e] += c.values[j as usize][e];
+                    }
+                }
+            }
+            let blk = out.lmix.raw_block_at_mut(tstp, mm);
+            for e in 0..d * d {
+                blk[e] += acc[e];
+            }
+        }
+        done += 1;
+        if crate::progress::enabled() && (done % 32 == 0 || done == sks.len()) {
+            progress.step(
+                done,
+                &format!("order {} self-energy, step {tstp}", sk.chain.order),
+            );
         }
     }
 }
 
-/// A Green's function loop of any order in scalar blocks with the
-/// Green's function vertex it contributes to: every operator is a
-/// number (the sectors of the model have one state each, a
-/// single-band model).
-pub(crate) struct ScalarLoop<'a> {
+/// A Green's function loop of any order with the Green's function
+/// vertex it contributes to. The value of a loop is the trace over the
+/// sector it closes in, a number whatever the number of states of the
+/// sectors (the Green's function is scalar per vertex).
+pub(crate) struct GreenLoop<'a> {
     /// The Green's function vertex the loop contributes to.
     pub vertex: usize,
     /// The vertex annihilation of the loop, the pinned vertex of its
@@ -1935,23 +2987,22 @@ pub(crate) struct ScalarLoop<'a> {
     pub chain: Chain<'a>,
 }
 
-impl<'a> ScalarLoop<'a> {
-    /// The scalar form of a Green's function skeleton of the general
-    /// order (`skeleton::GreenK`, its propagators taken from `pp_g`);
-    /// errors when an operator of the skeleton is not a number.
+impl<'a> GreenLoop<'a> {
+    /// The loop of a Green's function skeleton of the general order
+    /// (`skeleton::GreenK`, its propagators taken from `pp_g`).
     pub(crate) fn from_green_k(
         g: &super::skeleton::GreenK<'a>,
         pp_g: &'a [PseudoGreen],
-    ) -> Result<ScalarLoop<'a>, String> {
-        Ok(ScalarLoop {
+    ) -> GreenLoop<'a> {
+        GreenLoop {
             vertex: g.vertex,
             pin: g.p,
-            chain: g.chain(pp_g)?,
-        })
+            chain: g.chain(pp_g),
+        }
     }
 }
 
-/// The Green's functions of the scalar loops at the real-time step
+/// The Green's functions of the loops at the real-time step
 /// `tstp`, added to the time steps `out` (one per Green's function
 /// vertex; fresh rows are the caller's business: the entries
 /// accumulate): the greater, the lesser and the left-mixing component
@@ -1960,7 +3011,10 @@ impl<'a> ScalarLoop<'a> {
 /// `(j, tstp)` and the left-mixing one conjugated at `ntau - m`). The
 /// kernels of the three components are fitted once per two-point
 /// function and step, to the relative tolerance `tol_rel` and at most
-/// `max_rank` terms, as in [`add_sigma_tstp_chain`].
+/// `max_rank` terms, as in [`add_sigma_tstp_chain`] (a block pair that
+/// two of the three components share is fitted once, see [`Fits`]).
+/// With `NQIST_PROGRESS` set, a line once the kernels are fitted and
+/// one every 32 loops.
 ///
 /// Panics when the imaginary-time grid does not resolve a Matsubara
 /// component at `tol_rel` ([`Tables::coarse`]), as
@@ -1968,7 +3022,7 @@ impl<'a> ScalarLoop<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_green_tstp_chain(
     tstp: i64,
-    loops: &[ScalarLoop],
+    loops: &[GreenLoop],
     beta: f64,
     kt: i64,
     integ: &Integrator,
@@ -1982,10 +3036,13 @@ pub(crate) fn add_green_tstp_chain(
     };
     let ntau = first.ntau as i64;
     let nt = tstp.max(kt);
+    let start = std::time::Instant::now();
+    // the three components fit a block pair their arcs share once
+    let fits = Fits::new();
     let (mut greater, mut lesser, mut mixed) = (
-        Tables::new_loops("gtr", nt, ntau, beta, tol_rel, max_rank),
-        Tables::new_loops("les", nt, ntau, beta, tol_rel, max_rank),
-        Tables::new_loops("lmix", nt, ntau, beta, tol_rel, max_rank),
+        Tables::new_loops_in("gtr", nt, ntau, beta, tol_rel, max_rank, &fits),
+        Tables::new_loops_in("les", nt, ntau, beta, tol_rel, max_rank, &fits),
+        Tables::new_loops_in("lmix", nt, ntau, beta, tol_rel, max_rank, &fits),
     );
     // every kernel is fitted before the first entry is evaluated
     for l in loops {
@@ -1993,11 +3050,24 @@ pub(crate) fn add_green_tstp_chain(
         let _ = lesser.kernels(&l.chain);
         let _ = mixed.kernels(&l.chain);
     }
+    if !loops.is_empty() {
+        crate::progress::line(
+            "chain",
+            &format!(
+                "loops at step {tstp}: the kernels of {} skeletons are fitted, {:.1} s",
+                loops.len(),
+                start.elapsed().as_secs_f32()
+            ),
+        );
+    }
     let coarse = greater.coarse + lesser.coarse + mixed.coarse;
     assert!(
         coarse == 0,
-        "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {coarse} of them to the tolerance {tol_rel:.1e} by a well-determined fit (their pole forms are interpolated factor by factor on the fine sub-grid of the short imaginary intervals, which an ill-determined fit with poles of huge factors would spoil); raise `ntau` or loosen `rt_twotime_tol`"
+        "Solver::Xca: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {coarse} of them within a hundredfold the tolerance {tol_rel:.1e} by a well-determined fit (their pole forms are interpolated factor by factor on the fine sub-grid of the short imaginary intervals, which an ill-determined fit with poles of huge factors would spoil); raise `ntau` or loosen `rt_twotime_tol`"
     );
+    // the progress over the loops
+    let progress = crate::progress::Progress::new("chain", loops.len());
+    let mut done = 0usize;
     for l in loops {
         let g = &mut out[l.vertex];
         let mut entry = |tables: &mut Tables, which: &str, j: i64| -> Complex {
@@ -2017,5 +3087,105 @@ pub(crate) fn add_green_tstp_chain(
             let mix = entry(&mut mixed, "lmix", m);
             g.lmix.raw_block_at_mut(0, ntau - m)[0] += mix.conj();
         }
+        done += 1;
+        if crate::progress::enabled() && (done % 32 == 0 || done == loops.len()) {
+            // the order of the chain of a loop is that of its diagram
+            // minus one
+            progress.step(
+                done,
+                &format!("order {} loops, step {tstp}", l.chain.order + 1),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xca_rt::tests::{BETA2, NT2, NTAU2, setup_2b};
+
+    /// The kernels of the propagators in blocks of several states (the
+    /// two-band fixture) reproduce the reads on every pair of points
+    /// of every pair of blocks of the self-energy arc: a block with
+    /// itself on both sides of its diagonal (the continuation of the
+    /// read), the pair of two imaginary blocks (the difference kernel,
+    /// on the triangle the fitter covers), to the fit tolerance relative
+    /// to the largest entry of the pair.
+    #[test]
+    fn matrix_kernels_reproduce_the_reads() {
+        let fx = setup_2b();
+        let lines = super::super::skeleton::lines(&fx.pp_ints(), None);
+        let full = Arc::les(NT2 as i64, NT2 as i64, NTAU2 as i64);
+        let start = std::time::Instant::now();
+        let mut worst = 0.0f64;
+        let mut pairs = 0usize;
+        for m in [2usize, 3] {
+            let sks = super::super::skeleton::sigma_m(&fx.hs, &lines, m);
+            for d in sks.iter().take(4) {
+                let sc = SigmaSkeleton::from_sigma_m(d, &fx.pp_g);
+                let ks = Kernels::fit(&sc.chain, &full, BETA2, 1.0e-12, 64);
+                assert_eq!(
+                    ks.coarse, 0,
+                    "order {m}: the grid resolves the Matsubara components"
+                );
+                for (k, g) in sc.chain.gs.iter().enumerate() {
+                    let d = g.size1;
+                    let read = prop_read(g, false, &ks.arc);
+                    // the chain-earlier block comes first in the arc
+                    for ba in 0..ks.arc.n_blocks() {
+                        for bb in ba..ks.arc.n_blocks() {
+                            let tab = ks.prop(k, ba, bb);
+                            let mut data = Vec::new();
+                            let mut scale = 0.0f64;
+                            for fa in ks.arc.seg_start[ba]..=ks.arc.seg_end[ba] {
+                                for fb in ks.arc.seg_start[bb]..=ks.arc.seg_end[bb] {
+                                    // two imaginary points: the fitted triangle
+                                    if ks.arc.pts[fa].seg == Seg::I && fb < fa {
+                                        continue;
+                                    }
+                                    for mu in 0..d {
+                                        for nu in 0..d {
+                                            let want = read(
+                                                ba,
+                                                ks.arc.pts[fa],
+                                                bb,
+                                                ks.arc.pts[fb],
+                                                mu,
+                                                nu,
+                                            );
+                                            scale = scale.max(want.abs());
+                                            data.push((fa, fb, mu, nu, want));
+                                        }
+                                    }
+                                }
+                            }
+                            for (fa, fb, mu, nu, want) in data {
+                                let (oa, ob) = (
+                                    ks.arc.offset_in(ba, fa, &ks.arc, ba),
+                                    ks.arc.offset_in(bb, fb, &ks.arc, bb),
+                                );
+                                let v =
+                                    tab.a.iter().zip(&tab.b).fold(Complex::ZERO, |s, (x, y)| {
+                                        s + x[oa * d + mu] * y[ob * d + nu]
+                                    });
+                                worst = worst.max((v - want).abs() / scale.max(1.0e-300));
+                            }
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[progress] order {m}: {pairs} block pairs, worst {worst:.3e}, {:.1} s",
+                start.elapsed().as_secs_f32()
+            );
+        }
+        eprintln!(
+            "matrix kernels vs the reads: worst relative deviation {worst:.3e} on {pairs} block pairs"
+        );
+        assert!(
+            worst < 1.0e-10,
+            "the matrix kernels deviate from the reads by {worst:.3e}"
+        );
     }
 }

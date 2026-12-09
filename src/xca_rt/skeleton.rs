@@ -512,27 +512,25 @@ pub(crate) struct GreenK<'a> {
 }
 
 impl<'a> GreenK<'a> {
-    /// The skeleton in scalar blocks: every operator must be `1 x 1`.
-    pub(crate) fn chain(&self, pp_g: &'a [PseudoGreen]) -> Result<super::arc::Chain<'a>, String> {
-        let mut ops = Vec::with_capacity(self.ops.len() + 1);
-        for (k, o) in self.ops.iter().enumerate() {
-            if o.nrows() != 1 || o.ncols() != 1 {
-                return Err(format!(
-                    "the operator at v_{k} is a {} x {} block: the real-time Green's function loops of the orders >= 3 take scalar blocks (single-band models)",
-                    o.nrows(),
-                    o.ncols()
-                ));
-            }
-            ops.push(o.get(0, 0));
-        }
-        ops.push(Complex::ONE);
-        Ok(super::arc::Chain {
+    /// The skeleton as a chain, its propagators taken from `pp_g`. The
+    /// closing vertex carries the identity on the sector the loop
+    /// started from: the value of a loop is the trace over it.
+    pub(crate) fn chain(&self, pp_g: &'a [PseudoGreen]) -> super::arc::Chain<'a> {
+        let mut ops = self.ops.clone();
+        // the loop returns to the sector in front of `v_0`
+        debug_assert_eq!(
+            self.ops.last().map(|o| o.nrows()),
+            Some(self.ops[0].ncols()),
+            "a Green's function loop returns to the sector it started from"
+        );
+        ops.push(DenseMat::identity(self.ops[0].ncols()));
+        super::arc::Chain {
             order: self.order - 1,
             gs: self.gs.iter().map(|&s| &pp_g[s]).collect(),
             lines: self.lines.clone(),
             ops,
             phase: self.prefactor,
-        })
+        }
     }
 }
 

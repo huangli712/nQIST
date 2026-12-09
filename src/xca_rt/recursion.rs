@@ -54,6 +54,7 @@ use super::arc::{
 use super::quad::{gregory_scalar, poly_integral_scalar, poly_interpol_scalar};
 use super::{gtr, gtr_c, les_c, les_pp, tv_c, tv_pp, vt_c, vt_pp};
 
+use super::arc::op;
 pub(crate) use super::arc::{Chain as RefSkeleton, CutValue};
 
 /// A vertex position on the arc: a grid point or, inside the
@@ -365,7 +366,7 @@ impl<'a> Walker<'a> {
     /// form of the Matsubara start-up takes them separately.
     fn factors(&self, k: usize, x: Pos, skip_join: bool) -> Complex {
         let b = self.base(k);
-        let mut v = self.sk.ops[k];
+        let mut v = op(self.sk, k);
         if !skip_join {
             v *= self.read_pp(
                 self.sk.gs[k],
@@ -561,8 +562,8 @@ fn cuts(sk: &Chain, arc: &Arc, integ: &Integrator, only: Option<[usize; 3]>) -> 
         }
         // order 1: no internal vertex
         let (a, b) = (Pos::Pt(arc.pts[0]), Pos::Pt(arc.pts[arc.pts.len() - 1]));
-        let mut v = sk.ops[0]
-            * sk.ops[1]
+        let mut v = op(sk, 0)
+            * op(sk, 1)
             * read(
                 sk.gs[0],
                 sk.gs[0].mat.raw(),
@@ -699,9 +700,9 @@ fn walk(
                 pin,
                 pcut: pb,
             };
-            let mut value = sk.ops[0] * sk.ops[n];
+            let mut value = op(sk, 0) * op(sk, n);
             if let Some(p) = pin {
-                value *= sk.ops[p];
+                value *= op(sk, p);
                 // a stretch without an integrated vertex: its
                 // propagator is read directly
                 if p == 1 {

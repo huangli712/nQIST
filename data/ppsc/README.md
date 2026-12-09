@@ -191,13 +191,28 @@ Pomerol to 1e-14, `scripts/ed_crosscheck`): 6.7e-4 on the two-band
 Kanamori dimer and 8.6e-4 on the three-band dimer (1.9e-2 and 2.1e-2
 before the fix). Single-band references are unaffected by the fix.
 
-Real time: `Solver::Xca` at orders 1 and 2 takes the native real-time
-NCA/OCA kernels. The real-time XCA route (`rt_xca_m1`/`rt_xca_m2`)
-reconstructs the hybridization from its column `t' = 0` and therefore
-assumes a time-translation invariant bath, which self-consistent
-non-equilibrium DMFT does not provide (the U-quench Bethe bath deviates
-by 8e-3); it is gated separately on static dimer baths
-(`tests/singleband_dimer`, `tests/holstein_dimer`).
+Real time: `Solver::Xca` takes the two-time separable-line kernels of
+`src/xca_rt` at orders 1 and 2 (every bath component is read as stored
+on the window of the step, one line shared by all of its diagrams; no
+time-translation invariance is assumed, so self-consistent
+non-equilibrium DMFT is covered - `rt_bethe_quench_u35_twotime_vs_native`
+runs the full `quench_u35` case through both routes) and the chain
+evaluator of `src/xca_rt::chain` at the orders >= 3 (the self-energy and
+the Green's function loops of the crossing orders; pure fermion baths,
+single-band and multi-band). The former `rt_xca_m1`/`rt_xca_m2` route,
+which reconstructed the hybridization from its column `t' = 0` and
+therefore assumed a time-translation invariant bath (the U-quench Bethe
+bath deviates by 8e-3), was removed. The twins against the exact
+diagonalization are `tests/singleband_dimer` at the orders 1, 2 and 3
+(`singleband_dimer_realtime_xca_nca_vs_ed`, `..._xca_oca_vs_ed`,
+`..._xca3_vs_ed`: worst |G - G_ed| under the U quench 7.0e-2, 4.8e-3 and
+7.9e-4, the atomic-limit drift 1.8e-12 and the stationarity drift at most
+3.1e-8 in all three), `tests/xca_twoband_dimer` at the order 3
+(`kanamori_dimer_realtime_xca3_vs_ed` on the grid of 6 real-time and
+96 imaginary-time points: worst |G - G_ed| under the J quench 1.7e-5
+for both variants, the atomic-limit drift 1.1e-9, the stationarity
+drift 6.7e-8 at most; about 35 minutes) and `tests/holstein_dimer` at
+the orders 1 and 2 (a boson bath is refused from the order 3 on).
 
 ## Holstein coupling convention
 

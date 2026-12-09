@@ -317,8 +317,9 @@ impl ImpuritySolver {
     /// steps: orders 1 and 2 take the xca_rt kernels through the
     /// two-time separable lines of the bath components (no
     /// time-translation invariance needed); orders >= 3 the chain
-    /// evaluator `xca_rt::chain` (scalar blocks, single-band models;
-    /// no boson bath), which reads every propagator and bath line as
+    /// evaluator `xca_rt::chain` (blocks on the states of the sectors,
+    /// single- and multi-band models; no boson bath), which reads every
+    /// propagator and bath line as
     /// stored too.
     pub fn with_solver(
         nt: usize,
@@ -805,10 +806,7 @@ impl ImpuritySolver {
             let mut sks = Vec::new();
             for m in 3..=self.order {
                 for d in &xca_rt::skeleton::sigma_m(&self.hs, &sk, m) {
-                    sks.push(
-                        xca_rt::chain::ScalarSigma::from_sigma_m(d, &self.pp_g)
-                            .unwrap_or_else(|e| panic!("Solver::Xca: {e}")),
-                    );
+                    sks.push(xca_rt::chain::SigmaSkeleton::from_sigma_m(d, &self.pp_g));
                 }
             }
             xca_rt::chain::add_sigma_tstp_chain(
@@ -1066,7 +1064,8 @@ impl ImpuritySolver {
     /// steps ([`LineCache`]), shared with the self-energy of the step;
     /// for `order >= 3` the loops of the crossing orders through the
     /// chain evaluator of `xca_rt::chain` on the same propagators
-    /// (single-band models; bosonic lines exist to the order 2).
+    /// (blocks on the states of the sectors; bosonic lines exist to
+    /// the order 2).
     fn get_spgf_xca(
         &self,
         contour: &Contour,
@@ -1101,10 +1100,7 @@ impl ImpuritySolver {
                 let skeletons = xca_rt::skeleton::green_k(&self.hs, verts, &sk, k)
                     .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
                 for g in &skeletons {
-                    loops.push(
-                        xca_rt::chain::ScalarLoop::from_green_k(g, &self.pp_g)
-                            .unwrap_or_else(|e| panic!("Solver::Xca: {e}")),
-                    );
+                    loops.push(xca_rt::chain::GreenLoop::from_green_k(g, &self.pp_g));
                 }
             }
             xca_rt::chain::add_green_tstp_chain(
@@ -1781,13 +1777,10 @@ mod tests {
         // the order-3 part alone: the chain evaluator on the same
         // propagators, into fresh buffers
         let lines = crate::xca_rt::skeleton::lines(&pp_ints, None);
-        let sks: Vec<crate::xca_rt::chain::ScalarSigma<'_>> =
+        let sks: Vec<crate::xca_rt::chain::SigmaSkeleton<'_>> =
             crate::xca_rt::skeleton::sigma_m(&s3.hs, &lines, 3)
                 .iter()
-                .map(|d| {
-                    crate::xca_rt::chain::ScalarSigma::from_sigma_m(d, &s3.pp_g)
-                        .expect("scalar sectors")
-                })
+                .map(|d| crate::xca_rt::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
                 .collect();
         let mut buf: Vec<PseudoGreen> = (0..s3.hs.ns())
             .map(|s| PseudoGreen::new(&contour, s3.hs.sectors[s].sig, Complex::ZERO))
@@ -2017,14 +2010,11 @@ mod tests {
         // the order-3 part alone: the chain evaluator on the same
         // propagators, into fresh time steps
         let lines = crate::xca_rt::skeleton::lines(&pp_ints, None);
-        let loops: Vec<crate::xca_rt::chain::ScalarLoop<'_>> =
+        let loops: Vec<crate::xca_rt::chain::GreenLoop<'_>> =
             crate::xca_rt::skeleton::green_k(&s3.hs, &verts, &lines, 3)
                 .expect("fermionic lines only")
                 .iter()
-                .map(|g| {
-                    crate::xca_rt::chain::ScalarLoop::from_green_k(g, &s3.pp_g)
-                        .expect("scalar sectors")
-                })
+                .map(|g| crate::xca_rt::chain::GreenLoop::from_green_k(g, &s3.pp_g))
                 .collect();
         let mut buf: Vec<GreenTimeStep> = (0..verts.len())
             .map(|_| GreenTimeStep::new(&contour, tstp, Sign::Fermi, Complex::ZERO))

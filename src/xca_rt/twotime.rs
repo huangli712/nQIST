@@ -82,27 +82,50 @@ enum Support {
 
 /// A masked `rows x cols` view of row-major data: entry (i, j) is
 /// `data[i * cols + j]`; only the entries of the support are read.
+///
+/// The rows may hold `rs` entries per point and the columns `cs` (data
+/// in blocks: a state per entry, a point per block of them): the
+/// support is decided per point, `i / rs` against `j / cs`, and the
+/// entries of one point count as one for the triangle (the equal-time
+/// entries). Both are 1 for scalar data.
 struct Masked<'a> {
     rows: usize,
     cols: usize,
     data: &'a [Complex],
     support: Support,
+    rs: usize,
+    cs: usize,
 }
 
 impl<'a> Masked<'a> {
     fn new(rows: usize, cols: usize, data: &'a [Complex], support: Support) -> Self {
+        Masked::strided(rows, cols, data, support, 1, 1)
+    }
+
+    /// [`Masked::new`] with `rs` entries per row point and `cs` per
+    /// column point.
+    fn strided(
+        rows: usize,
+        cols: usize,
+        data: &'a [Complex],
+        support: Support,
+        rs: usize,
+        cs: usize,
+    ) -> Self {
         Masked {
             rows,
             cols,
             data,
             support,
+            rs,
+            cs,
         }
     }
 
     /// rows of column `j` that belong to the support, as a range
     fn col_rows(&self, j: usize) -> std::ops::Range<usize> {
         match self.support {
-            Support::Lower => j..self.rows,
+            Support::Lower => (j / self.cs) * self.rs..self.rows,
             Support::Full => 0..self.rows,
         }
     }
@@ -110,9 +133,15 @@ impl<'a> Masked<'a> {
     /// columns of row `i` that belong to the support, as a range
     fn row_cols(&self, i: usize) -> std::ops::Range<usize> {
         match self.support {
-            Support::Lower => 0..i + 1,
+            Support::Lower => 0..(i / self.rs + 1) * self.cs,
             Support::Full => 0..self.cols,
         }
+    }
+
+    /// whether row `i` and column `j` sit on the same point
+    #[inline]
+    fn same_point(&self, i: usize, j: usize) -> bool {
+        i / self.rs == j / self.cs
     }
 
     /// Largest magnitude on the support.
@@ -133,7 +162,7 @@ impl<'a> Masked<'a> {
         let mut worst = 0.0f64;
         for i in 0..self.rows {
             for j in self.row_cols(i) {
-                if self.support == Support::Lower && j == i {
+                if self.support == Support::Lower && self.same_point(i, j) {
                     continue;
                 }
                 let mut acc = self.data[i * self.cols + j];
@@ -713,16 +742,32 @@ fn decompose(m: &Masked, tol_abs: f64, max_rank: usize) -> Result<(Svd, f64), St
         }
     }
     if lower && rows == cols {
+        // the mirror of an entry outside the support (the point of its
+        // row behind the point of its column) lies inside it
         for i in 0..rows {
-            for j in i + 1..cols {
-                a[i * cols + j] = -m.data[j * cols + i].conj();
+            for j in 0..cols {
+                if i / m.rs < j / m.cs {
+                    a[i * cols + j] = -m.data[j * cols + i].conj();
+                }
             }
         }
-        // the completed matrix is Hermitian: its diagonal is the
-        // imaginary part of the equal-time data (a real part there, which
+        // the completed matrix is Hermitian: its equal-point entries are
+        // the anti-Hermitian part of the equal-time data, the diagonal
+        // of scalar data its imaginary part (a real part there, which
         // the completion cannot carry, is not read by the line either)
-        for i in 0..rows {
-            a[i * cols + i] = Complex::new(0.0, a[i * cols + i].im);
+        if m.rs == 1 && m.cs == 1 {
+            for i in 0..rows {
+                a[i * cols + i] = Complex::new(0.0, a[i * cols + i].im);
+            }
+        } else {
+            for i in 0..rows {
+                for j in 0..cols {
+                    if m.same_point(i, j) {
+                        a[i * cols + j] =
+                            (m.data[i * cols + j] - m.data[j * cols + i].conj()) * 0.5;
+                    }
+                }
+            }
         }
     }
     // one-sided Jacobi needs at least as many rows as columns: a wide
@@ -767,7 +812,7 @@ fn decompose(m: &Masked, tol_abs: f64, max_rank: usize) -> Result<(Svd, f64), St
         let mut worst = 0.0f64;
         for i in 0..rows {
             for j in m.row_cols(i) {
-                if lower && j == i {
+                if lower && m.same_point(i, j) {
                     continue;
                 }
                 let r = &mut res[i * cols + j];
@@ -821,12 +866,30 @@ pub(crate) fn fit_kernel(
     tol_abs: f64,
     max_rank: usize,
 ) -> LowRank {
+    fit_kernel_strided(data, rows, cols, triangle, tol_abs, max_rank, 1, 1)
+}
+
+/// [`fit_kernel`] for data in blocks, `rs` entries per row point and
+/// `cs` per column point ([`Masked`]): the triangle is decided per
+/// point and completed by the mirror that transposes the states with
+/// the times, `K(t', t)^dag`, the continuation of a propagator read
+/// out of its triangle.
+pub(crate) fn fit_kernel_strided(
+    data: &[Complex],
+    rows: usize,
+    cols: usize,
+    triangle: bool,
+    tol_abs: f64,
+    max_rank: usize,
+    rs: usize,
+    cs: usize,
+) -> LowRank {
     let support = if triangle {
         Support::Lower
     } else {
         Support::Full
     };
-    let m = Masked::new(rows, cols, data, support);
+    let m = Masked::strided(rows, cols, data, support, rs, cs);
     match decompose(&m, tol_abs, max_rank) {
         Ok((sv, err)) => sv.low_rank(err),
         Err(_) => {
@@ -1011,7 +1074,7 @@ fn truncate_to_tolerance(
         let mut worst = 0.0f64;
         for i in 0..m.rows {
             for j in m.row_cols(i) {
-                if lower && j == i {
+                if lower && m.same_point(i, j) {
                     continue;
                 }
                 let r = &mut res[i * cols + j];

@@ -92,6 +92,66 @@ pub(crate) fn vt_pp(pp: &PseudoGreen, tau: i64, t: i64) -> Complex {
         * pp.lmix.raw_block_at(t, pp.ntau as i64 - tau)[0].conj()
 }
 
+/// [`gtr`] in blocks: the element `(mu, nu)` of the block, the
+/// adjoint out of the triangle (the matrix `psc`).
+pub(crate) fn gtr_el(pp: &PseudoGreen, n: i64, j: i64, mu: usize, nu: usize) -> Complex {
+    let d = pp.size2;
+    if j <= n {
+        pp.ret.raw_block_at(n, j)[mu * d + nu]
+    } else {
+        -pp.ret.raw_block_at(j, n)[nu * d + mu].conj()
+    }
+}
+
+/// [`les_pp`] in blocks: the element `(mu, nu)` of the block, the
+/// adjoint out of the triangle (the matrix `pls`).
+pub(crate) fn les_el(pp: &PseudoGreen, j: i64, n: i64, mu: usize, nu: usize) -> Complex {
+    let d = pp.size2;
+    if j <= n {
+        pp.less.raw_block_at(j, n)[mu * d + nu]
+    } else {
+        -pp.less.raw_block_at(n, j)[nu * d + mu].conj()
+    }
+}
+
+/// [`tv_pp`] in blocks: the element `(mu, nu)` of the block.
+pub(crate) fn tv_el(pp: &PseudoGreen, n: i64, m: i64, mu: usize, nu: usize) -> Complex {
+    pp.lmix.raw_block_at(n, m)[mu * pp.size2 + nu]
+}
+
+/// [`vt_pp`] in blocks: the element `(mu, nu)`, the adjoint of the
+/// reflected block (the matrix `pvt`).
+pub(crate) fn vt_el(pp: &PseudoGreen, tau: i64, t: i64, mu: usize, nu: usize) -> Complex {
+    -Complex::new(pp.sign.as_i64() as f64, 0.0)
+        * pp.lmix.raw_block_at(t, pp.ntau as i64 - tau)[nu * pp.size2 + mu].conj()
+}
+
+/// The scalar components of a bath line ([`gtr_c`], [`vt_c`], [`les_c`],
+/// [`tv_c`]) as element reads: a bath line is a number, its block
+/// holds the element `(0, 0)`.
+pub(crate) fn gtr_c_el(g: &ContourGreen, n: i64, j: i64, mu: usize, nu: usize) -> Complex {
+    debug_assert!(mu == 0 && nu == 0, "a bath line is a number");
+    gtr_c(g, n, j)
+}
+
+/// [`gtr_c_el`] for [`vt_c`].
+pub(crate) fn vt_c_el(g: &ContourGreen, tau: i64, t: i64, mu: usize, nu: usize) -> Complex {
+    debug_assert!(mu == 0 && nu == 0, "a bath line is a number");
+    vt_c(g, tau, t)
+}
+
+/// [`gtr_c_el`] for [`les_c`].
+pub(crate) fn les_c_el(g: &ContourGreen, j: i64, n: i64, mu: usize, nu: usize) -> Complex {
+    debug_assert!(mu == 0 && nu == 0, "a bath line is a number");
+    les_c(g, j, n)
+}
+
+/// [`gtr_c_el`] for [`tv_c`].
+pub(crate) fn tv_c_el(g: &ContourGreen, n: i64, m: i64, mu: usize, nu: usize) -> Complex {
+    debug_assert!(mu == 0 && nu == 0, "a bath line is a number");
+    tv_c(g, n, m)
+}
+
 /// Block read of the greater component `(n, j)`, `j <= n` (the ret
 /// slot stores the greater one), for the matrix kernels.
 pub(crate) fn gtr_blk(pp: &PseudoGreen, n: i64, j: i64) -> DenseMat {

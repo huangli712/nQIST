@@ -357,15 +357,21 @@ fn kanamori_dimer_realtime_delta_quench_oca_vs_ed() {
 }
 
 /// Tier 2 gate: two-band real-time XCA(3) vs the exact 64-state
-/// unitary evolution. Measured 2026-11-24 with the retired pole-sum
-/// route: worst |G - G_ed| = 1.625e-2 (density) / 1.371e-2
-/// (Kanamori), budget 7e-2, in 2716 s. HEAVY - ignored for the
-/// default suite; run with
+/// unitary evolution, on the chain evaluator of the orders >= 3: the
+/// no-quench stationarity pre-gate (the atomic limit, the density
+/// and the Kanamori variant) and the J quench of both variants, on
+/// the imaginary-time grid of the order-2 twin (`NTAU` points: the
+/// equilibrium engine needs at least `beta * xca_w_max` of them, the
+/// chain evaluator one that resolves the Matsubara components).
+/// Measured 2026-12-09 (release, nt = 6, ntau = 96): TTI drift
+/// 1.131e-9 (atomic) / 5.747e-8 / 6.690e-8, worst |G - G_ed| =
+/// 1.719e-5 (density) / 1.681e-5 (Kanamori), in 2125 s on a loaded
+/// machine. HEAVY - ignored for the default suite; run with
 /// `cargo test --release --test xca_twoband_dimer -- --ignored`.
 #[test]
-#[ignore = "heavy: 2716 s (nt=6, ntau=24) ED re-baseline gate; run manually"]
+#[ignore = "heavy: ~35 min (nt=6, ntau=96) two-band XCA(3) real-time ED gate; run manually"]
 fn kanamori_dimer_realtime_xca3_vs_ed() {
-    check_kanamori_dimer_realtime(3, 6, 24, RealtimeChecks::Quench);
+    check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::StationarityAndQuench);
 }
 
 #[test]
@@ -775,17 +781,13 @@ fn check_kanamori_dimer_realtime_quench(
                 );
             }
             println!("realtime TTI drift [{tag}] (n1, n2, e_int): {drift:.3e}");
-            // The third-order evaluation error itself floors at ~1e-2
-            // vs ED (the order 3-4 plateau of the dimer benchmark), and
-            // its resonance-driven TTI drift is grid-converged at
-            // 4.4e-5 (24 pt 4.377e-5, 48 pt 4.368e-5). A 1e-6 gate on
-            // the third-order leg would demand ~4 orders more
-            // self-consistency than the expansion's own accuracy, so
-            // that leg is gated at the measured accuracy level. The
-            // exact anchors stay untouched: the atomic leg (1e-8), the
-            // atomic G crosscheck (1e-6) and the ED quench gates.
-            // Lower orders keep the tight 1e-6 gate.
-            let tti_gate = if order >= 3 { 1e-4 } else { 1e-6 };
+            // Every order takes the tight 1e-6 gate. The third-order
+            // leg kept a 1e-4 gate while it ran on the retired pole-sum
+            // route (whose resonance-driven TTI drift was 4.4e-5); on
+            // the chain evaluator its drift is 5.747e-8 / 6.690e-8
+            // (density / Kanamori, nt = 6, ntau = 96, measured
+            // 2026-12-09), the level of the second-order leg.
+            let tti_gate = 1e-6;
             assert!(
                 drift < tti_gate,
                 "TTI stationarity broken [{tag}]: {drift:.3e} (gate {tti_gate:.0e})"
@@ -890,11 +892,13 @@ fn check_kanamori_dimer_realtime_quench(
     // Absolute budgets. Measured: order 1 (NCA) 5.79e-2 / 5.92e-2,
     // order 2 (OCA with its one-line vertex diagrams of G) 3.85e-3 /
     // 5.57e-3 (5.86e-2 / 6.06e-2 before the statistics-sign fix and
-    // while the gates passed an empty hybridization list). Orders
-    // >= 3 keep the pre-fix budget until re-measured.
+    // while the gates passed an empty hybridization list), order 3 on
+    // the chain evaluator 1.719e-5 / 1.681e-5 (nt = 6, ntau = 96,
+    // 2026-12-09). Orders >= 4 keep the pre-fix budget until measured.
     let budget = match order {
         1 => 7.0e-2,
         2 => 1.0e-2,
+        3 => 1.0e-4,
         _ => 7.0e-2,
     };
     assert!(

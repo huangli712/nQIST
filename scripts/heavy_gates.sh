@@ -24,6 +24,7 @@
 #   - xca_twoband_dimer::kanamori_dimer_realtime_delta_quench_oca_vs_ed (~7 min)
 #   - xca_twoband_dimer::kanamori_dimer_realtime_xca_oca_vs_ed    (~603 s)
 #   - singleband_dimer::singleband_dimer_realtime_xca3_vs_ed       (~2 min: the real-time XCA series at the order 3 through its own chain evaluator, against the exact diagonalization)
+#   - xca_twoband_dimer::kanamori_dimer_realtime_xca3_vs_ed        (~35 min: the two-band real-time XCA series at the order 3 through the chain evaluator, against the exact diagonalization)
 #   - threeband_dimer::threeband_dimer_realtime_oca_vs_ed         (~90 min)
 #   - threeband_dimer::threeband_kanamori_realtime_bz_quench_oca_vs_ed (~35 min)
 #   - threeband_dimer::threeband_kanamori_realtime_delta_quench_oca_vs_ed (~35 min)
