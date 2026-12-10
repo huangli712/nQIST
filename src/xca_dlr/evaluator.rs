@@ -294,6 +294,40 @@ impl<'a> Evaluator<'a> {
                 .any(|i| bb.orb[bb.topology[i].0].is_some_and(|orb| self.boson_line(orb).is_some()))
     }
 
+    /// The ratio of the pairing parity of the fermionic lines of the
+    /// backbone to the pairing parity of all its lines, `+1.0` or `-1.0`
+    /// (TRIQS/xca `get_parity`: only fermionic lines cross). A line is
+    /// fermionic when the coupling class `class` of the special line or
+    /// the flavour of an interior line is not a bosonic one. Without a
+    /// bosonic line the ratio is `+1.0`; with one bosonic line at the
+    /// second order it is `-1.0`.
+    fn boson_parity_ratio(&self, bb: &Backbone, class: usize) -> f64 {
+        if !self.has_boson(bb, class) {
+            return 1.0;
+        }
+        let mut fermionic = vec![false; 2 * bb.m];
+        if self.boson_class(class).is_none() {
+            let (lo, hi) = bb.topology[0];
+            fermionic[lo] = true;
+            fermionic[hi] = true;
+        }
+        for i in 1..bb.m {
+            let (lo, hi) = bb.topology[i];
+            if bb.orb[lo].is_some_and(|orb| self.boson_line(orb).is_none()) {
+                fermionic[lo] = true;
+                fermionic[hi] = true;
+            }
+        }
+        let kept: Vec<(usize, usize)> = bb
+            .topology
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| fermionic[lo] && fermionic[hi])
+            .collect();
+        let kept_parity = super::topology::pairing_sign(&kept);
+        (kept_parity * super::topology::pairing_sign(&bb.topology)) as f64
+    }
+
     /// `K(tau_t, sign om_l)` on the nodes of the fermionic or bosonic pole `l`.
     fn kernel_nodes(&self, sign: i32, l: usize) -> &[f64] {
         match self.boson_pole(l) {
@@ -766,12 +800,11 @@ impl<'a> Evaluator<'a> {
         if bb.fb[0] == 0 {
             sign = -sign;
         }
-        // the sign of the second order is the fermion crossing: a diagram
-        // with a bosonic line has none (the native two-line prefactor
-        // i^2 (-1) against i^2 (-1) (-1) for two fermionic lines)
-        if m == 2 && self.has_boson(bb, class) {
-            sign = -sign;
-        }
+        // only fermionic lines cross: a bosonic line carries no pairing
+        // sign (at the second order this is the flip against the native
+        // two-line prefactor `i^2 (-1)` of a diagram with a bosonic line,
+        // `i^2 (-1) (-1)` for two fermionic lines)
+        sign *= self.boson_parity_ratio(bb, class);
         let factor = sign * bb.prefactor_sign as f64 * self.prefactor(bb);
         let (rows, cols) = (dims[2 * m], dims[0]);
         let out = &mut sigma.blocks[b_ix];

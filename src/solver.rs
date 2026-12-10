@@ -2545,21 +2545,23 @@ mod tests {
     /// The imaginary-time grid the chain evaluator needs is reported
     /// before a chain is fitted, with the smallest grid that resolves
     /// the Matsubara components. The single-band atom `U = 4` on two
-    /// bath levels under `Solver::Xca` of the order 3, the kernels
-    /// fitted to `1e-12`: the grid of 24 imaginary-time points resolves
-    /// the DLR basis of the cutoff `w_max = 4.8` (the Matsubara step
-    /// runs and says the report once, as a warning), but not the
-    /// Matsubara components of the orders >= 3 (their largest rate is
-    /// `4`): the first real-time step stops on the report. One point
-    /// below the smallest grid of the report it still stops; on that
-    /// grid the self-energy and the Green's functions run through the
-    /// start window and one step further.
+    /// bath levels under `Solver::Xca` of the order 3, the default
+    /// settings: the grid of 28 imaginary-time points resolves the DLR
+    /// basis of the cutoff `w_max = 4.8` (the Matsubara step runs and
+    /// says the report once, as a warning), but not the Matsubara
+    /// components of the orders >= 3 (their largest rate is `4`): the
+    /// self-energy of a real-time step stops on the report.
+    /// One point below the smallest grid of the report it still stops;
+    /// on that grid the self-energy and the Green's functions of a step
+    /// run. On this model the report names 30 points: 28 points leave
+    /// 4 of the components unresolved, 29 one of them. Takes about
+    /// 13 s in a debug build, about 1 s in release.
     #[test]
     fn chain_grid_report_gives_the_smallest_resolving_grid() {
         use kadanoffbaym::types::ContourGreen;
 
         let (nt, beta, h, kt) = (8usize, 5.0f64, 0.05f64, 3usize);
-        let (w_max, coarse, u) = (4.8f64, 24usize, 4.0f64);
+        let (w_max, coarse, u, tstp) = (4.8f64, 28usize, 4.0f64, 6i64);
         // the solver of the order 3 on `ntau` imaginary-time points
         let solver = |ntau: usize| {
             let mut s = ImpuritySolver::with_solver(
@@ -2582,7 +2584,6 @@ mod tests {
                 w_max,
                 ..XcaSettings::DEFAULT
             });
-            s.rt_twotime_tol = 1e-12;
             s
         };
         // two bath levels on the contour of `ntau` imaginary-time
@@ -2694,9 +2695,42 @@ mod tests {
                 .and_then(|t| t.parse().ok())
                 .expect("the report gives the smallest grid")
         }
+        // the real-time rows of the propagators: the atomic form of
+        // every sector on the pseudo-particle level of the solver (the
+        // Matsubara step fills the Matsubara component only)
+        fn atomic_rows(s: &mut ImpuritySolver) {
+            let (nt, ntau, beta, h) = (s.nt, s.ntau, s.beta, s.h);
+            let dtau = beta / ntau as f64;
+            for k in 0..s.hs.ns() {
+                let h0 = s.ham.sector_block(&s.hs, k, -1);
+                let de = h0.get(0, 0).re - s.pp_mu;
+                let n_s = (-beta * de).exp();
+                for n in 0..=nt as i64 {
+                    for j in 0..=n {
+                        let e = (-Complex::I * de * h * (n - j) as f64).exp();
+                        s.pp_g[k].ret.raw_block_at_mut(n, j)[0] =
+                            Complex::new(0.0, -1.0) * (1.0 + n_s) * e;
+                        s.pp_g[k].less.raw_block_at_mut(j, n)[0] = Complex::new(0.0, 1.0) * n_s * e;
+                    }
+                    for m in 0..=ntau as i64 {
+                        let e = (-Complex::I * de * h * n as f64).exp();
+                        s.pp_g[k].lmix.raw_block_at_mut(n, m)[0] = Complex::new(0.0, 1.0)
+                            * (1.0 + n_s)
+                            * e
+                            * Complex::new((-de * dtau * m as f64).exp(), 0.0);
+                    }
+                }
+            }
+        }
+        // the message the self-energy of the step stops on, if it stops
+        fn stopped_on(s: &mut ImpuritySolver, tstp: i64, ints: &[Hybridization]) -> Option<String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.update_sigma(tstp, ints)))
+                .err()
+                .and_then(|p| p.downcast_ref::<String>().cloned())
+        }
 
         // the coarse grid: the Matsubara step runs and says the report
-        // once; the first real-time step stops on it
+        // once; the self-energy of the step stops on it
         let least = {
             let mut s = solver(coarse);
             let d = bath(coarse);
@@ -2710,14 +2744,11 @@ mod tests {
                 .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
                 .expect("the coarse grid does not resolve the Matsubara components");
             eprintln!("the grid of {coarse} points: {report}");
-            s.set_t0();
-            let stopped =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.pp_step(0, &ints)));
-            let payload = stopped.expect_err("the first real-time step stops on the report");
+            atomic_rows(&mut s);
             assert_eq!(
-                payload.downcast_ref::<String>().map(String::as_str),
+                stopped_on(&mut s, tstp, &ints).as_deref(),
                 Some(report.as_str()),
-                "the real-time step stops on the report of the Matsubara step"
+                "the self-energy of the step stops on the report of the Matsubara step"
             );
             smallest(&report)
         };
@@ -2728,7 +2759,8 @@ mod tests {
         );
 
         // one point below the smallest grid: the Matsubara step runs,
-        // the real-time steps still stop on the report, of the same grid
+        // the self-energy of the step still stops on the report, of the
+        // same grid
         {
             let mut s = solver(least - 1);
             let d = bath(least - 1);
@@ -2738,18 +2770,15 @@ mod tests {
                 .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
                 .expect("one point below the smallest grid the components are not resolved");
             assert_eq!(smallest(&report), least, "{report}");
-            s.set_t0();
-            let stopped =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.pp_step(0, &ints)));
+            atomic_rows(&mut s);
             assert!(
-                stopped.is_err(),
-                "the real-time steps still stop on the report"
+                stopped_on(&mut s, tstp, &ints).is_some(),
+                "the self-energy of the step still stops on the report"
             );
         }
 
         // the smallest grid: the Matsubara step says nothing, the
-        // self-energy and the Green's functions run through the start
-        // window and one step further
+        // self-energy and the Green's functions of a step run
         {
             let mut s = solver(least);
             let d = bath(least);
@@ -2763,17 +2792,14 @@ mod tests {
                 .chain_grid_report(&ints, &s.sigma_chain_functions(&ints))
                 .is_none();
             assert!(report, "the smallest grid resolves the components");
-            s.set_t0();
-            for t in 0..=kt as i64 + 1 {
-                s.pp_step(t, &ints);
-                eprintln!("the step {t}: the self-energy through the chain evaluator, done");
-            }
+            atomic_rows(&mut s);
+            s.update_sigma(tstp, &ints);
+            eprintln!("the self-energy of the step {tstp} through the chain evaluator: done");
             let verts = crate::dmft::get_gf_verts(&s);
-            let g = s.get_spgf(&verts, kt as i64 + 1, &ints);
+            let g = s.get_spgf(&verts, tstp, &ints);
             eprintln!(
-                "the Green's functions of {} vertices at the step {}: {} rows, done",
+                "the Green's functions of {} vertices at the step {tstp}: {} rows, done",
                 verts.len(),
-                kt + 1,
                 g.len()
             );
         }

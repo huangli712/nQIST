@@ -4711,6 +4711,43 @@ fn element_reads_match_the_scalar_reads_on_one_state() {
     }
 }
 
+/// [`crate::xca_bridge::evaluate`] of a Matsubara function at the
+/// complex arguments `tau + i t`: every DLR pole `exp(-w tau)` of the
+/// function on the Matsubara axis (the basis function
+/// `-exp(-w tau) / (1 + exp(-beta w))`) is `exp(-w (tau + i t))`. A
+/// stationary state depends on the contour difference only, and its
+/// left-mixing component at the real time `t` is `i xi` times its
+/// Matsubara component continued that way. `t = 0` is
+/// [`crate::xca_bridge::evaluate`] itself.
+fn evaluate_in_time(
+    itops: &crate::xca_dlr::imtime::ImTimeOps,
+    fock: &crate::xca_dlr::sectors::FockSpace,
+    g: &crate::xca_dlr::sectors::Ppgf,
+    taus: &[f64],
+    t: f64,
+) -> Vec<Vec<Complex>> {
+    let mut out = crate::xca_bridge::evaluate(itops, fock, g, taus);
+    if t == 0.0 {
+        return out;
+    }
+    for (b, states) in fock.blocks.iter().enumerate() {
+        let k = states.len() * states.len();
+        let mut coefs = vec![Complex::ZERO; g.r * k];
+        itops.vals2coefs_columns_into(&g.blocks[b], k, &mut coefs);
+        for (l, &w) in itops.rf.iter().enumerate() {
+            let a = w / itops.beta * t;
+            let phase = Complex::new(a.cos(), -a.sin());
+            for c in &mut coefs[l * k..(l + 1) * k] {
+                *c *= phase;
+            }
+        }
+        for (m, &tau) in taus.iter().enumerate() {
+            itops.coefs2eval_columns_into(&coefs, k, tau, &mut out[b][m * k..(m + 1) * k]);
+        }
+    }
+    out
+}
+
 /// The chain evaluator of the order `order` of the self-energy on the
 /// Matsubara axis of the two-band model against the equilibrium
 /// evaluator `xca_dlr` (validated against TRIQS/xca), the analogue of
@@ -4731,6 +4768,32 @@ fn element_reads_match_the_scalar_reads_on_one_state() {
 /// over the sectors; the times are `tau = beta / 4, beta / 2,
 /// 3 beta / 4`.
 fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
+    let mut per_step = twoband_matsubara_deviation_on(order, ntau, 3, 0.05, &[0], false);
+    per_step.remove(0)
+}
+
+/// [`twoband_matsubara_deviation`] on the time steps `steps` of a grid
+/// of `nt` real-time points and the step `h`, the step 0 alone on the
+/// grid of `k` points: per step, the worst deviation per time. The
+/// state is stationary (the atomic propagators), so the entries of the
+/// step `n` are `i xi` times the self-energy of `xca_dlr` at the
+/// complex arguments `tau + i t`, `t = n h` the real time of the base
+/// point ([`evaluate_in_time`]). With `set_rows` the left-mixing rows
+/// `1..=nt` of the state are set to `i xi` times its Matsubara
+/// components at `beta - tau + i t` first, as
+/// [`crate::solver::ImpuritySolver::set_t0`] sets the row 0: the rows
+/// of the Dyson equations carry the error of the start routine (their
+/// worst deviation is printed per step), and the comparison measures
+/// the chain evaluator alone. The real-time rows of the state and the
+/// bath lines stay those of the Dyson equations.
+fn twoband_matsubara_deviation_on(
+    order: usize,
+    ntau: usize,
+    nt: usize,
+    h: f64,
+    steps: &[i64],
+    set_rows: bool,
+) -> Vec<Vec<f64>> {
     use super::chain::{SigmaSkeleton, Tables, entry_blocks};
     use crate::xca_bridge::{Model, evaluate};
     use crate::xca_dlr::evaluator::Evaluator;
@@ -4741,7 +4804,7 @@ fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
     const EPS: f64 = 1.0e-12;
     let kt = 3;
     with_stationary_state_2b(
-        (kt, ntau, kt, 5.0, 0.05),
+        (nt, ntau, kt, 5.0, h),
         |sols, ints, (nt, ntau, kt, beta, h)| {
             let [_, _, s3, ..] = sols;
             let ns = s3.hs.ns();
@@ -4825,7 +4888,45 @@ fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
                 .iter()
                 .map(|&j| beta * j as f64 / ntau as f64)
                 .collect();
-            let dlr = evaluate(&itops, &model.fock, &sigma, &taus_q);
+            // the reference per step: the self-energy of `xca_dlr` at
+            // `tau + i t`, `i xi` times which is the left-mixing entry
+            // of the column `j` of the step `n` (`t = n h`)
+            let dlr: Vec<Vec<Vec<Complex>>> = steps
+                .iter()
+                .map(|&n| evaluate_in_time(&itops, &model.fock, &sigma, &taus_q, n as f64 * h))
+                .collect();
+            // the left-mixing rows `tv(n, m)` of the state that the chain
+            // evaluator reads: `i xi` times the Matsubara components of
+            // the state at `beta - m beta / ntau + i t` (the column `m`
+            // is the imaginary time `m beta / ntau` from the origin)
+            let taus_rev: Vec<f64> = (0..=ntau)
+                .map(|m| beta * (ntau - m) as f64 / ntau as f64)
+                .collect();
+            for n in 1..=nt as i64 {
+                let rows = evaluate_in_time(&itops, &model.fock, &g0, &taus_rev, n as f64 * h);
+                let mut gap = 0.0f64;
+                for s in 0..ns {
+                    let d = hs.sectors[s].dim;
+                    let ixi = Complex::new(0.0, hs.sectors[s].sig.as_i64() as f64);
+                    let on = &rows[model.block_of_sector[s]];
+                    for m in 0..=ntau {
+                        for e in 0..d * d {
+                            let (mu, nu) = (e / d, e % d);
+                            let want = ixi * on[m * d * d + e];
+                            let v = super::tv_el(&s3.pp_g[s], n, m as i64, mu, nu);
+                            gap = gap.max((v - want).abs());
+                            if set_rows {
+                                s3.pp_g[s].lmix.raw_block_at_mut(n, m as i64)[e] = want;
+                            }
+                        }
+                    }
+                }
+                if set_rows || steps.contains(&n) {
+                    eprintln!(
+                        "two-band Matsubara axis, order {order} ntau {ntau}, step {n}: the left-mixing row of the state from the Dyson equations against i xi times its Matsubara component at `beta - tau + i t`: worst {gap:.3e}"
+                    );
+                }
+            }
             // the chain evaluator on the left-mixing row of the step 0
             let lines = super::skeleton::lines(ints, None);
             let sks: Vec<SigmaSkeleton<'_>> = super::skeleton::sigma_m(hs, &lines, order)
@@ -4839,37 +4940,43 @@ fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
             let integ = Integrator::new(kt);
             let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
             let mut tables = Tables::new(
-                kt,
+                nt as i64,
                 ntau as i64,
                 beta,
                 s3.rt_twotime_tol,
                 s3.rt_twotime_max_rank,
             );
-            // per sector and time: the block of the chain evaluator
-            let mut rec: Vec<Vec<Vec<Complex>>> = (0..ns)
+            // per sector, step and time: the block of the chain evaluator
+            let mut rec: Vec<Vec<Vec<Vec<Complex>>>> = (0..ns)
                 .map(|s| {
-                    (0..taus_idx.len())
-                        .map(|_| vec![Complex::ZERO; hs.sectors[s].dim.pow(2)])
+                    (0..steps.len())
+                        .map(|_| {
+                            (0..taus_idx.len())
+                                .map(|_| vec![Complex::ZERO; hs.sectors[s].dim.pow(2)])
+                                .collect()
+                        })
                         .collect()
                 })
                 .collect();
             let start = std::time::Instant::now();
             for (i, sk) in sks.iter().enumerate() {
                 let ks = tables.kernels(&sk.chain);
-                for (q, &j) in taus_idx.iter().enumerate() {
-                    for c in entry_blocks(
-                        &sk.chain,
-                        &ks,
-                        "lmix",
-                        0,
-                        j as i64,
-                        ntau as i64,
-                        sk.xi,
-                        &mut cache,
-                        &integ,
-                    ) {
-                        for (r, v) in c.value.iter().enumerate() {
-                            rec[sk.out][q][r] += *v;
+                for (p, &tstp) in steps.iter().enumerate() {
+                    for (q, &j) in taus_idx.iter().enumerate() {
+                        for c in entry_blocks(
+                            &sk.chain,
+                            &ks,
+                            "lmix",
+                            tstp,
+                            j as i64,
+                            ntau as i64,
+                            sk.xi,
+                            &mut cache,
+                            &integ,
+                        ) {
+                            for (r, v) in c.value.iter().enumerate() {
+                                rec[sk.out][p][q][r] += *v;
+                            }
                         }
                     }
                 }
@@ -4886,26 +4993,42 @@ fn twoband_matsubara_deviation(order: usize, ntau: usize) -> Vec<f64> {
                 tables.coarse, 0,
                 "the grid resolves the Matsubara components"
             );
-            let mut worst = vec![0.0f64; taus_idx.len()];
-            for s in 0..ns {
-                let d2 = hs.sectors[s].dim.pow(2);
-                let on = &dlr[model.block_of_sector[s]];
-                let xi = hs.sectors[s].sig.as_i64() as f64;
-                for q in 0..taus_idx.len() {
-                    let large = (0..d2).map(|e| on[q * d2 + e].abs()).fold(0.0f64, f64::max);
-                    for e in 0..d2 {
-                        let want = Complex::new(0.0, xi) * on[q * d2 + e];
-                        worst[q] = worst[q].max((rec[s][q][e] - want).abs() / large.max(1.0e-300));
+            steps
+                .iter()
+                .enumerate()
+                .map(|(p, &tstp)| {
+                    let mut worst = vec![0.0f64; taus_idx.len()];
+                    for s in 0..ns {
+                        let d2 = hs.sectors[s].dim.pow(2);
+                        let on = &dlr[p][model.block_of_sector[s]];
+                        let xi = hs.sectors[s].sig.as_i64() as f64;
+                        for q in 0..taus_idx.len() {
+                            let large = (0..d2)
+                                .map(|e| on[q * d2 + e].abs())
+                                .fold(0.0f64, f64::max);
+                            for e in 0..d2 {
+                                let want = Complex::new(0.0, xi) * on[q * d2 + e];
+                                worst[q] = worst[q]
+                                    .max((rec[s][p][q][e] - want).abs() / large.max(1.0e-300));
+                            }
+                        }
                     }
-                }
-            }
-            let shown: Vec<String> = worst.iter().map(|r| format!("{r:.3e}")).collect();
-            eprintln!(
-                "two-band Matsubara axis, order {order} ntau {ntau}: {} skeletons, worst relative deviation per time {shown:?}, {:.1} s",
-                sks.len(),
-                start.elapsed().as_secs_f32()
-            );
-            worst
+                    let shown: Vec<String> = worst.iter().map(|r| format!("{r:.3e}")).collect();
+                    if tstp == 0 {
+                        eprintln!(
+                            "two-band Matsubara axis, order {order} ntau {ntau}: {} skeletons, worst relative deviation per time {shown:?}, {:.1} s",
+                            sks.len(),
+                            start.elapsed().as_secs_f32()
+                        );
+                    } else {
+                        eprintln!(
+                            "two-band Matsubara axis, order {order} ntau {ntau}, step {tstp}: worst relative deviation per time {shown:?}, {:.1} s",
+                            start.elapsed().as_secs_f32()
+                        );
+                    }
+                    worst
+                })
+                .collect()
         },
     )
 }
@@ -5722,6 +5845,63 @@ fn loop_columns_are_the_entries() {
 
 /// [`check_loop_columns_are_the_entries`] on the stationary state of the
 /// two-band model: a stride of the large sets of loops.
+/// [`chain_twoband_matches_xca_dlr_on_the_matsubara_axis`] on the later
+/// time steps: the left-mixing entries of the steps 1 and 3 (the start
+/// window), 4 and 8 (`t = 0.4`) of a grid of 96 imaginary-time points,
+/// the left-mixing rows of the state set from its Matsubara components
+/// ([`twoband_matsubara_deviation_on`]). Order 1 has no integral: its
+/// deviation is that of the bath lines of the fixture (free levels
+/// solved by the Dyson equations), every step below `1.0e-5`. Orders 2
+/// and 3 follow up to the error of the real axis: below `FINE[0]` on
+/// the start steps, `FINE[1]` on the step 4 and `FINE[2]` on the step
+/// 8, and the step 8 is at least `DROP_H` lower on the grid of the
+/// half step (its step 16 at the same time). Measured (release): order
+/// 1 at most `1.6e-6` on every step; order 2 `1.1e-5`, `5.1e-6`,
+/// `3.8e-6` (step 3), `4.1e-5`, `2.1e-5`, `1.6e-5` (step 4), `1.0e-4`,
+/// `5.3e-5`, `4.0e-5` (step 8), then `7.6e-6`, `4.2e-6`, `3.3e-6` on
+/// the half step (12 to 13 lower); order 3 `2.0e-5`, `9.7e-6`,
+/// `8.0e-6`, `7.6e-5`, `3.8e-5`, `3.2e-5`, `1.6e-4`, `8.5e-5`,
+/// `7.6e-5`, then `1.4e-5`, `8.4e-6`, `6.5e-6` (10 to 12 lower); three
+/// minutes, two of them in the step 16 of the half step.
+#[test]
+#[ignore = "heavy gate (release): the 4224 skeletons of the order 3 on four steps and on the step 16 of the grid of the half step, about three minutes"]
+fn chain_twoband_matches_xca_dlr_on_the_matsubara_axis_at_later_steps() {
+    // per order: the start steps, the step 4, the step 8
+    const FINE: [[f64; 3]; 3] = [
+        [1.0e-5, 1.0e-5, 1.0e-5],
+        [1.0e-4, 4.0e-4, 1.0e-3],
+        [2.0e-4, 8.0e-4, 1.6e-3],
+    ];
+    const DROP_H: f64 = 4.0;
+    let steps: [i64; 4] = [1, 3, 4, 8];
+    for order in 1..=3usize {
+        let coarse = twoband_matsubara_deviation_on(order, 96, 8, 0.05, &steps, true);
+        for (p, &n) in steps.iter().enumerate() {
+            // the start steps lie in the window of the `k + 1 = 4` points
+            let category = if n <= 3 { 0 } else { n as usize / 4 };
+            let bound = FINE[order - 1][category];
+            for q in 0..3 {
+                assert!(
+                    coarse[p][q] < bound,
+                    "order {order}, step {n}, time {q}: {} above {bound}",
+                    coarse[p][q]
+                );
+            }
+        }
+        if order > 1 {
+            let fine = twoband_matsubara_deviation_on(order, 96, 16, 0.025, &[16], true);
+            for q in 0..3 {
+                assert!(
+                    fine[0][q] * DROP_H <= coarse[3][q],
+                    "order {order}, time {q}: the step 8 {} against the step 16 of the grid of the half step {} at t = 0.4",
+                    coarse[3][q],
+                    fine[0][q]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn loop_columns_are_the_entries_twoband() {
     check_loop_columns_are_the_entries(true, (4, 48, 3, 5.0, 0.05), [1, 8, 96]);

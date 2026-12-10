@@ -201,21 +201,28 @@ evaluator of `src/xca_rt::chain` at the orders >= 3 (the self-energy and
 the Green's function loops of the crossing orders; pure fermion baths,
 single-band and multi-band; its skeletons and loops are evaluated on up
 to six worker threads, `NQIST_THREADS`, 0 or 1 for sequential, with the
-sums those of a single thread). The former `rt_xca_m1`/`rt_xca_m2` route,
+sums those of a single thread). The orders >= 3 need an imaginary-time
+grid that resolves the Matsubara components: the Matsubara step warns
+once with the smallest grid that does, and the first real-time step
+stops on that report (the single-band atom `U = 4` at the cutoff 4.8:
+the engine accepts 24 points, the orders >= 3 need 30). The former
+`rt_xca_m1`/`rt_xca_m2` route,
 which reconstructed the hybridization from its column `t' = 0` and
 therefore assumed a time-translation invariant bath (the U-quench Bethe
 bath deviates by 8e-3), was removed. The twins against the exact
-diagonalization are `tests/singleband_dimer` at the orders 1, 2 and 3
+diagonalization are `tests/singleband_dimer` at the orders 1 to 4
 (`singleband_dimer_realtime_xca_nca_vs_ed`, `..._xca_oca_vs_ed`,
-`..._xca3_vs_ed`: worst |G - G_ed| under the U quench 7.0e-2, 4.8e-3 and
-7.9e-4, the atomic-limit drift 1.8e-12 and the stationarity drift at most
-3.1e-8 in all three), `tests/xca_twoband_dimer` at the order 3
+`..._xca3_vs_ed`, `..._xca4_vs_ed`: worst |G - G_ed| under the U quench
+7.0e-2, 4.8e-3, 7.9e-4 and 5.7e-5, the atomic-limit drift 1.8e-12 and
+the stationarity drift at most 3.1e-8 in all four; the order 4 takes
+17 minutes, 14 of them in the Matsubara Green's functions of its
+atomic-limit leg), `tests/xca_twoband_dimer` at the order 3
 (`kanamori_dimer_realtime_xca3_vs_ed` on the grid of 6 real-time and
 96 imaginary-time points: worst |G - G_ed| under the J quench 1.7e-5
 for both variants, the atomic-limit drift 1.1e-9, the stationarity
-drift 6.7e-8 at most; about 35 minutes with a sequential evaluator) and
-`tests/holstein_dimer` at the orders 1 and 2 (a boson bath is refused
-from the order 3 on).
+drift 6.7e-8 at most; about 20 minutes on six worker threads, 35
+with a sequential evaluator) and `tests/holstein_dimer` at the orders
+1 and 2 (a boson bath is refused from the order 3 on).
 
 ## Holstein coupling convention
 

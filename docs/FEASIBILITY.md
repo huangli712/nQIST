@@ -2125,9 +2125,12 @@ self-energy (`set_sigma_tstp_xca`) and the Green's function loops
 bath is refused from the order 3 on. The operators are blocks on the
 states of the sectors (`Chain.ops: Vec<DenseMat>`), so the single-band
 and the multi-band models take the same code. WP5 (the single-band
-evaluator and its wiring) is the commit 582905b; the matrix evaluator
-and the performance work of these two days are uncommitted on top of
-it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
+evaluator and its wiring) is the commit 582905b, the matrix evaluator
+196181a, the worker threads and the columns e53b169 (which also
+carries the first half of the grid report); the test and the
+verification of the grid report and the twin of the order 4 are
+uncommitted on top of it. The full account is section 12 of
+`docs/REALTIME_XCA_BATH.md`.
 
 ### Calibration (release, final bytes)
 
@@ -2146,11 +2149,28 @@ it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
   two-band model at the orders 1 to 3 (the order 1 below 6e-12 element
   by element; the order 3 1.6e-4, 6.9e-5, 5.1e-5 at 48 imaginary
   points and 6.0e-6, 2.6e-6, 2.0e-6 at 96).
+  The same evaluator on the later time steps
+  (`..._at_later_steps`: the left-mixing rows of the state set from
+  their Matsubara components, the reference continued to `tau + i t`,
+  96 imaginary points): the order 1 at most 1.6e-6 on every step (the
+  bath lines of the fixture, solved by the Dyson equations, limit it);
+  the order 2 1.1e-5 on the start steps and 1.0e-4 at t = 0.4, the
+  order 3 2.0e-5 and 1.6e-4; 10 to 13 lower on the grid of the half
+  step at the same time.
 - The single-band dimer twin against the exact diagonalization at the
   order 3 (`singleband_dimer_realtime_xca3_vs_ed`): the atomic-limit
   drift 1.8e-12, the stationarity drift 3.1e-8 (3.6e-6 before the
   start steps were set on the start window), the U quench 7.9e-4
   against 7.0e-2 and 4.8e-3 at the orders 1 and 2.
+- The single-band dimer twin at the order 4
+  (`singleband_dimer_realtime_xca4_vs_ed`, 24 real-time and 64
+  imaginary-time points, 320 self-energy skeletons): the atomic-limit
+  drift 1.8e-12, the stationarity drift 3.1e-8, the U quench 5.7e-5
+  (the order 3: 7.9e-4); 17 minutes in release, 14 of them in the two
+  Matsubara Green's functions of the atomic-limit leg, where the
+  engine falls back to its full DLR basis of 24 poles for an empty
+  hybridization (a single thread, no progress lines); the real-time
+  propagation about one second per step on six worker threads.
 - The two-band model: the self-energy and the loops at the order 2
   against the kernels on a self-consistent stationary state, every
   step and every entry (5.6e-8 and 2.9e-8 at worst, on the lmix
@@ -2165,8 +2185,18 @@ it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
   and 96 imaginary-time points, the chain evaluator): the
   atomic-limit drift 1.1e-9, the stationarity drift 5.7e-8 and
   6.7e-8 (density and Kanamori), the J quench 1.7e-5 against
-  5.8e-2 / 5.9e-2 and 3.9e-3 / 5.6e-3 at the orders 1 and 2; 35
-  minutes on a loaded machine.
+  5.8e-2 / 5.9e-2 and 3.9e-3 / 5.6e-3 at the orders 1 and 2; 20
+  minutes on six worker threads on a loaded machine (35 with a
+  sequential evaluator), the same lines.
+- The grid report before the chain evaluator
+  (`chain_grid_report_gives_the_smallest_resolving_grid`, in
+  `solver::tests`): on the single-band atom `U = 4` at the cutoff
+  `w_max = 4.8` with the default tolerance the Matsubara step runs on
+  28 imaginary-time points (the engine accepts 24) and warns once,
+  the first real-time self-energy stops on the report (4 components
+  unresolved, the smallest grid 30 points), one point below it still
+  stops (1 component), on 30 points the self-energy and the Green's
+  functions of a step run; 13 s in a debug build, 1 s in release.
 
 ### Rules that cost a day each
 
@@ -2176,8 +2206,14 @@ it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
   The criterion is a least-squares misfit below a hundred times the
   tolerance (at the tolerance itself the rounding noise was flagged,
   and the finer the grid the more); an unresolved component panics in
-  `add_sigma_tstp_chain`. The two-band fixture needs 48 imaginary
-  points.
+  `add_sigma_tstp_chain` called directly. Since 2026-12-10 the solver
+  reports it before a chain is fitted (`chain_grid_report`): the
+  Matsubara step warns once with the smallest grid that resolves the
+  components, and the first real-time self-energy or Green's
+  functions of the orders >= 3 stop on that report. The warning of
+  the Matsubara step covers the propagators and the lines of the
+  self-energy skeletons; the loops are checked by the first
+  `get_spgf`. The two-band fixture needs 48 imaginary points.
 - A last block shorter than k+1 points takes the complete start-up
   stencils (the lesser and mixed blocks are lengthened, the retarded
   one is a difference of two integrals on the window), and the steps
@@ -2194,7 +2230,11 @@ it. The full account is section 12 of `docs/REALTIME_XCA_BATH.md`.
 - The equilibrium engine behind `Solver::Xca` needs at least
   `beta * xca_w_max` imaginary-time points (50 at the defaults), and
   the chain evaluator a grid that resolves the Matsubara components:
-  the two-band twin runs on 96, the constant of the order-2 twin.
+  the two-band twin runs on 96, the constant of the order-2 twin. The
+  second need can exceed the first: the single-band atom `U = 4` at
+  the cutoff `w_max = 4.8` is accepted by the engine from 24 points,
+  but the orders >= 3 need 30; the Matsubara step says which grid is
+  needed.
 
 ### Performance (2026-12-09)
 

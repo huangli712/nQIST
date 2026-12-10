@@ -45,6 +45,7 @@
 #   - xca_rt::tests::chain_twoband_sigma_order2_matches_the_kernels_at_every_step  (~8 min: the matrix chain evaluator of the self-energy at order 2 against the two-time kernels on every entry of every step, nine matrix sectors)
 #   - xca_rt::tests::chain_twoband_green_order2_matches_the_kernels_at_every_step  (~6 min: the matrix chain evaluator of the Green's function loops of the orders 1 and 2 against the kernels on every entry of every step, nine matrix sectors)
 #   - xca_rt::tests::chain_twoband_matches_xca_dlr_on_the_matsubara_axis (~30 s: the matrix chain evaluator at the orders 1..3 against TRIQS/xca on the Matsubara axis, nine matrix sectors)
+#   - xca_rt::tests::chain_twoband_matches_xca_dlr_on_the_matsubara_axis_at_later_steps  (~4 min: the matrix chain evaluator at the orders 1..3 against TRIQS/xca on the Matsubara axis on the later time steps, the start steps and the half grid step)
 #   - xca_rt::tests::twoband_realtime_sigma_order3_is_the_chain_evaluator  (~1 min: the order-3 self-energy through the solver against the chain evaluator alone on the two-band model, the 4224 skeletons)
 #   - xca_rt::tests::twoband_realtime_green_order3_is_the_chain_evaluator  (~45 s: the order-3 Green's function loops through the solver against the chain evaluator alone on the two-band model, the 1056 loops)
 #   - xca_rt::tests::columns_of_entries_are_the_entries_all_skeletons    (~20 s: the columns of the lesser and the left-mixing entries of the chain evaluator against the entries one by one, bitwise)
@@ -80,6 +81,7 @@ gates=(
     "xca_rt::tests::chain_twoband_sigma_order2_matches_the_kernels_at_every_step|8 min"
     "xca_rt::tests::chain_twoband_green_order2_matches_the_kernels_at_every_step|6 min"
     "xca_rt::tests::chain_twoband_matches_xca_dlr_on_the_matsubara_axis|30 s"
+    "xca_rt::tests::chain_twoband_matches_xca_dlr_on_the_matsubara_axis_at_later_steps|4 min"
     "xca_rt::tests::twoband_realtime_sigma_order3_is_the_chain_evaluator|1 min"
     "xca_rt::tests::twoband_realtime_green_order3_is_the_chain_evaluator|45 s"
     "xca_rt::tests::columns_of_entries_are_the_entries_all_skeletons|20 s"

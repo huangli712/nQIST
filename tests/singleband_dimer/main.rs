@@ -452,6 +452,13 @@ fn check_singleband_dimer_realtime(
                 .max((obs.e_int - obs0.e_int).abs());
         }
         println!("realtime TTI drift [single-band] (n_up, n_dn, e_int): {drift:.3e}");
+        if order == 4 {
+            // Measured 3.075e-8 (the order 3: 3.074e-8).
+            assert!(
+                drift < 1e-6,
+                "order 4 must keep a stationary state: {drift:.3e}"
+            );
+        }
         // The self-energy rows at a fixed lag must not depend on the
         // step either while the state is stationary: the largest change
         // since the first regular step, per lag (ret, 0..=6) and for the
@@ -577,8 +584,13 @@ fn check_singleband_dimer_realtime(
     println!("realtime U-quench order {order} [single-band]: worst |G - G_ed| {w:.3e}");
     // Measured: order 1 (NCA) 6.997e-2, order 2 (OCA with its
     // one-line vertex diagrams of G) 4.767e-3 (3.599e-2 while the
-    // gate passed an empty hybridization list).
-    let budget = if order == 1 { 8.0e-2 } else { 1.0e-2 };
+    // gate passed an empty hybridization list), the orders 3 and 4 of
+    // `Solver::Xca` through the chain evaluator 7.860e-4 and 5.745e-5.
+    let budget = match order {
+        1 => 8.0e-2,
+        4 => 1.0e-3,
+        _ => 1.0e-2,
+    };
     assert!(
         w < budget,
         "quench error {w:.3e} exceeds the single-band budget"
@@ -653,4 +665,21 @@ fn singleband_dimer_realtime_xca_oca_vs_ed() {
 #[ignore = "release: order 3 goes through the chain evaluator at every real-time step"]
 fn singleband_dimer_realtime_xca3_vs_ed() {
     check_singleband_dimer_realtime(Solver::Xca, 3, 24, 64, true, false);
+}
+
+/// Solver-selection parity: XCA order 4 through the real-time XCA
+/// route (`xca_rt::chain`: 320 self-energy skeletons), the same
+/// stationarity + U-quench gates as the order-3 gate. Measured on the
+/// grid of the order-3 gate (24 real-time and 64 imaginary-time
+/// points): the atomic-limit drift 1.8e-12, the stationarity drift
+/// 3.1e-8 (the order 3: 3.1e-8), the U quench 5.7e-5 (the order 3:
+/// 7.9e-4). About 17 minutes in release on six worker threads: 14 of
+/// them in the two Matsubara Green's functions of the atomic-limit
+/// leg (the engine falls back to its full DLR basis of 24 poles for an
+/// empty hybridization), the real-time propagation about one second
+/// per step.
+#[test]
+#[ignore = "release: order 4 goes through the chain evaluator at every real-time step, 17 min"]
+fn singleband_dimer_realtime_xca4_vs_ed() {
+    check_singleband_dimer_realtime(Solver::Xca, 4, 24, 64, true, false);
 }

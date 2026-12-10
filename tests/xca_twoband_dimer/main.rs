@@ -374,22 +374,18 @@ fn kanamori_dimer_realtime_xca3_vs_ed() {
     check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::StationarityAndQuench);
 }
 
+/// The Kanamori stationarity leg of [`kanamori_dimer_realtime_xca3_vs_ed`]
+/// alone, for quick iterations on it; the full gate is the tier 2 one.
+/// Measured 2026-12-10 (release): TTI drift 6.690e-8, the value of the
+/// twin, in 177 s (the equilibrium 16 s, the five start steps 26 s each,
+/// the propagation 5 s).
+/// The grids of 24 and 48 imaginary points of the earlier diagnostics
+/// of the third-order stationarity are refused by the equilibrium
+/// engine (`ntau >= beta * xca_w_max`).
 #[test]
-#[ignore = "Third-order stationarity diagnostic on the short imaginary grid"]
-fn kanamori_dimer_realtime_xca3_stationarity() {
-    check_kanamori_dimer_realtime(3, 6, 24, RealtimeChecks::Stationarity);
-}
-
-#[test]
-#[ignore = "Third-order stationarity control at the validated OCA grid resolution"]
-fn kanamori_dimer_realtime_xca3_stationarity_fine_grid() {
-    check_kanamori_dimer_realtime(3, 6, 48, RealtimeChecks::Stationarity);
-}
-
-#[test]
-#[ignore = "Long third-order Kanamori stationarity diagnostic"]
-fn kanamori_dimer_realtime_xca3_kanamori_stationarity_fine_grid() {
-    check_kanamori_dimer_realtime(3, 6, 48, RealtimeChecks::KanamoriStationarity);
+#[ignore = "diagnostic: the Kanamori stationarity leg alone of the XCA(3) twin (nt=6, ntau=96), about 3 minutes"]
+fn kanamori_dimer_realtime_xca3_kanamori_stationarity() {
+    check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::KanamoriStationarity);
 }
 
 #[test]
