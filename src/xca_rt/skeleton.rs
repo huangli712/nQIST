@@ -506,8 +506,8 @@ pub(crate) struct GreenK<'a> {
     pub p: usize,
     /// `i^k` times the statistics signs: the sign of the sector the
     /// loop closes in, `-1` per backward fermionic line and per
-    /// crossing of two fermionic lines; a bosonic line (order 2 only)
-    /// carries the closing sign once more, so that it carries none.
+    /// crossing of two fermionic lines; a bosonic line carries the
+    /// closing sign once more, so that it carries none.
     pub prefactor: Complex,
 }
 
@@ -540,8 +540,8 @@ impl<'a> GreenK<'a> {
 /// the end that comes first around the ring from the vertex
 /// annihilation (across the cut), the creation one at the other; the
 /// ring must return to the sector the vertex creation started from.
-/// Orders 1 and 2 reproduce [`green1`] and [`green2`]. Bosonic lines
-/// exist to the order 2 only.
+/// Orders 1 and 2 reproduce [`green1`] and [`green2`]. Fermion and
+/// boson lines alike at every order.
 pub(crate) fn green_k<'a>(
     hs: &HilbertSpace,
     verts: &[GfVertex],
@@ -551,9 +551,6 @@ pub(crate) fn green_k<'a>(
     let mut out = Vec::new();
     if k == 0 || (k > 1 && lines.is_empty()) {
         return Ok(out);
-    }
-    if k > 2 && lines.iter().any(|l| !l.fermion) {
-        return Err("bosonic lines are implemented to order 2".to_string());
     }
     let m = k - 1;
     let nv = 2 * k;

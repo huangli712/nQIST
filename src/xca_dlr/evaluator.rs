@@ -286,10 +286,12 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Whether the backbone has a bosonic line: the special line of the
-    /// coupling class `class` or an interior line.
-    fn has_boson(&self, bb: &Backbone, class: usize) -> bool {
-        self.boson_class(class).is_some()
+    /// Whether the backbone has a bosonic line: a bosonic special line
+    /// (`special_bosonic`: the coupling class of a self-energy; the
+    /// external line of a bosonic correlator, see
+    /// `correlator_is_fermionic`) or an interior one.
+    fn has_boson(&self, bb: &Backbone, special_bosonic: bool) -> bool {
+        special_bosonic
             || (1..bb.m)
                 .any(|i| bb.orb[bb.topology[i].0].is_some_and(|orb| self.boson_line(orb).is_some()))
     }
@@ -297,16 +299,21 @@ impl<'a> Evaluator<'a> {
     /// The ratio of the pairing parity of the fermionic lines of the
     /// backbone to the pairing parity of all its lines, `+1.0` or `-1.0`
     /// (TRIQS/xca `get_parity`: only fermionic lines cross). A line is
-    /// fermionic when the coupling class `class` of the special line or
-    /// the flavour of an interior line is not a bosonic one. Without a
-    /// bosonic line the ratio is `+1.0`; with one bosonic line at the
-    /// second order it is `-1.0`.
-    fn boson_parity_ratio(&self, bb: &Backbone, class: usize) -> f64 {
-        if !self.has_boson(bb, class) {
+    /// fermionic when it is not a bosonic one: the special line unless
+    /// `special_bosonic`, an interior line unless its flavour is a bosonic
+    /// one. Without a bosonic line the ratio is `+1.0`, so the fermionic
+    /// diagrams keep their pairing sign; with one bosonic line at the
+    /// second order it is `-1.0`. A self-energy passes whether its
+    /// coupling class is a bosonic one, a correlator whether it is
+    /// bosonic: the line 0 of the fermionic correlators (`c`, `c^dag`)
+    /// is a fermionic line and counts, the one of the bosonic
+    /// correlators (`n`, `S_z`, ...) does not.
+    fn boson_parity_ratio(&self, bb: &Backbone, special_bosonic: bool) -> f64 {
+        if !self.has_boson(bb, special_bosonic) {
             return 1.0;
         }
         let mut fermionic = vec![false; 2 * bb.m];
-        if self.boson_class(class).is_none() {
+        if !special_bosonic {
             let (lo, hi) = bb.topology[0];
             fermionic[lo] = true;
             fermionic[hi] = true;
@@ -326,6 +333,42 @@ impl<'a> Evaluator<'a> {
             .collect();
         let kept_parity = super::topology::pairing_sign(&kept);
         (kept_parity * super::topology::pairing_sign(&bb.topology)) as f64
+    }
+
+    /// Whether the operators of a correlator are fermionic, i.e. of odd
+    /// fermion parity (TRIQS/xca `correlator_statistics`): a block of the
+    /// operator changes the particle number of its source block by an
+    /// odd number (`c`, `c^dag`) or by an even one (`n`, `S_z`, `S_+`,
+    /// ...). An operator must have one parity, and all the operators of
+    /// a correlator the same one; an operator without blocks counts as
+    /// bosonic (its correlator vanishes either way).
+    fn correlator_is_fermionic(
+        &self,
+        ops_tau: &[&BlockOp],
+        ops_0: &[&BlockOp],
+    ) -> Result<bool, String> {
+        let odd_number = |b: usize| self.fock.blocks[b][0].count_ones() & 1 == 1;
+        let mut common: Option<bool> = None;
+        for op in ops_tau.iter().chain(ops_0) {
+            let mut parity: Option<bool> = None;
+            for (src, blk) in op.blocks.iter().enumerate() {
+                if let Some(blk) = blk {
+                    let odd = odd_number(src) ^ odd_number(blk.dst);
+                    if parity.is_some_and(|p| p != odd) {
+                        return Err(format!(
+                            "correlator: an operator has blocks of both fermion parities (source block {src})"
+                        ));
+                    }
+                    parity = Some(odd);
+                }
+            }
+            let parity = parity.unwrap_or(false);
+            if common.is_some_and(|c| c != parity) {
+                return Err("correlator: the operators must share one fermion parity".to_string());
+            }
+            common = Some(parity);
+        }
+        Ok(common.unwrap_or(false))
     }
 
     /// `K(tau_t, sign om_l)` on the nodes of the fermionic or bosonic pole `l`.
@@ -429,15 +472,34 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The node kernel `K(tau, sign Ksign om_l)` of vertex `v`, if it
-    /// carries one.
+    /// carries one. On the reflected region of the correlators (the nodes
+    /// `u = beta - t`, `sign = -1`) a bosonic kernel is a pure exponential
+    /// and carries its periodicity factor
+    /// `exp(-s om_l (beta - u)) = exp(-s om_l beta) exp(s om_l u)`, `s` the
+    /// sign of the table; the fermionic tables carry it in their Fermi
+    /// normalisation (`K(beta - u, om) = K(u, -om)`).
     fn vertex_kernel(&self, bb: &Backbone, v: usize, sign: i32) -> Option<Vec<f64>> {
         if bb.ksign[v] == 0 {
             return None;
         }
-        Some(
-            self.kernel_nodes(sign * bb.ksign[v], bb.pole_inds[bb.hyb_ind[v]])
-                .to_vec(),
-        )
+        let l = bb.pole_inds[bb.hyb_ind[v]];
+        let s = sign * bb.ksign[v];
+        let mut kernel = self.kernel_nodes(s, l).to_vec();
+        if sign < 0 {
+            if let Some((j, jl)) = self.boson_pole(l) {
+                let w = self
+                    .boson
+                    .as_ref()
+                    .expect("a bosonic pole without a bath")
+                    .lines[j]
+                    .poles[jl];
+                let factor = (s as f64 * w).exp();
+                for k in &mut kernel {
+                    *k *= factor;
+                }
+            }
+        }
+        Some(kernel)
     }
 
     /// Moves the staging buffer into a chain buffer.
@@ -804,7 +866,7 @@ impl<'a> Evaluator<'a> {
         // sign (at the second order this is the flip against the native
         // two-line prefactor `i^2 (-1)` of a diagram with a bosonic line,
         // `i^2 (-1) (-1)` for two fermionic lines)
-        sign *= self.boson_parity_ratio(bb, class);
+        sign *= self.boson_parity_ratio(bb, self.boson_class(class).is_some());
         let factor = sign * bb.prefactor_sign as f64 * self.prefactor(bb);
         let (rows, cols) = (dims[2 * m], dims[0]);
         let out = &mut sigma.blocks[b_ix];
@@ -933,9 +995,6 @@ impl<'a> Evaluator<'a> {
 
     /// The self-energy of the orders `1..=max_order` accumulated.
     pub fn self_energy(&mut self, g: &Ppgf, max_order: usize) -> Result<Ppgf, String> {
-        if self.boson.is_some() && max_order > 2 {
-            return Err("bosonic lines are implemented to order 2".to_string());
-        }
         let mut sigma = Ppgf::zeros(self.fock, self.itops.r);
         for order in 1..=max_order {
             let increment = self.self_energy_order(g, order)?;
@@ -1039,6 +1098,9 @@ impl<'a> Evaluator<'a> {
         let nb = fock.n_blocks();
         let m = bb.m;
         let (n_tau, n_0) = (ops_tau.len(), ops_0.len());
+        // the external line counts in the pairing sign of the fermionic
+        // correlators only (TRIQS/xca `set_orb_inds_of_0_and_vct0`)
+        let special_bosonic = !self.correlator_is_fermionic(ops_tau, ops_0)?;
         let mut correlator = vec![Complex::ZERO; r * n_tau * n_0];
         let (n_flavours, poles) = (self.n_flavours(), self.all_poles());
         for f_ix in 0..bb.n_backbones(n_flavours, poles.len()) {
@@ -1092,7 +1154,12 @@ impl<'a> Evaluator<'a> {
                     self.multiply_left_vertex(&bb, v, &path, &dims)?;
                     self.integrate_left_edge(g, &bb, v, &path, &dims)?;
                 }
-                let factor = Complex::new(self.prefactor(&bb) * bb.prefactor_sign as f64, 0.0);
+                let prefactor = self.prefactor(&bb) * bb.prefactor_sign as f64;
+                // only fermionic lines cross (see `boson_parity_ratio`)
+                let factor = Complex::new(
+                    prefactor * self.boson_parity_ratio(&bb, special_bosonic),
+                    0.0,
+                );
                 right[b_ix] = Some(pack(&self.buf_t, nmax, r, dims[vct0], d1, factor));
                 right_inds[b_ix] = path[vct0 - 1];
             }
@@ -1263,9 +1330,6 @@ impl<'a> Evaluator<'a> {
         ops_tau: &[&BlockOp],
         ops_0: &[&BlockOp],
     ) -> Result<Vec<Complex>, String> {
-        if self.boson.is_some() && max_order > 2 {
-            return Err("bosonic lines are implemented to order 2".to_string());
-        }
         let mut out = vec![Complex::ZERO; self.itops.r * ops_tau.len() * ops_0.len()];
         for order in 1..=max_order {
             let increment = self.correlator_order(g, order, ops_tau, ops_0)?;

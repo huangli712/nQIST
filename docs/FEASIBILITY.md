@@ -2380,3 +2380,261 @@ default layer of the whole library passed 240 tests, failed none, 34
 ignored. What remains is the dynamic programme itself on the
 self-energy side and, on the loop side, the entry by entry second
 stretch behind the pin (linear in the output point) and gtr.
+
+## Session 2026-12-10: the bosonic lines of the equilibrium engine at every order
+
+### What was wrong
+
+`Solver::Xca` took a boson bath in equilibrium up to the order 2 only
+(`Evaluator::self_energy`, `Evaluator::correlator` and
+`xca_bridge::Engine::solve` refused the bath from the order 3 on). With
+the three gates removed two defects of the correlator path showed up,
+which no gate could see at the orders 1 and 2: a Green's function has no
+skeleton with a bosonic interior line there.
+
+- The kernel of a bosonic line across the two halves of a correlator.
+  The left half is evaluated on the reflected time `u = beta - t` and
+  reads the kernels of the sign-reversed poles. That is exact for the
+  fermionic kernel, which carries the Fermi function
+  (`K(beta - u, w) = K(u, -w)`); the bosonic kernel is a pure
+  exponential and lost the factor `exp(s w)` (`s` the sign of the pole
+  actually read). The `- omega` pole of such a line came out at
+  `exp(- omega beta)` of its size: at `beta omega = 3.5` the raw traces
+  of the two poles stood at 33.12 : 1 (= e^3.5) instead of 1 : 1, so
+  the line carried 51.5% of its weight. It looked like a factor of 2 at
+  that temperature only; in general the line kept
+  `(1 + exp(- omega beta)) / 2` of its weight. (Subnormal numbers were
+  tested as a cause and ruled out: FTZ/DAZ through an `LD_PRELOAD`
+  library left the cost of the loops unchanged.)
+- The pairing sign. A correlator skeleton with bosonic lines took the
+  pairing parity of all its lines, the self-energy path the parity of
+  the fermionic lines alone (upstream `topology.cpp` keeps the
+  fermionic vertices of a topology only). At the order 2 the two rules
+  differ by a sign: the simplest bosonic skeleton of
+  `<T n(tau) n(0)>` came out negative, where it has to be the positive
+  hump that makes the correlator constant.
+
+The self-energy is one chain without halves: not affected by the
+kernel, and its rule was the right one already.
+
+### Fixes (`src/xca_dlr/evaluator.rs`)
+
+- `vertex_kernel` (sign < 0, bosonic poles only): the periodicity
+  factor `exp(s w)`; the fermionic poles are not touched.
+- `boson_parity_ratio(bb, special_is_boson)` on both paths: the pairing
+  parity of the fermionic lines divided by the pairing parity of all
+  the lines; `+1` without bosonic lines (the fermionic results do not
+  change), the external line of a correlator still counts as fermionic.
+  (Corrected on 2026-12-11: in the fermionic correlators only, `c` and
+  `c^dag`; the external pair of a bosonic correlator is not a fermionic
+  line, see the next session.)
+- The three order gates of the equilibrium path are gone; the real-time
+  path keeps its own (a boson bath is refused from the order 3 on).
+
+### Calibration (release)
+
+- `<T n(tau) n(0)>` of the Holstein atom (`V = 0`): `n` is diagonal, so
+  the correlator is a constant of `tau` at every order. Spread over the
+  grid at `g = 0.05`: 9.711e-5, 6.102e-7, 3.120e-9 at the orders 1-3
+  (159 and 196 per order); at `g = 0.3`: 4.910e-3, 1.056e-3, 1.773e-4.
+  One fix only: 1.47e-4 at the order 2 with the kernel factor missing
+  (it does not fall), 5.0e-5 with the sign wrong only (it falls by two
+  only); neither at `g = 0.3`: 4.9e-3, 8.0e-3, 7.9e-3. The constant
+  itself (the displaced oscillator, closed form) agrees with the phonon
+  ED to 1.4e-11 at `g = 0.5` and 5.7e-15 at `g = 0.3`; the deviation
+  of the series from it at `tau = 0`: -3.872e-7, -1.481e-9, -9.543e-12
+  at `g = 0.05`.
+- The sign rule was not chosen by the smallest truncated error against
+  the ED. "Flip everything" looked best twice (the self-energy at
+  `g = 0.4`, the correlator at `g = 0.7`, where the order 4 improves on
+  the order 3 by 2.4 only); both were cancellations with the truncated
+  terms. What decided it: the finite differences. The `V^2 g^2`
+  coefficient of G at the order 3 against the coefficient of the ED,
+  max 2.341e-3 before the fixes and 1.183e-6 after; the `V^2 g^4`
+  coefficient at the order 4, where the class of two bosonic lines has
+  the wrong sign under the old rule and the right one under the new, at
+  every `tau`; the scans in `g` and `V` of the classes sorted by their
+  number of bosonic lines (a wrongly signed class grows with its own
+  power).
+- The Green's function of the Holstein dimer against the ED of the
+  fermion + phonon space, `max |G - G_ed|`: 4.020649e-2, 4.573012e-3,
+  3.832509e-4, 8.070901e-5 at the orders 1-4 (without the two fixes
+  8.5e-4 and 7.5e-4 at the orders 3 and 4).
+- Gates of `tests/holstein_dimer`:
+  `holstein_atom_density_correlator_is_constant` (default layer, 1.7 s:
+  the spread of the orders 1-3 at `g = 0.05`, each order at least ten
+  below the previous one, and the deviation at `tau = 0` falling; the
+  order 4 is left out, at `V = 0` its Matsubara step falls back to the
+  full DLR basis and takes minutes) and `holstein_dimer_xca3_xca4_vs_ed`
+  (ignored by default, `scripts/heavy_gates.list`, 11 s: budgets
+  1.5e-3 and 3e-4, the order 4 more than twice below the order 3, 4.7
+  measured). The second gate is no sharp detector of the two defects at
+  the physical point, the truncation of the series is of their size; the
+  first one is.
+
+### Regression: HEAD against the working tree, eleven test targets
+
+HEAD `0d99082` exported with `git archive` and built in a directory of
+its own, the working tree in the usual one; every test target, default
+layer, release, `--test-threads=1 --nocapture`; the outputs compared
+test by test after replacing the timing substrings and the thread ids
+of the panic messages. Passed / failed / ignored are equal on both
+sides everywhere: the library 241 / 0 / 35, `holstein_dimer` 13 against
+12 (the new gate), `ipt_quench` 1 ignored, `multi_driver` 8 / 0 / 0,
+`singleband_dimer` 9 / 0 / 2, `spectral_dimer` 4 / 0 / 0,
+`threeband_dimer` 22 / 0 / 8, `xca_dimer` 2 / 0 / 0, `xca_dmft` 1
+ignored, `xca_twoband_dimer` 19 / 0 / 8, `ppsc_ref` 24 / 0 / 12. Two
+differences, neither a number: the summary line of `holstein_dimer`
+(12 -> 13 passed) and the reported place of the worst deviation in
+`ppsc_ref::oca_realtime_tiny_matches_reference`.
+`check_oca_realtime_tiny` iterates a `HashMap` of the reference rows
+and keeps the first of exactly equal deviations, so the place (`1, 0`
+or `2, 0`, in three families) changes from run to run of one and the
+same binary (twelve runs: 9 and 3, then 6 and 6); the worst value and
+the two numbers behind it are identical to the last printed digit. The
+library built once more from the final bytes (the comment edits and the
+new gate): 241 / 0 / 35, its output equal to the first one except the
+line numbers of `solver.rs` in the panic messages of the `should_panic`
+tests (six places, the removed comment lines) and the ignore reason of
+one test. `ppsc_ref::prb96_xca_photodoping_matches_reference` (the
+PRB96 photodoping twin, a default-layer test of 37 and 40 minutes for
+the two builds under load) was run on both sides like the others: its
+31 convergence lines are identical.
+
+### Not verified
+
+- The sign of a fermionic line crossing the external line of a
+  correlator of even operators while bosonic lines are present: the
+  rule is the upstream one, no separate reference. (Settled on
+  2026-12-11: the rule was not the upstream one, and it hid a defect
+  of every correlator of even operators with hybridization lines, with
+  or without phonons; see the next session.)
+- Non-Einstein bosonic baths (`boson_on_basis` fits one Einstein mode
+  per channel); the bosonic lines of the real-time axis from the order
+  3 on.
+- `docs/XCA_DLR_INTEGRATION.md` carries the new state. The ignored
+  `equilibrium_xca_m3_holstein_gf_smoke` keeps its `#[ignore]` for its
+  real reason now (a grid of 8 imaginary-time points, the engine needs
+  50).
+
+## Session 2026-12-11: correlators of even operators with hybridization lines
+
+### What was wrong
+
+`Evaluator::correlator_order` gave every one-time correlator the
+pairing parity of all its chords, the external pair included, as a
+Green's function takes it. TRIQS/xca counts the external pair as a
+fermionic line in the fermionic correlators only (`c`, `c^dag`:
+`correlator_statistics` of `operator_statistics.hpp`, the two external
+vertices flagged `-2` or `-3` in `compute_one_time_correlator`). For
+the even operators (`n`, `S_z`, `S_+`, ...) it is not one, and the
+parity of the interior lines alone applies. The two rules agree
+whenever no interior fermionic line crosses the external pair: in a
+Green's function's own right, and in every correlator at `V = 0`, where
+there are no interior fermionic lines. From the second order on they
+differ for a correlator of even operators with hybridization lines,
+and the constant `<n_up><n_dn>` of `<T n(tau) n(0)>` was dropped for
+`tau != 0`.
+
+Found while building the density-coupled level of the one-boson
+tutorial (its `<T n(tau) n(0)>` stayed of order 2 away from the ED at
+every order) and isolated on the Holstein dimer, where the other
+correlators converge: the middle of the grid of its
+`<T n(tau) n(0)>` sat 0.3 below `<n>^2`, which the Lehmann
+representation forbids. Independent of the phonons: the Hubbard dimer
+without them shows the same. No gate had
+seen it. The correlators were compared with TRIQS/xca on the Hubbard
+atom (`spin_correlator_matches_triqs_xca_and_ed`), `G` is a fermionic
+correlator, and the skeletons of the second order of `S_z S_z` and
+`S_+ S_-` vanish (a line crossing the external operators takes the
+sector to the empty or the doubly occupied one, where both operators
+are zero). Their printed values did not change with the fix: the
+orders 1-3 of six cases line by line, the tutorial model up to the
+order 4.
+
+`max |C - C_ed|` of `n n` over the inner grid points before the fix,
+orders 1-3: Hubbard dimer (`U = 2`, `V = 0.4`, no phonon) 1.4e-1,
+2.7e-1, 2.6e-1; Holstein dimer (the same with the doublon-coupled
+phonon) 2.0e-1, 3.3e-1, 3.3e-1; free dimer (`U = 0`, no phonon) 3.2e-1,
+5.3e-1, 5.2e-1.
+
+### Fix (`src/xca_dlr/evaluator.rs`)
+
+- `correlator_is_fermionic`: the fermion parity of the operators of a
+  correlator from their blocks, an odd change of the particle number
+  (`c`, `c^dag`) or an even one; all the operators must share one.
+- `correlator_topology` passes `!fermionic` as the bosonic character of
+  the external line to `boson_parity_ratio`, which then leaves the
+  external pair out of the pairing sign.
+
+The self-energy, `G` and the correlators at `V = 0` do not change:
+without bosonic interior lines the ratio is `+1` as before.
+
+### After the fix (release)
+
+`max |C - C_ed|` of `n n` at the orders 1-4: Hubbard dimer 1.4e-1,
+4.7e-2, 5.9e-3, 3.8e-4; free dimer 3.2e-1, 1.7e-1, 4.7e-2, 5.9e-3;
+Holstein dimer 2.0e-1, 7.1e-2, 1.2e-2, 1.5e-3; density-coupled dimer
+at the point of the tutorial 2.3, 1.8, 1.4, 1.1. The last one is a
+strong-coupling point (`beta g^2 / omega_0 = 2.5`, and the phonon sees
+`2 g` in the doublon sector): the series converges slowly there against
+the exact atomic limit as well (2.6, 2.0, 1.6 at `V = 0`). At the
+weaker coupling `g = 0.25` of the same model: 7.2e-1, 4.0e-1, 1.8e-1,
+6.4e-2, with `G` at 9.1e-2, 2.4e-2, 6.3e-3, 2.1e-3.
+
+### Gates (`tests/holstein_dimer`)
+
+- `hubbard_dimer_correlators_vs_ed` (default layer, 1 s): the default
+  correlators of the Hubbard dimer without phonon against the ED, the
+  orders 1-4 each at least twice below the previous one and the fourth
+  within 5e-5 (`S_z S_z`), 1e-4 (`S_+ S_-`) and 1.5e-3 (`n n`); measured
+  1.1e-5, 2.2e-5, 3.8e-4. Without the fix it stops at the order 2
+  (`n n` 2.7e-1).
+- `holstein_dimer_correlators_vs_ed` (ignored by default,
+  `scripts/heavy_gates.list`, 10 s): the same with the phonon against
+  the phonon ED; budgets 3e-5, 6e-5, 6e-3, measured 6.9e-6, 1.4e-5,
+  1.5e-3. Without the fix it stops at the order 2 too (`n n` 3.3e-1).
+- `density_coupled_atom_density_correlator_is_constant` (default
+  layer, 4 s): the counterpart of
+  `holstein_atom_density_correlator_is_constant` for the phonon coupled
+  to the total density, `g = 0.05`; spreads over the grid 4.3e-3,
+  6.1e-5, 9.6e-7, the value at `tau = 0` the one of the displaced
+  oscillator.
+- `density_coupled_dimer_xca1_to_xca4_vs_ed` (ignored by default,
+  `scripts/heavy_gates.list`, 85 s): the model of the one-boson
+  tutorial of TRIQS/xca as far as nQIST builds it, a spin-degenerate
+  level with the phonon coupled to `n_up + n_dn` (`beta = 10`,
+  `eps = 0.15`, bath level 0.1, `V = 0.25`, `g = 0.5`, `omega_0 = 1`,
+  `U = 0`, 20 phonon levels), against the phonon ED: `max |G - G_ed|`
+  7.5e-2, 1.7e-2, 1.5e-2, 1.3e-2, every correlator below its previous
+  order. It passes without the fix as well: at this coupling the
+  series converges too slowly for the defect to show.
+
+The library default layer: 242 passed, 0 failed, 35 ignored (the new
+one is the unit test of `EdReference::correlator_tau`).
+
+### The ED reference, cross-checked
+
+The new `EdReference::correlator_tau` (`<T A(tau) B(0)>` of operators
+given as strings, a Lehmann sum) was compared with four independent
+implementations on five single-band models of 16 to 320 dimensions,
+with and without phonons, the phonon coupled to the doublon or to the
+density: RustED (the committed tree `8087648641e6`, and its next
+commit `a9eb603c0165`, which another session made during the check,
+with the same numbers; exported with
+`git archive` because its working tree carries other sessions' edits,
+and used read-only as a path dependency of a driver under `/tmp`),
+pyED (`HugoStrand/pyed`, the ED of the tutorial; the `pyed` of PyPI is
+a graphviz library), a dense numpy ED written for the check, and the
+closed form of the free hybridized level. Over `G`, `S_z S_z`,
+`S_+ S_-` and `n n` on 65 grid points the largest deviation is 1.5e-13
+(relative 9e-14), the closed form agrees to 2.2e-15. So the deviation
+above was on the side of the XCA correlator. Scripts and dumps:
+`/tmp/opencode/xca_rt_rewire/o3c/edcheck`.
+
+### Not verified
+
+- Correlators of the two- and three-band models with hybridization (the
+  default set adds `n_a - n_b` there): the same code path, no gate.
+- The density-coupled level beyond the dimer (the Bethe lattice of the
+  tutorial, through DMFT).

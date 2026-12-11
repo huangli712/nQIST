@@ -656,16 +656,13 @@ impl Engine {
     }
 
     /// Solves the pseudo-particle self-consistency for the hybridization
-    /// of the channels `pp_ints` and the bosonic bath `boson` (to the
-    /// second order), and stores the solution.
+    /// of the channels `pp_ints` and the bosonic bath `boson`, and stores
+    /// the solution.
     pub fn solve(
         &mut self,
         pp_ints: &[Hybridization],
         boson: Option<&DlrBosonBath>,
     ) -> Result<&SelfConsistent, String> {
-        if boson.is_some() && self.order > 2 {
-            return Err("bosonic lines are implemented to order 2".to_string());
-        }
         // the hybridization is fitted to the basis on the grid: the grid must resolve it
         let (ntau, lambda) = (self.ntau, self.itops.lambda);
         if (ntau as f64) < lambda {
@@ -2109,16 +2106,20 @@ mod tests {
         solver.pp_step(0, &pp_ints);
     }
 
-    /// Real-time steps of `Solver::Xca` at the orders >= 3 refuse a
-    /// boson bath: the chain evaluator takes fermion lines only (the
-    /// two-time kernels of the orders 1 and 2 read the boson lines as
-    /// stored). The grid takes real-time steps (`nt >= kt`), so the
-    /// refusal is the order gate and nothing else.
+    /// Real-time steps of `Solver::Xca` at the orders >= 3 take a boson
+    /// bath: the chain evaluator reads its two lines as the two-time
+    /// kernels of the orders 1 and 2 do, each with the statistics sign
+    /// of the line. The first step of the start window runs and the
+    /// Green's function it returns is finite and not zero; the numbers
+    /// are gated against the exact evolution in `tests/holstein_dimer`.
     #[test]
-    #[should_panic(expected = "does not take a boson bath")]
-    fn solver_xca_refuses_a_boson_bath_in_real_time_at_orders_ge_3() {
+    fn solver_xca_takes_a_boson_bath_in_real_time_at_orders_ge_3() {
         let (nt, ntau, beta, h, kt) = (8, 128, 5.0, 0.02, 5);
         let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);
+        let verts = [GfVertex {
+            op_ann_fl: hs.flavor(0, 0, false),
+            op_cre_fl: hs.flavor(0, 0, true),
+        }];
         let bath = holstein_bath(&hs, nt, ntau, h, beta, 0.7, 0.5);
         let mut solver =
             ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 3, hs, ham);
@@ -2127,6 +2128,20 @@ mod tests {
         let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
         solver.set_t0();
         solver.pp_step(0, &pp_ints);
+        let gf = solver.get_spgf(&verts, 0, &pp_ints);
+        let g = &gf[0];
+        let mut largest = 0.0f64;
+        for z in [g.ret.raw_block_at(0, 0)[0], g.less.raw_block_at(0, 0)[0]]
+            .into_iter()
+            .chain((0..=ntau as i64).map(|m| g.lmix.raw_block_at(0, m)[0]))
+        {
+            assert!(z.re.is_finite() && z.im.is_finite(), "G(0) = {z}");
+            largest = largest.max(z.abs());
+        }
+        assert!(
+            largest > 1.0e-3,
+            "the Green's function of the step is not zero: {largest:e}"
+        );
     }
 
     /// A local Hamiltonian with complex matrix elements through the matrix

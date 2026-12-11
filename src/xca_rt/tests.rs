@@ -2162,6 +2162,18 @@ impl Atom {
 /// `Sigma^M(tau)` of the order `order` from `xca_dlr` at the times
 /// `taus`, per nQIST sector (scalar blocks).
 fn atom_dlr_sigma(order: usize, taus: &[f64]) -> Vec<Vec<Complex>> {
+    atom_dlr_sigma_on(order, taus, None)
+}
+
+/// [`atom_dlr_sigma`] with the phonon bath of the atomic case
+/// ([`atom_phonon_bath`] on the grid and with the vertex of `phonon`,
+/// when given) attached to the evaluator: every bosonic line a flavour
+/// of its own.
+fn atom_dlr_sigma_on(
+    order: usize,
+    taus: &[f64],
+    phonon: Option<(usize, PhononVertex)>,
+) -> Vec<Vec<Complex>> {
     use crate::xca_bridge::{Model, evaluate};
     use crate::xca_dlr::evaluator::Evaluator;
     use crate::xca_dlr::imtime::ImTimeOps;
@@ -2173,6 +2185,11 @@ fn atom_dlr_sigma(order: usize, taus: &[f64]) -> Vec<Vec<Complex>> {
     let (g0, _) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
     let (poles, coeffs) = atom_pole_form();
     let mut ev = Evaluator::new(&itops, &model.fock, &poles, &coeffs).unwrap();
+    if let Some((ntau, vertex)) = phonon {
+        let bath = atom_phonon_bath(ntau, &hs, vertex);
+        ev.set_boson_bath(crate::xca_bridge::boson_on_basis(&itops, &bath, &model).unwrap())
+            .unwrap();
+    }
     let sigma = ev.self_energy_order(&g0, order).unwrap();
     let on = evaluate(&itops, &model.fock, &sigma, taus);
     (0..hs.ns())
@@ -2184,6 +2201,88 @@ fn atom_dlr_sigma(order: usize, taus: &[f64]) -> Vec<Vec<Complex>> {
         .collect()
 }
 
+/// The vertex of the phonon of the atomic case: the doublon operator
+/// (the Holstein coupling of the dimer gates, nonzero in the doubly
+/// occupied sector alone) or the total density `n_up + n_dn` (nonzero
+/// in every occupied sector: the Green's function loops with bosonic
+/// lines exist from the order 2 on).
+#[derive(Clone, Copy, Debug)]
+enum PhononVertex {
+    Doublon,
+    Density,
+}
+
+impl PhononVertex {
+    /// Its diagonal blocks on the sectors of `hs`.
+    fn blocks(
+        self,
+        hs: &crate::hilbert::HilbertSpace,
+    ) -> Vec<(usize, kadanoffbaym::linalg::DenseMat)> {
+        match self {
+            Self::Doublon => crate::boson::docc_blocks(hs),
+            Self::Density => density_blocks(hs),
+        }
+    }
+}
+
+/// Diagonal blocks of `n_up + n_dn` on the sectors of `hs`: the blocks
+/// of `n_sigma` of both spins, composed from the c-operators as
+/// `crate::boson` composes those of the doublon, summed where both are
+/// nonzero (every sector of the single-band space has one state).
+fn density_blocks(
+    hs: &crate::hilbert::HilbertSpace,
+) -> Vec<(usize, kadanoffbaym::linalg::DenseMat)> {
+    let mut out: Vec<(usize, Complex)> = Vec::new();
+    for spin in 0..2 {
+        let ann = hs.flavor(0, spin, false);
+        let cre = hs.flavor(0, spin, true);
+        for ss in 0..hs.ns() {
+            if let Some((sa, m_ann)) = hs.ops[ann].block(ss) {
+                if let Some((back, m_cre)) = hs.ops[cre].block(*sa) {
+                    if *back == ss {
+                        let blk = m_cre.mat_mul(m_ann);
+                        assert_eq!((blk.nrows(), blk.ncols()), (1, 1), "one state per sector");
+                        let v = blk.get(0, 0);
+                        if v != Complex::ZERO {
+                            match out.iter_mut().find(|(s, _)| *s == ss) {
+                                Some((_, b)) => *b += v,
+                                None => out.push((ss, v)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(ss, v)| (ss, kadanoffbaym::linalg::DenseMat::from_slice(1, 1, &[v])))
+        .collect()
+}
+
+/// The phonon bath of the atomic case on the grid of `ntau`
+/// imaginary-time points ([`phonon_bath`]: the free oscillator of
+/// `omega0 = 1` at the coupling `g = 0.3`, each of its two channels
+/// carrying half of it), its vertex `vertex` on `hs`.
+fn atom_phonon_bath(
+    ntau: usize,
+    hs: &crate::hilbert::HilbertSpace,
+    vertex: PhononVertex,
+) -> crate::nca::BosonBath {
+    let mut bath = phonon_bath(1, ntau, ATOM_BETA, 0.1, hs);
+    bath.blocks = vertex.blocks(hs);
+    bath
+}
+
+/// The tail of a progress message naming the phonon bath `phonon`
+/// (nothing without a bath).
+fn phonon_suffix(phonon: Option<(usize, PhononVertex)>) -> &'static str {
+    match phonon {
+        None => "",
+        Some((_, PhononVertex::Doublon)) => " with the phonon on the doublon",
+        Some((_, PhononVertex::Density)) => " with the phonon on the density",
+    }
+}
+
 /// The relative deviation of the general-order reference from
 /// `xca_dlr` on the Matsubara axis, per time: with every internal
 /// vertex on C3 the right-mixing component of the self-energy at
@@ -2192,20 +2291,28 @@ fn atom_dlr_sigma(order: usize, taus: &[f64]) -> Vec<Vec<Complex>> {
 /// ([`Atom`]), summed over the skeletons of the output sector. The
 /// times are `tau = beta / 4, beta / 2, 3 beta / 4, beta`.
 fn atom_deviation(order: usize, ntau: usize) -> Vec<f64> {
+    atom_deviation_on(order, ntau, None)
+}
+
+/// [`atom_deviation`] with the phonon bath of the atomic case
+/// ([`atom_phonon_bath`]) when `phonon`: its two bosonic lines among
+/// the lines of the skeletons on both sides.
+fn atom_deviation_on(order: usize, ntau: usize, phonon: Option<(usize, PhononVertex)>) -> Vec<f64> {
     use super::recursion::{RefSkeleton, entry_cut};
     use super::skeleton::{lines as skel_lines, sigma_m};
     let integ = Integrator::new(KT);
     let nint = 2 * order - 2;
     let atom = Atom::new(ntau);
     let pp_ints = atom.pp_ints();
-    let lines = skel_lines(&pp_ints, None);
+    let bath = phonon.map(|(_, vertex)| atom_phonon_bath(ntau, &atom.hs, vertex));
+    let lines = skel_lines(&pp_ints, bath.as_ref());
     let sks = sigma_m(&atom.hs, &lines, order);
     let taus_idx: Vec<usize> = (1..=4).map(|q| ntau * q / 4).collect();
     let taus: Vec<f64> = taus_idx
         .iter()
         .map(|&j| ATOM_BETA * j as f64 / ntau as f64)
         .collect();
-    let dlr = atom_dlr_sigma(order, &taus);
+    let dlr = atom_dlr_sigma_on(order, &taus, phonon);
     let mut rec = vec![vec![Complex::ZERO; taus_idx.len()]; atom.hs.ns()];
     for sk in &sks {
         let r = RefSkeleton {
@@ -2241,7 +2348,8 @@ fn atom_deviation(order: usize, ntau: usize) -> Vec<f64> {
     }
     let shown: Vec<String> = worst.iter().map(|r| format!("{r:.3e}")).collect();
     eprintln!(
-        "atom order {order} ntau {ntau}: {} skeletons, worst relative deviation per time {shown:?}",
+        "atom order {order} ntau {ntau}{}: {} skeletons, worst relative deviation per time {shown:?}",
+        phonon_suffix(phonon),
         sks.len()
     );
     worst
@@ -2297,6 +2405,46 @@ fn recursion_matches_xca_dlr_at_order_4() {
             c >= DROP * f,
             "order 4, time index {q}: coarse {c:.3e}, fine {f:.3e}"
         );
+    }
+}
+
+/// [`recursion_matches_xca_dlr_on_the_matsubara_axis`] with the phonon
+/// bath ([`atom_phonon_bath`]) on the doublon and on the total density:
+/// the bosonic lines through the enumeration, the statistics signs and
+/// the contour-ordered reads of the reference, against the equilibrium
+/// evaluator with the same bath (validated against the phonon ED at the
+/// orders 1 to 4).
+#[test]
+fn recursion_holstein_matches_xca_dlr_on_the_matsubara_axis() {
+    for vertex in [PhononVertex::Doublon, PhononVertex::Density] {
+        for ntau in [16usize, 32] {
+            let d = atom_deviation_on(1, ntau, Some((ntau, vertex)));
+            let shown: Vec<String> = d.iter().map(|r| format!("{r:.3e}")).collect();
+            assert!(
+                d.iter().all(|&r| r < 1.0e-10),
+                "order 1, {vertex:?}, ntau {ntau}: {shown:?}"
+            );
+        }
+        const FINE: f64 = 2.0e-3;
+        const DROP: f64 = 8.0;
+        for order in [2usize, 3] {
+            let coarse = atom_deviation_on(order, 16, Some((16, vertex)));
+            let fine = atom_deviation_on(order, 32, Some((32, vertex)));
+            for q in 0..coarse.len() {
+                let (c, f) = (coarse[q], fine[q]);
+                eprintln!(
+                    "recursion against xca_dlr, {vertex:?}, order {order}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                );
+                assert!(
+                    f < FINE,
+                    "order {order}, {vertex:?}, time index {q}: fine {f:.3e}"
+                );
+                assert!(
+                    c >= DROP * f,
+                    "order {order}, {vertex:?}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                );
+            }
+        }
     }
 }
 
@@ -3144,6 +3292,17 @@ fn green_loop_matches_the_order1_and_order2_kernels() {
 /// operators on the nodes of the grid, turned into coefficients and
 /// evaluated.
 fn atom_dlr_green(order: usize, taus: &[f64]) -> Vec<Complex> {
+    atom_dlr_green_on(order, taus, None)
+}
+
+/// [`atom_dlr_green`] with the phonon bath of the atomic case
+/// ([`atom_phonon_bath`] on the grid and with the vertex of `phonon`,
+/// when given) attached to the evaluator.
+fn atom_dlr_green_on(
+    order: usize,
+    taus: &[f64],
+    phonon: Option<(usize, PhononVertex)>,
+) -> Vec<Complex> {
     use crate::xca_bridge::Model;
     use crate::xca_dlr::evaluator::Evaluator;
     use crate::xca_dlr::imtime::ImTimeOps;
@@ -3155,6 +3314,11 @@ fn atom_dlr_green(order: usize, taus: &[f64]) -> Vec<Complex> {
     let (g0, _) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
     let (poles, coeffs) = atom_pole_form();
     let mut ev = Evaluator::new(&itops, &model.fock, &poles, &coeffs).unwrap();
+    if let Some((ntau, vertex)) = phonon {
+        let bath = atom_phonon_bath(ntau, &hs, vertex);
+        ev.set_boson_bath(crate::xca_bridge::boson_on_basis(&itops, &bath, &model).unwrap())
+            .unwrap();
+    }
     let corr = ev.green_function_order(&g0, order).unwrap();
     let n = model.fock.c.len();
     assert_eq!(corr.len(), itops.r * n * n);
@@ -3177,12 +3341,24 @@ fn atom_dlr_green(order: usize, taus: &[f64]) -> Vec<Complex> {
 /// `tau = beta / 4, beta / 2, 3 beta / 4, beta`. A progress line is
 /// printed every 16 skeletons.
 fn atom_green_pair(order: usize, ntau: usize) -> (Vec<Complex>, Vec<Complex>) {
+    atom_green_pair_on(order, ntau, None)
+}
+
+/// [`atom_green_pair`] with the phonon bath of the atomic case
+/// ([`atom_phonon_bath`]) when `phonon`: the bosonic lines among the
+/// lines of the loops on both sides.
+fn atom_green_pair_on(
+    order: usize,
+    ntau: usize,
+    phonon: Option<(usize, PhononVertex)>,
+) -> (Vec<Complex>, Vec<Complex>) {
     use super::recursion::green_entry;
     use super::skeleton::{green_k, lines as skel_lines};
     let integ = Integrator::new(KT);
     let atom = Atom::new(ntau);
     let pp_ints = atom.pp_ints();
-    let lines = skel_lines(&pp_ints, None);
+    let bath = phonon.map(|(_, vertex)| atom_phonon_bath(ntau, &atom.hs, vertex));
+    let lines = skel_lines(&pp_ints, bath.as_ref());
     let verts = verts_up(&atom.hs, 1);
     let sks = green_k(&atom.hs, &verts, &lines, order).unwrap();
     let taus_idx: Vec<usize> = (1..=4).map(|q| ntau * q / 4).collect();
@@ -3190,7 +3366,7 @@ fn atom_green_pair(order: usize, ntau: usize) -> (Vec<Complex>, Vec<Complex>) {
         .iter()
         .map(|&j| ATOM_BETA * j as f64 / ntau as f64)
         .collect();
-    let dlr = atom_dlr_green(order, &taus);
+    let dlr = atom_dlr_green_on(order, &taus, phonon);
     let mut rec = vec![Complex::ZERO; taus_idx.len()];
     let start = std::time::Instant::now();
     for (i, sk) in sks.iter().enumerate() {
@@ -3210,7 +3386,8 @@ fn atom_green_pair(order: usize, ntau: usize) -> (Vec<Complex>, Vec<Complex>) {
         }
         if (i + 1) % 16 == 0 || i + 1 == sks.len() {
             eprintln!(
-                "[progress] green loop order {order} ntau {ntau}: {}/{} skeletons after {:.1} s",
+                "[progress] green loop order {order} ntau {ntau}{}: {}/{} skeletons after {:.1} s",
+                phonon_suffix(phonon),
                 i + 1,
                 sks.len(),
                 start.elapsed().as_secs_f64()
@@ -3236,7 +3413,18 @@ fn atom_green_relation() -> Complex {
 /// point): the reference returns exactly zero and the interpolation of
 /// `xca_dlr` zero up to rounding, no ratio forms there.
 fn atom_green_deviation(order: usize, ntau: usize, relation: Complex) -> Vec<f64> {
-    let (rec, dlr) = atom_green_pair(order, ntau);
+    atom_green_deviation_on(order, ntau, relation, None)
+}
+
+/// [`atom_green_deviation`] with the phonon bath ([`atom_phonon_bath`])
+/// when `phonon`.
+fn atom_green_deviation_on(
+    order: usize,
+    ntau: usize,
+    relation: Complex,
+    phonon: Option<(usize, PhononVertex)>,
+) -> Vec<f64> {
+    let (rec, dlr) = atom_green_pair_on(order, ntau, phonon);
     rec.iter()
         .copied()
         .zip(dlr.iter().copied())
@@ -3305,6 +3493,41 @@ fn green_loop_matches_xca_dlr_at_order_4() {
             c >= DROP * f,
             "order 4, time index {q}: coarse {c:.3e}, fine {f:.3e}"
         );
+    }
+}
+
+/// [`green_loop_matches_xca_dlr_on_the_matsubara_axis`] with the
+/// phonon bath ([`atom_phonon_bath`]) on the doublon and on the total
+/// density: the bosonic lines of the Green's function loops through the
+/// enumeration, the statistics signs and the contour-ordered reads of
+/// the reference, a bosonic line across the cut of a loop included,
+/// against the equilibrium evaluator with the same bath. The order 1
+/// has no line, so the phase between the two prefactor conventions is
+/// the fermionic one ([`atom_green_relation`]).
+#[test]
+fn green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis() {
+    let relation = atom_green_relation();
+    const FINE: f64 = 1.0e-2;
+    const DROP: f64 = 4.0;
+    for vertex in [PhononVertex::Doublon, PhononVertex::Density] {
+        for order in [2usize, 3] {
+            let coarse = atom_green_deviation_on(order, 16, relation, Some((16, vertex)));
+            let fine = atom_green_deviation_on(order, 32, relation, Some((32, vertex)));
+            for q in 0..coarse.len() {
+                let (c, f) = (coarse[q], fine[q]);
+                eprintln!(
+                    "green loop against xca_dlr, {vertex:?}, order {order}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                );
+                assert!(
+                    f < FINE,
+                    "order {order}, {vertex:?}, time index {q}: fine {f:.3e}"
+                );
+                assert!(
+                    c >= DROP * f,
+                    "order {order}, {vertex:?}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                );
+            }
+        }
     }
 }
 
@@ -5905,4 +6128,168 @@ fn chain_twoband_matches_xca_dlr_on_the_matsubara_axis_at_later_steps() {
 #[test]
 fn loop_columns_are_the_entries_twoband() {
     check_loop_columns_are_the_entries(true, (4, 48, 3, 5.0, 0.05), [1, 8, 96]);
+}
+
+/// TEMPORARY measurement: the order-3 Green's function loops with one
+/// bosonic line and one fermionic line, the reference recursion against
+/// `xca_dlr`, for phonon vertices on single sectors, with every
+/// fermionic line or with the spin-up ones only.
+#[test]
+fn tmp_g_holstein_classes() {
+    use super::recursion::green_entry;
+    use super::skeleton::{green_k, lines as skel_lines};
+    use crate::xca_bridge::Model;
+    use crate::xca_dlr::evaluator::Evaluator;
+    use crate::xca_dlr::imtime::ImTimeOps;
+    use crate::xca_dlr::sectors::atomic_ppgf;
+    use kadanoffbaym::linalg::DenseMat;
+    use kadanoffbaym::types::MATSUBARA;
+    let integ = Integrator::new(KT);
+    let relation = atom_green_relation();
+    let (hs, ham) = atom_model();
+    let itops = ImTimeOps::new(ATOM_BETA, ATOM_BETA * ATOM_W_MAX, ATOM_EPS);
+    let model = Model::new(&hs, &ham, MATSUBARA).unwrap();
+    let (g0, _) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
+    let (all_poles, all_coeffs) = atom_pole_form();
+    // the bath of spin up only
+    let keep: Vec<usize> = (0..all_poles.len())
+        .filter(|&p| all_coeffs[p][0] != Complex::ZERO)
+        .collect();
+    let up_poles: Vec<f64> = keep.iter().map(|&p| all_poles[p]).collect();
+    let up_coeffs: Vec<Vec<Complex>> = keep.iter().map(|&p| all_coeffs[p].clone()).collect();
+    let one = |s: usize| (s, DenseMat::from_slice(1, 1, &[Complex::ONE]));
+    let two = DenseMat::from_slice(1, 1, &[Complex::new(2.0, 0.0)]);
+    let cases: Vec<(&str, Vec<(usize, DenseMat)>, bool)> = vec![
+        ("sector 2, all lines", vec![one(2)], false),
+        ("sector 1, all lines", vec![one(1)], false),
+        ("singly occupied, all lines", vec![one(1), one(2)], false),
+        ("singly occupied, up lines", vec![one(1), one(2)], true),
+        ("n_up, up lines", vec![one(2), one(3)], true),
+        (
+            "density, up lines",
+            vec![one(1), one(2), (3, two.clone())],
+            true,
+        ),
+    ];
+    for (name, blocks, up_only) in cases {
+        for ntau in [32usize, 96] {
+            let taus_idx: Vec<usize> = (1..=3).map(|q| ntau * q / 4).collect();
+            let taus: Vec<f64> = taus_idx
+                .iter()
+                .map(|&j| ATOM_BETA * j as f64 / ntau as f64)
+                .collect();
+            let (poles, coeffs) = if up_only {
+                (&up_poles, &up_coeffs)
+            } else {
+                (&all_poles, &all_coeffs)
+            };
+            let green_at = |x: Option<f64>| -> Vec<Complex> {
+                let mut ev = Evaluator::new(&itops, &model.fock, poles, coeffs).unwrap();
+                if let Some(x) = x {
+                    let mut bath = atom_phonon_bath(ntau, &hs, PhononVertex::Density);
+                    bath.blocks = blocks.clone();
+                    crate::boson::scale_boson_propagator(&mut bath.d0, x);
+                    crate::boson::scale_boson_propagator(&mut bath.d0_cc, x);
+                    ev.set_boson_bath(
+                        crate::xca_bridge::boson_on_basis(&itops, &bath, &model).unwrap(),
+                    )
+                    .unwrap();
+                }
+                let corr = ev.green_function_order(&g0, 3).unwrap();
+                let n = model.fock.c.len();
+                let col: Vec<Complex> = (0..itops.r).map(|t| corr[t * n * n]).collect();
+                let mut coefs = vec![Complex::ZERO; itops.r];
+                itops.vals2coefs_columns_into(&col, 1, &mut coefs);
+                taus.iter()
+                    .map(|&tau| {
+                        let mut out = [Complex::ZERO];
+                        itops.coefs2eval_columns_into(&coefs, 1, tau, &mut out);
+                        out[0]
+                    })
+                    .collect()
+            };
+            let (gv, g1, gh) = (green_at(None), green_at(Some(1.0)), green_at(Some(0.25)));
+            let class: Vec<Complex> = (0..3)
+                .map(|q| (16.0 * (gh[q] - gv[q]) - (g1[q] - gv[q])) / 3.0)
+                .collect();
+            let atom = Atom::new(ntau);
+            let pp_ints = atom.pp_ints();
+            let mut bath = atom_phonon_bath(ntau, &atom.hs, PhononVertex::Density);
+            bath.blocks = blocks.clone();
+            let lines = if up_only {
+                skel_lines(&pp_ints[..2], Some(&bath))
+            } else {
+                skel_lines(&pp_ints, Some(&bath))
+            };
+            let verts = verts_up(&atom.hs, 1);
+            let sks = green_k(&atom.hs, &verts, &lines, 3).unwrap();
+            let is_b = |d: &kadanoffbaym::types::ContourGreen| {
+                std::ptr::eq(d, &bath.d0) || std::ptr::eq(d, &bath.d0_cc)
+            };
+            let nm = |d: &kadanoffbaym::types::ContourGreen| -> &'static str {
+                for (i, h) in pp_ints.iter().enumerate() {
+                    if std::ptr::eq(h.delta, d) {
+                        return ["fu", "bu", "fd", "bd"][i];
+                    }
+                }
+                "B"
+            };
+            let mut total = vec![Complex::ZERO; 3];
+            let mut count = 0usize;
+            for sk in &sks {
+                if sk.lines.iter().filter(|l| is_b(l.2)).count() != 1 {
+                    continue;
+                }
+                count += 1;
+                let r = sk.chain(&atom.pp_g);
+                let vals: Vec<Complex> = taus_idx
+                    .iter()
+                    .map(|&j| {
+                        green_entry(
+                            &r,
+                            sk.p,
+                            "lmix",
+                            0,
+                            j as i64,
+                            ntau as i64,
+                            0.1,
+                            ATOM_BETA / ntau as f64,
+                            &integ,
+                        ) / relation
+                    })
+                    .collect();
+                for q in 0..3 {
+                    total[q] += vals[q];
+                }
+                if ntau == 96 {
+                    let shown: Vec<String> =
+                        vals.iter().map(|z| format!("{:+.5e}", z.re)).collect();
+                    eprintln!(
+                        "TMP [{name}] p={} gs={:?} lines=[{}]: {}",
+                        sk.p,
+                        sk.gs,
+                        sk.lines
+                            .iter()
+                            .map(|l| format!("{}>{}:{}", l.0, l.1, nm(l.2)))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        shown.join(" ")
+                    );
+                }
+            }
+            let shown: Vec<String> = total.iter().map(|z| format!("{:+.5e}", z.re)).collect();
+            let shown2: Vec<String> = class.iter().map(|z| format!("{:+.5e}", z.re)).collect();
+            let half: Vec<String> = class
+                .iter()
+                .map(|z| format!("{:+.5e}", 0.5 * z.re))
+                .collect();
+            eprintln!(
+                "TMP [{name}] ntau {ntau}: reference ({} loops) {} ; xca_dlr {} ; per channel {}",
+                count,
+                shown.join(" "),
+                shown2.join(" "),
+                half.join(" ")
+            );
+        }
+    }
 }

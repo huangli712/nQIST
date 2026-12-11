@@ -22,14 +22,29 @@
   所以三带门改成"在这个误差之内断言 + 断言 DLR 解是原生核的网格收敛极限"，另加一道 Xca 对
   原生核同在 ntau = 256 上的重型门。两带、三带的 OCA 级孪生门同理：参考是粗网格上的原生
   OCA，按实测偏差定绝对带（两带带自校准；三带的自校准太贵，用实测行核对带），见第 5、6 节。
-- 玻色线（Holstein）接到 2 阶：`set_boson_bath` 之后 `Solver::Xca` 的 1、2 阶与原生
+- 玻色线（Holstein）：`set_boson_bath` 之后 `Solver::Xca` 的 1、2 阶与原生
   NCA/OCA + Holstein 一致到网格离散误差（G 5.7e-9 / 6.2e-9，Σ 2.1e-9 / 2.4e-9），
   `tests/holstein_dimer` 的 5 个 Xca 测试对 ED 通过，XCA(2) + Holstein 的误差与原生
-  OCA + Holstein 相同（4.573e-3）。3 阶及以上的玻色图没有做，报错。
+  OCA + Holstein 相同（4.573e-3）。2026-12-10 起玻色线进入任意阶（此前引擎从 3 阶起拒绝
+  玻色浴），并修正了关联函数路径里含玻色线骨架的两处缺陷：跨越左右两半的玻色线，负极点
+  的核少了周期性因子 exp(omega beta)；配对符号应当只数费米线（与自能路径同一条规则）。
+  此前所有的门只看 1、2 阶的 G，而 G 在这两阶没有带玻色内部线的骨架，所以都碰不到它们。
+  两道门：`holstein_atom_density_correlator_is_constant`（默认层，约 2 秒：原子极限 `V = 0`
+  的 `<T n(tau) n(0)>` 必须与 tau 无关，`g = 0.05` 时网格上的起伏逐阶为
+  9.7e-5 → 6.1e-7 → 3.1e-9）与 `holstein_dimer_xca3_xca4_vs_ed`（重型门，约 11 秒：
+  二聚体上 G 的 3、4 阶对含声子 ED，最大偏差 3.832509e-4、8.070901e-5；连同 1、2 阶是
+  4.020649e-2 → 4.573012e-3 → 3.832509e-4 → 8.070901e-5）。实时路径的 3 阶及以上仍然
+  拒绝玻色浴。
 - 一般算符的单时间关联函数 ⟨T A(τ)B(0)⟩：算符用算符串给出（与 `LocalHamiltonian::Terms`
   同一种表示），缺省集合 S_z–S_z、S_+–S_−、n–n（多带加 n_a–n_b）；对 TRIQS/xca 的
   Hubbard 原子参考 1.3e-10 / 6.5e-10（1、2 阶），对 ED 的误差 9.08e-2 → 3.98e-2（与
-  `xca_dlr` 自己的数字相同）。
+  `xca_dlr` 自己的数字相同）。2026-12-11 更正：偶算符（`n`、`S_z`、`S_+`…）的关联函数，配对符号
+  只数内部费米线，外部那一对不算（上游把外部顶点标成玻色）；此前一律按奇算符（`c`、`c†`）的规则
+  把外部线也计入，带杂化线时 `<T n(τ)n(0)>` 在 τ≠0 处丢掉常数 ⟨n↑⟩⟨n↓⟩（Hubbard 二聚体上 n–n
+  对 ED 的偏差在 2、3 阶是 2.7e-1、2.6e-1，修正后 4.7e-2、5.9e-3，4 阶 3.8e-4）。V = 0 时两条
+  规则相同，G 是奇算符的关联函数，所以原有的门都没碰到它。门：`hubbard_dimer_correlators_vs_ed`
+  （默认层）、`holstein_dimer_correlators_vs_ed` 与 `density_coupled_dimer_xca1_to_xca4_vs_ed`
+  （重型门），见第 6 节。
 - 求解器之间的独立性（规则）：NCA/OCA 与 XCA 互不依赖，也不能互相等同。`nca.rs`/`oca.rs`
   是独立的原生实现，`xca_dlr` 不调用它们（反之亦然），各阶由 `xca_dlr` 自己的求值器独立
   求值。XCA(1)/XCA(2) 的结果与 NCA/OCA 一致到网格误差，这是对标结论，不表示它们就是
@@ -109,8 +124,9 @@ xca_normalization = "classic"  # 每次自洽迭代的归一化方案，见下
 然后 `solver.set_xca_settings(XcaSettings { ..XcaSettings::DEFAULT })`。任意厄米 `H_loc`
 经 `LocalHamiltonian::from_fock_matrix(hs, &matrix, nt)`（或 `from_terms`）进入。
 
-Holstein：与原生一样 `solver.set_boson_bath(Some(bath))`，之后 1、2 阶的 `pp_step(MATSUBARA)`
-与 `get_spgf_mat` 自动带上玻色线；3 阶及以上报错。玻色浴必须是单个 Einstein 模式。
+Holstein：与原生一样 `solver.set_boson_bath(Some(bath))`，之后任意阶的 `pp_step(MATSUBARA)`
+与 `get_spgf_mat` 自动带上玻色线；3、4 阶的验证是 `tests/holstein_dimer` 的
+`holstein_dimer_xca3_xca4_vs_ed`。玻色浴必须是单个 Einstein 模式。
 
 关联函数（`Solver::Xca`，上一次 Matsubara 步的解）：
 
@@ -125,6 +141,10 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 
 现成的有 `Operator::number`、`density`、`density_of`、`spin_z`、`spin_flip(down)`；示例
 `examples/xca_equilibrium_correlators.rs`。
+
+统计性质：一组关联函数里的算符必须同为奇（`c`、`c†`）或同为偶（`n`、`S_z`、`S_+`…），由块的
+粒子数变化判定（`Evaluator::correlator_is_fermionic`），混用报错。配对符号只数费米线：奇算符的
+关联函数把外部那一对算作一条费米线，偶算符的不算。
 
 两条要求：
 
@@ -304,9 +324,15 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 | `tests/xca_twoband_dimer` 三处 `|Ppsc − Xca| < 1e-7` | 改为 1e-6：含义变成原生核的网格离散误差（实测 3.5e-7 / 3.7e-7 / 4.1e-7，两条路线对 ED 的误差相同） |
 | `tests/multi_driver` 三个 Xca 孪生（ntau 24） | `w_max = NTAU/BETA`，通过 |
 | `tests/holstein_dimer` 五个 Xca 测试 | 玻色线接通后取消 `#[ignore]`，全部通过 |
+| `tests/holstein_dimer::holstein_atom_density_correlator_is_constant`（默认层，约 2 秒） | 原子极限 `V = 0`、`g = 0.05` 的 `<T n(tau) n(0)>`：网格上的起伏逐阶至少降 10 倍（实测 159 倍、196 倍），`tau = 0` 处对精确常数的偏差逐阶减小。这是玻色线的核与配对符号的门：只缺周期性因子时 2 阶的起伏是 1.47e-4（不降），只有符号错时是 5.0e-5（只降一半） |
+| `tests/holstein_dimer::holstein_dimer_xca3_xca4_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 11 秒） | 二聚体上 G 的 3、4 阶对含声子 ED：最大偏差 < 1.5e-3、3e-4（实测 3.832509e-4、8.070901e-5），4 阶比 3 阶至少好 2 倍（实测 4.7 倍）。两处缺陷都在时是 8.5e-4、7.5e-4，几乎不降 |
+| `tests/holstein_dimer::hubbard_dimer_correlators_vs_ed`（默认层，约 1 秒） | Hubbard 二聚体（无声子）的缺省关联函数对 ED，1–4 阶逐阶至少好 2 倍，4 阶 Sz–Sz < 5e-5、S₊S₋ < 1e-4、n–n < 1.5e-3（实测 1.1e-5、2.2e-5、3.8e-4）。这是偶算符关联函数配对符号的门：外部线被当成费米线时 n–n 在 2 阶是 2.7e-1（比 1 阶的 1.4e-1 还大） |
+| `tests/holstein_dimer::holstein_dimer_correlators_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 10 秒） | Holstein 二聚体（带声子）的缺省关联函数对含声子 ED，1–4 阶逐阶至少好 2 倍，4 阶 < 3e-5、6e-5、6e-3（实测 6.9e-6、1.4e-5、1.5e-3）。修正前 n–n 在 2 阶是 3.3e-1 |
+| `tests/holstein_dimer::density_coupled_atom_density_correlator_is_constant`（默认层，约 4 秒） | 声子耦合总密度的原子极限 `V = 0`、`g = 0.05`：`<T n(τ)n(0)>` 的起伏逐阶至少降 10 倍（实测 70 倍、64 倍：4.3e-3、6.1e-5、9.6e-7），`τ = 0` 处等于位移振子的闭式。与 `holstein_atom_density_correlator_is_constant` 对应，顶点换成 `n_up + n_dn` |
+| `tests/holstein_dimer::density_coupled_dimer_xca1_to_xca4_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 85 秒） | 上游“单个玻色子”教程的算例在 nQIST 里最接近的对应：自旋简并的能级，声子耦合总密度（β = 10、ε = 0.15、浴能级 0.1、V = 0.25、g = 0.5、ω₀ = 1、U = 0、20 个声子能级），对含声子 ED：G 的最大偏差逐阶下降、4 阶 < 5e-2（实测 7.5e-2 → 1.7e-2 → 1.5e-2 → 1.3e-2），三个关联函数同样逐阶下降。强耦合点，级数收敛慢，不是符号缺陷的探测器（修正前也通过） |
 | `ppsc_ref` 两个 Holstein Xca 门 | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数与轨迹只报告 |
 | `solver.rs` 的 `realtime_gf_closure_same_for_order2_and_order3` | `#[ignore]`：实时 ≥3 阶路线暂停 |
-| `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：3 阶的玻色图没有做 |
+| `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：夹具只有 8 个虚时点，早于 DLR 引擎（要求 `ntau >= beta xca_w_max`，这里至少 50 个）；忽略理由已于 2026-12-10 更正 |
 | `tests/ppsc_ref` 的 XCA 门（除 prb96 与三带） | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数、err 序列、前两次迭代的分量只报告 |
 | `tests/ppsc_ref::three_band_xca_matches_reference` | `Tol::REF_GRID.scaled(2000.0)`：对参考在 2e-3 内断言（绝对带；实测最大 1.16e-3），轨迹只报告；另断言 DLR 值是原生核的网格收敛极限——原生核从 ntau 64 加密到 128 后离 DLR 值至少近 20 倍且在 5e-6 内（实测 3.46e-5 → 1.03e-6）。把杂质自洽容差放宽到 1e-3 时该断言失败 |
 | `tests/ppsc_ref::two_band_xca_oca_matches_reference`（新重型门，`scripts/heavy_gates.sh`；参考在 ntau 64） | 自校准：原生 OCA 的平衡态 E_int 从 ntau 64 到 128 离 DLR 值至少近 16 倍且 128 上 ≤ 2e-5（实测 2.01e-4 → 6.5e-6）；全轨迹对参考在 5e-4 内断言（`Tol::REF_GRID.scaled(500.0)`，绝对带，实测最大 2.3e-4），轨迹只报告。按 DLR 容差断言时在 E_int 处失败；自校准拿 1 阶的 DLR 值时失败（release 21 分钟，有负载） |
@@ -328,8 +354,9 @@ sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 
 - 实时工作整体暂停（2026-12-01 决定：先把平衡态做好）。已知并搁置的一处依赖：
   `Solver::Xca` 的实时 1、2 阶默认调用原生 NCA/OCA 的实时核（`update_sigma` 的实时分支，
   开关全关时），待做实时时再处理。
-- 玻色线只到 2 阶（WP6）；3 阶及以上的玻色图、非 Einstein 的玻色浴、DLR 原生驱动
-  （`run_equilibrium_xca_native`）带玻色浴都没有做。
+- 玻色线的未做项：非 Einstein 的玻色浴、DLR 原生驱动（`run_equilibrium_xca_native`）
+  带玻色浴都没有做；偶算符关联函数里“费米线越过外部线并同时带玻色线”的符号没有单独
+  验证（规则取自上游）。3 阶及以上的玻色图自 2026-12-10 起已接通。
 - 关联函数（WP7）只有虚时轴上的；实时没有。
 - w_max 自检的阈值（1 阶 `1.2 w_max`、2 阶起 `0.95 w_max`、`100 xca_eps`）来自实测：1 阶的三个扫描模型、
   2 阶的一个模型（三带密度型 U = 3 在 Bethe 浴上，比值 0.75–1.125）、一条合成浴极点扫描；3 阶及以上、

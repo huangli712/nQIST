@@ -323,6 +323,52 @@ impl EdReference {
         }
         acc / self.zpart
     }
+
+    /// The weighted sum of operator strings `terms` (the terms of
+    /// [`crate::xca_bridge::Operator::from_terms`]) in the eigenbasis,
+    /// `V^dag O V`; every string acts on the fermion modes, like the
+    /// string of [`Self::expectation`].
+    fn operator_eig(&self, terms: &[(Complex, Vec<(usize, bool)>)]) -> DenseMat {
+        let mut om = DenseMat::zeros(self.dim);
+        for (coeff, ops) in terms {
+            for idx in 0..self.dim {
+                let (f, p) = self.lay.split(idx);
+                if let Some((tgt, s)) = apply_ops(ops, f as u64) {
+                    let at = self.lay.join(tgt as usize, p);
+                    om.set(at, idx, om.get(at, idx) + *coeff * s);
+                }
+            }
+        }
+        self.evecs.adjoint().mat_mul(&om).mat_mul(&self.evecs)
+    }
+
+    /// The imaginary-time correlator `<T O(tau) O'(0)>` of two weighted
+    /// sums of operator strings (the terms of
+    /// [`crate::xca_bridge::Operator::from_terms`]) on the points `taus`
+    /// in `[0, beta]` (Lehmann, `O(tau) = e^{H tau} O e^{-H tau}`). For
+    /// the annihilation and the creation operator of a mode it is
+    /// `-greens_tau`; at `tau = 0` it is the expectation of the product.
+    pub fn correlator_tau(
+        &self,
+        ops_tau: &[(Complex, Vec<(usize, bool)>)],
+        ops_0: &[(Complex, Vec<(usize, bool)>)],
+        taus: &[f64],
+    ) -> Vec<Complex> {
+        let (a, b) = (self.operator_eig(ops_tau), self.operator_eig(ops_0));
+        taus.iter()
+            .map(|&tau| {
+                let mut acc = Complex::ZERO;
+                for i in 0..self.dim {
+                    let wi = Complex::new(self.weights[i], 0.0);
+                    for j in 0..self.dim {
+                        let gap = -tau * (self.evals[j] - self.evals[i]);
+                        acc += wi * (a.get(i, j) * b.get(j, i)) * Complex::new(gap.exp(), 0.0);
+                    }
+                }
+                acc / Complex::new(self.zpart, 0.0)
+            })
+            .collect()
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1242,5 +1288,62 @@ mod tests {
         }
         println!("atomic ED spectral function: worst {worst:.3e}");
         assert!(worst < 1e-12, "atomic ED A(omega) mismatch: {worst:.3e}");
+    }
+
+    /// The density strings `n_up`, `n_dn` and the spin-flip strings
+    /// `S_+ = c^dag_up c_dn`, `S_- = c^dag_dn c_up` of the single band.
+    const N_UP: [(usize, bool); 2] = [(0, true), (0, false)];
+    const N_DN: [(usize, bool); 2] = [(1, true), (1, false)];
+    const S_PLUS: [(usize, bool); 2] = [(0, true), (1, false)];
+    const S_MINUS: [(usize, bool); 2] = [(1, true), (0, false)];
+
+    #[test]
+    fn correlator_tau_matches_greens_tau_and_the_expectations() {
+        // single-band dimer with the phonon coupled to the total density:
+        // the Lehmann correlator of c and c^dag is minus the Matsubara
+        // Green's function; at tau = 0 the correlator is the expectation
+        // of the product, also for the off-diagonal spin-flip strings; a
+        // diagonal operator obeys the KMS symmetry
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = singleband_ham(0.3, 2);
+        let phonon = PhononSpec {
+            nph: 6,
+            omega: 1.0,
+            couplings: vec![
+                PhononCoupling {
+                    ops: N_UP.to_vec(),
+                    lambda: vec![0.4; 2],
+                },
+                PhononCoupling {
+                    ops: N_DN.to_vec(),
+                    lambda: vec![0.4; 2],
+                },
+            ],
+        };
+        let ed = EdReference::build_with_phonon(&ham, &hs, &dimer_bath(), &[], BETA, Some(&phonon));
+        let taus: Vec<f64> = (0..=16).map(|i| BETA * i as f64 / 16.0).collect();
+        let mut worst = 0.0f64;
+        let one = Complex::ONE;
+        for mode in [0usize, 1] {
+            let (c, cdag) = ([(one, vec![(mode, false)])], [(one, vec![(mode, true)])]);
+            for (tau, got) in taus.iter().zip(&ed.correlator_tau(&c, &cdag, &taus)) {
+                worst = worst.max((got.re + ed.greens_tau(mode, *tau)).abs());
+            }
+        }
+        let n = [(one, N_UP.to_vec()), (one, N_DN.to_vec())];
+        let chi = ed.correlator_tau(&n, &n, &taus);
+        // <(n_up + n_dn)^2> = <n_up> + <n_dn> + 2 <n_up n_dn>
+        let want = ed.expectation(&N_UP)
+            + ed.expectation(&N_DN)
+            + Complex::new(2.0, 0.0) * ed.expectation(&DOCC);
+        worst = worst.max((chi[0] - want).abs());
+        for i in 0..taus.len() {
+            worst = worst.max((chi[i] - chi[taus.len() - 1 - i]).abs());
+        }
+        let flip = ed.correlator_tau(&[(one, S_PLUS.to_vec())], &[(one, S_MINUS.to_vec())], &taus);
+        // S_+ S_- = n_up (1 - n_dn)
+        worst = worst.max((flip[0] - (ed.expectation(&N_UP) - ed.expectation(&DOCC))).abs());
+        println!("ED Lehmann correlator: worst {worst:.3e}");
+        assert!(worst < 1e-13, "Lehmann correlator mismatch: {worst:.3e}");
     }
 }

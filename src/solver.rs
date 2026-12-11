@@ -142,19 +142,12 @@ impl XcaSettings {
 /// The propagators and the bath lines a chain of the orders >= 3 reads,
 /// for the report of `ImpuritySolver::chain_grid_report`: the sectors
 /// of the propagators and, per bath line, its channel (by its index in
-/// `pp_ints`) and whether the chain reads it running back.
+/// `pp_ints`; the two bosonic lines of the bath follow them, `d0` then
+/// `d0_cc`) and whether the chain reads it running back.
 type ChainFunctions = (
     std::collections::BTreeSet<usize>,
     std::collections::BTreeSet<(usize, bool)>,
 );
-
-/// The channel of `pp_ints` whose hybridization is `delta`.
-fn channel_of(pp_ints: &[Hybridization], delta: &kadanoffbaym::types::ContourGreen) -> usize {
-    pp_ints
-        .iter()
-        .position(|h| std::ptr::eq(h.delta, delta))
-        .expect("every skeleton line is a channel")
-}
 
 pub struct ImpuritySolver {
     /// Solver-family selection; the meaning of `order` depends on it.
@@ -241,10 +234,9 @@ pub struct ImpuritySolver {
     pub h_func: Vec<TimeFunction>,
     /// Optional static boson bath (Holstein/Hirsch vertex): it feeds
     /// the NCA and OCA diagrams of `Solver::Ppsc`, the XCA diagrams in
-    /// equilibrium up to the order 2 (the engine refuses the bath from
-    /// the order 3 on), and under `Solver::Xca` in real time the
-    /// two-time kernels of the orders 1 and 2 (the chain evaluator of
-    /// the orders >= 3 takes fermion lines only).
+    /// equilibrium at every order, and under `Solver::Xca` in real time
+    /// the two-time kernels of the orders 1 and 2 (the chain evaluator
+    /// of the orders >= 3 takes fermion lines only).
     pub boson: Option<crate::nca::BosonBath>,
     /// Density matrix per time step (`rho[tstp + 1][sector]`).
     pub rho: Vec<Vec<DenseMat>>,
@@ -505,7 +497,7 @@ impl ImpuritySolver {
             engine.maxiter = self.xca_maxiter;
             engine.hyb_tol = self.xca_compress.then_some(self.xca_hyb_tol);
             // the bosonic bath (Holstein) on the basis of the engine: the
-            // lines enter to the second order
+            // lines enter the diagrams of every order
             let boson = self
                 .boson
                 .as_ref()
@@ -560,8 +552,7 @@ impl ImpuritySolver {
     pub fn set_boson_bath(&mut self, bath: Option<crate::nca::BosonBath>) {
         // The real-time order gate lives in `update_sigma`
         // (`set_sigma_tstp_xca`: refused from the order 3 on); the
-        // equilibrium engine takes the boson lines up to the order 2
-        // (`Engine::solve` refuses the bath from the order 3 on).
+        // equilibrium engine takes the boson lines at every order.
         self.boson = bath.map(|mut b| {
             crate::boson::scale_boson_propagator(&mut b.d0, 0.5);
             crate::boson::scale_boson_propagator(&mut b.d0_cc, 0.5);
@@ -772,12 +763,6 @@ impl ImpuritySolver {
     /// the previous one by the new row of the bath, and the
     /// single-particle Green's functions of the step share them.
     fn set_sigma_tstp_xca(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
-        if self.order >= 3 {
-            assert!(
-                self.boson.is_none(),
-                "Solver::Xca: the real-time self-energy of orders >= 3 does not take a boson bath"
-            );
-        }
         // fresh timestep: zero the touched rows (the stock
         // set_sigma_tstp semantics; the evaluators accumulate only)
         for si in 0..self.hs.ns() {
@@ -887,17 +872,42 @@ impl ImpuritySolver {
     /// [`Self::chain_grid_report`]: the sectors of the propagators and
     /// the channels of the lines, read along the chain.
     fn sigma_chain_functions(&self, pp_ints: &[Hybridization]) -> ChainFunctions {
-        let sk = xca_rt::skeleton::lines(pp_ints, None);
+        let sk = xca_rt::skeleton::lines(pp_ints, self.boson.as_ref());
         let mut out: ChainFunctions = Default::default();
         for m in 3..=self.order {
             for d in &xca_rt::skeleton::sigma_m(&self.hs, &sk, m) {
                 out.0.extend(d.gs.iter().copied());
                 for (_, _, delta) in &d.lines {
-                    out.1.insert((channel_of(pp_ints, *delta), false));
+                    out.1.insert((self.chain_channel(pp_ints, *delta), false));
                 }
             }
         }
         out
+    }
+
+    /// The channel of the bath line `delta` for [`ChainFunctions`]: its
+    /// index in `pp_ints`, or, for a bosonic line of the bath, the one
+    /// behind those of `pp_ints` (`d0`, then `d0_cc`).
+    fn chain_channel(
+        &self,
+        pp_ints: &[Hybridization],
+        delta: &kadanoffbaym::types::ContourGreen,
+    ) -> usize {
+        if let Some(c) = pp_ints.iter().position(|h| std::ptr::eq(h.delta, delta)) {
+            return c;
+        }
+        let bath = self
+            .boson
+            .as_ref()
+            .expect("every skeleton line is a channel");
+        let c = if std::ptr::eq(&bath.d0, delta) {
+            0
+        } else if std::ptr::eq(&bath.d0_cc, delta) {
+            1
+        } else {
+            panic!("every skeleton line is a channel")
+        };
+        pp_ints.len() + c
     }
 
     /// [`Self::sigma_chain_functions`] of chains built already (the
@@ -921,7 +931,8 @@ impl ImpuritySolver {
                 out.0.insert(s);
             }
             for &(start, end, delta) in &sk.lines {
-                out.1.insert((channel_of(pp_ints, delta), start > end));
+                out.1
+                    .insert((self.chain_channel(pp_ints, delta), start > end));
             }
         }
         out
@@ -937,8 +948,9 @@ impl ImpuritySolver {
     /// solver the components are those the evaluator reads; on a finer
     /// grid they are those of the solution of the engine, which
     /// represents the propagators and the hybridization in its DLR
-    /// basis: the smallest grid is the first, one point beyond the grid
-    /// of the solver, on which every component is resolved.
+    /// basis and a bosonic line by its Einstein pole form: the smallest
+    /// grid is the first, one point beyond the grid of the solver, on
+    /// which every component is resolved.
     fn chain_grid_report(
         &self,
         pp_ints: &[Hybridization],
@@ -948,20 +960,38 @@ impl ImpuritySolver {
         let (beta, eps, ntau) = (self.beta, self.rt_twotime_tol, self.ntau);
         let engine = self.xca.as_ref().expect("Solver::Xca without its engine");
         let n = engine.model.fock.n;
+        // the bosonic lines of the bath behind the channels of `pp_ints`
+        let boson: [Option<&kadanoffbaym::types::ContourGreen>; 2] = self
+            .boson
+            .as_ref()
+            .map_or([None; 2], |b| [Some(&b.d0), Some(&b.d0_cc)]);
         // the channels of the lines with the entry of the hybridization
         // they fill (the flavour a line creates and the one it
-        // annihilates), whether they run backward, and whether the chain
-        // reads them running back
-        let channels: Vec<(usize, usize, bool, bool)> = deltas
+        // annihilates; none for a bosonic line), whether they run
+        // backward, whether the chain reads them running back, and the
+        // two-point function itself
+        let channels: Vec<(
+            usize,
+            Option<usize>,
+            bool,
+            bool,
+            &kadanoffbaym::types::ContourGreen,
+        )> = deltas
             .iter()
-            .map(|&(c, back)| {
-                let h = &pp_ints[c];
-                let (cre, ann) = if h.backward {
-                    (h.op_cre_fl, h.op_ann_fl - n)
-                } else {
-                    (h.op_cre_fl - n, h.op_ann_fl)
-                };
-                (c, cre * n + ann, h.backward, back)
+            .map(|&(c, back)| match pp_ints.get(c) {
+                Some(h) => {
+                    let (cre, ann) = if h.backward {
+                        (h.op_cre_fl, h.op_ann_fl - n)
+                    } else {
+                        (h.op_cre_fl - n, h.op_ann_fl)
+                    };
+                    (c, Some(cre * n + ann), h.backward, back, h.delta)
+                }
+                None => {
+                    let g = boson[c - pp_ints.len()]
+                        .expect("every channel is a hybridization or a bosonic line");
+                    (c, None, false, back, g)
+                }
             })
             .collect();
         // the Matsubara component of every propagator (element by
@@ -971,83 +1001,96 @@ impl ImpuritySolver {
         // On the grid of the solver they are those the evaluator reads;
         // on a finer grid `coefs` is the hybridization on the basis of
         // the engine ([`crate::xca_bridge::hybridization_on_basis`]).
-        let components =
-            |points: usize, coefs: &[Vec<Complex>]| -> Vec<(usize, bool, Vec<Complex>)> {
-                let mut out = Vec::new();
-                // the propagators: as stored on the grid of the solver, as
-                // the engine represents them on a finer one
-                let stored: Vec<Vec<Complex>> = if points == ntau {
-                    props
-                        .iter()
-                        .map(|&s| self.pp_g[s].mat.raw().to_vec())
+        let components = |points: usize,
+                          coefs: &[Vec<Complex>],
+                          einstein: &[(f64, f64, f64)]|
+         -> Vec<(usize, bool, Vec<Complex>)> {
+            let mut out = Vec::new();
+            // the propagators: as stored on the grid of the solver, as
+            // the engine represents them on a finer one
+            let stored: Vec<Vec<Complex>> = if points == ntau {
+                props
+                    .iter()
+                    .map(|&s| self.pp_g[s].mat.raw().to_vec())
+                    .collect()
+            } else {
+                let taus: Vec<f64> = (0..=points)
+                    .map(|m| beta * m as f64 / points as f64)
+                    .collect();
+                let g = crate::xca_bridge::evaluate(
+                    &engine.itops,
+                    &engine.model.fock,
+                    &engine.solution.ppgf,
+                    &taus,
+                );
+                props
+                    .iter()
+                    .map(|&s| {
+                        let b = engine
+                            .model
+                            .sector_of_block
+                            .iter()
+                            .position(|&t| t == s)
+                            .expect("every sector has a block");
+                        g[b].clone()
+                    })
+                    .collect()
+            };
+            for (raw, &s) in stored.iter().zip(props) {
+                let d = self.pp_g[s].size1;
+                for e in 0..d * d {
+                    out.push((s, false, (0..=points).map(|m| raw[m * d * d + e]).collect()));
+                }
+            }
+            for &(c, ab, backward, back, g) in &channels {
+                let series: Vec<Complex> = if points == ntau {
+                    g.mat.raw()[..=points].to_vec()
+                } else if let Some(ab) = ab {
+                    let value = |tau: f64| -> Complex {
+                        engine
+                            .itops
+                            .basis(tau)
+                            .iter()
+                            .zip(coefs)
+                            .map(|(&phi, c)| phi * c[ab])
+                            .sum()
+                    };
+                    (0..=points)
+                        .map(|m| {
+                            let t = beta * m as f64 / points as f64;
+                            if backward { -value(beta - t) } else { value(t) }
+                        })
                         .collect()
                 } else {
-                    let taus: Vec<f64> = (0..=points)
-                        .map(|m| beta * m as f64 / points as f64)
-                        .collect();
-                    let g = crate::xca_bridge::evaluate(
-                        &engine.itops,
-                        &engine.model.fock,
-                        &engine.solution.ppgf,
-                        &taus,
-                    );
-                    props
-                        .iter()
-                        .map(|&s| {
-                            let b = engine
-                                .model
-                                .sector_of_block
-                                .iter()
-                                .position(|&t| t == s)
-                                .expect("every sector has a block");
-                            g[b].clone()
+                    // a bosonic line: its Einstein pole form
+                    let &(omega, a, b) = &einstein[c - pp_ints.len()];
+                    (0..=points)
+                        .map(|m| {
+                            let t = beta * m as f64 / points as f64;
+                            Complex::new(a * (-omega * t).exp() + b * (omega * t).exp(), 0.0)
                         })
                         .collect()
                 };
-                for (raw, &s) in stored.iter().zip(props) {
-                    let d = self.pp_g[s].size1;
-                    for e in 0..d * d {
-                        out.push((s, false, (0..=points).map(|m| raw[m * d * d + e]).collect()));
-                    }
-                }
-                for &(c, ab, backward, back) in &channels {
-                    let h = &pp_ints[c];
-                    let series: Vec<Complex> = if points == ntau {
-                        h.delta.mat.raw()[..=points].to_vec()
-                    } else {
-                        let value = |tau: f64| -> Complex {
-                            engine
-                                .itops
-                                .basis(tau)
-                                .iter()
-                                .zip(coefs)
-                                .map(|(&phi, c)| phi * c[ab])
-                                .sum()
-                        };
-                        (0..=points)
-                            .map(|m| {
-                                let t = beta * m as f64 / points as f64;
-                                if backward { -value(beta - t) } else { value(t) }
-                            })
-                            .collect()
-                    };
-                    // a line the chain reads running back: the reference
-                    // reads the stored one with the opposite orientation
-                    let series = if back {
-                        let sign = h.delta.sign.as_i64() as f64;
-                        series.iter().rev().map(|z| sign * *z).collect()
-                    } else {
-                        series
-                    };
-                    out.push((c, true, series));
-                }
-                out
-            };
+                // a line the chain reads running back: the reference
+                // reads the stored one with the opposite orientation
+                let series = if back {
+                    let sign = g.sign.as_i64() as f64;
+                    series.iter().rev().map(|z| sign * *z).collect()
+                } else {
+                    series
+                };
+                out.push((c, true, series));
+            }
+            out
+        };
         // the components of the grid `points` does not resolve: the
         // propagators by sector and the lines by channel
-        let unresolved = |points: usize, coefs: &[Vec<Complex>]| -> ChainFunctions {
+        let unresolved = |points: usize,
+                          coefs: &[Vec<Complex>],
+                          einstein: &[(f64, f64, f64)]|
+         -> ChainFunctions {
             let mut out: ChainFunctions = Default::default();
-            for (k, is_line, c) in components(points, coefs) {
+            for (k, is_line, c) in components(points, coefs, einstein) {
                 if !xca_rt::chain::matsubara_resolved(&c, points, beta, eps) {
                     if is_line {
                         out.1.insert((k, false));
@@ -1058,7 +1101,7 @@ impl ImpuritySolver {
             }
             out
         };
-        let bad = unresolved(ntau, &[]);
+        let bad = unresolved(ntau, &[], &[]);
         let coarse = bad.0.len() + bad.1.len();
         if coarse == 0 {
             return None;
@@ -1073,11 +1116,28 @@ impl ImpuritySolver {
                 .unwrap_or_else(|e| panic!("Solver::Xca: {e}"))
                 .1
         };
+        // the bosonic lines by the Einstein pole form fitted on the grid
+        // of the solver, the form the engine represents them by
+        let einstein: Vec<(f64, f64, f64)> = if boson[0].is_none() {
+            Vec::new()
+        } else {
+            let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
+            boson
+                .iter()
+                .map(|g| {
+                    let reals: Vec<f64> = (0..=ntau)
+                        .map(|m| g.expect("the two bosonic lines").mat.block(m)[0].re)
+                        .collect();
+                    crate::xca_dlr::boson::BosonLine::fit_einstein(&taus, &reals, self.xca_w_max)
+                        .unwrap_or_else(|e| panic!("Solver::Xca: {e}"))
+                })
+                .collect()
+        };
         // the smallest grid that resolves every component: a grid that
         // does is found by doubling, then the first one is taken from
         // one point beyond the grid of the solver
         let mut bound = 2 * ntau;
-        while unresolved(bound, &coefs) != Default::default() {
+        while unresolved(bound, &coefs, &einstein) != Default::default() {
             assert!(
                 bound < 64 * ntau.max(64),
                 "Solver::Xca: no imaginary-time grid up to {} points resolves the Matsubara components of the orders >= 3 as the engine represents them (the largest level difference of the model or a bath pole lies beyond the DLR cutoff xca_w_max = {})",
@@ -1087,7 +1147,7 @@ impl ImpuritySolver {
             bound *= 2;
         }
         let least = (ntau + 1..bound)
-            .find(|&points| unresolved(points, &coefs) == Default::default())
+            .find(|&points| unresolved(points, &coefs, &einstein) == Default::default())
             .unwrap_or(bound);
         let (mut what, lines) = (
             Vec::new(),
@@ -1349,8 +1409,8 @@ impl ImpuritySolver {
     /// steps ([`LineCache`]), shared with the self-energy of the step;
     /// for `order >= 3` the loops of the crossing orders through the
     /// chain evaluator of `xca_rt::chain` on the same propagators
-    /// (blocks on the states of the sectors; bosonic lines exist to
-    /// the order 2).
+    /// (blocks on the states of the sectors), fermion and boson lines
+    /// alike.
     fn get_spgf_xca(
         &self,
         contour: &Contour,
@@ -1831,7 +1891,7 @@ mod tests {
     /// Structural only: the XCA boson-pair calibration is still open
     /// (see `xca_holstein_m2_anchor_matches_oca_boson`).
     #[test]
-    #[ignore = "the real-time XCA route of order 3 is paused; bosonic lines exist in the DLR engine to order 2 only"]
+    #[ignore = "the grid of 8 imaginary-time points predates the DLR engine, which needs ntau >= beta xca_w_max = 50 here"]
     fn equilibrium_xca_m3_holstein_gf_smoke() {
         use crate::nca::BosonBath;
         use kadanoffbaym::types::ContourGreen;

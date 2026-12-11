@@ -345,7 +345,7 @@ impl<'a> Solver<'a> {
     }
 
     /// Attach (or detach) the bosonic bath: its lines enter the
-    /// self-energy and the correlators up to the second order.
+    /// self-energy and the correlators at every order.
     pub fn set_boson_bath(&mut self, bath: Option<BosonBath>) -> Result<(), String> {
         self.boson = bath;
         let (poles, coeffs) = (self.hyb_poles.clone(), self.hyb_coeffs.clone());
