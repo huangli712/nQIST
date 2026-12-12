@@ -3055,6 +3055,66 @@ fn green_k_reproduces_green1_and_green2() {
     }
 }
 
+/// `green_k` at the order 2 is `green2` with a bosonic line as well,
+/// skeleton by skeleton: the prefactor of the kernel,
+/// `prefactor * rt_flip`, is the prefactor `i^2 stat xi_sd` of the
+/// loop. The phonon sits on the constant vertex here, nonzero in the
+/// empty sector too, so that a bosonic loop of the order 2 closes in
+/// the even sector as well as in the odd ones (on the density or on
+/// the doublon it closes in the odd sectors alone, where the two rules
+/// of a bosonic line coincide). With the rule that the native OCA
+/// enumeration has for a bosonic line (`prefactor = +1`,
+/// `rt_flip = 1`) the loops closing in an even sector came out with
+/// the other sign; the exact evolution decided the rule
+/// (`tests/holstein_dimer::two_band_atom_realtime_xca2_density_phonon_vs_ed`).
+#[test]
+fn green_k_reproduces_green2_with_a_bosonic_line() {
+    let fx = setup_at_tau(0.1, 6, 16);
+    let verts = verts_up(&fx.hs, 1);
+    let pp_ints = fx.pp_ints();
+    let mut bath = atom_phonon_bath(16, &fx.hs, PhononVertex::Density);
+    // the constant vertex: one state per sector of the single-band case
+    bath.blocks = (0..fx.hs.ns())
+        .map(|s| {
+            (
+                s,
+                kadanoffbaym::linalg::DenseMat::from_slice(1, 1, &[Complex::ONE]),
+            )
+        })
+        .collect();
+    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
+    let two = super::skeleton::green2(&fx.hs, &verts, &lines);
+    let k2 = super::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
+    assert_eq!(two.len(), k2.len(), "the same skeletons");
+    let mut bosonic = 0usize;
+    let mut even = 0usize;
+    for d in &two {
+        let r = k2
+            .iter()
+            .find(|r| same_green_chain(r, d))
+            .expect("the order-2 chain");
+        assert_eq!(
+            r.prefactor,
+            Complex::new(d.prefactor * d.rt_flip, 0.0),
+            "order-2 prefactor"
+        );
+        let line = lines
+            .iter()
+            .find(|l| std::ptr::eq(l.delta, d.lam))
+            .expect("the line of the skeleton");
+        if !line.fermion {
+            bosonic += 1;
+            if fx.hs.sectors[d.sd].sig.as_i64() > 0 {
+                even += 1;
+            }
+        }
+    }
+    assert!(
+        bosonic > 0 && even > 0,
+        "bosonic loops {bosonic}, of them closing in an even sector {even}"
+    );
+}
+
 /// The Green's function step of the reference recursion: the loop of
 /// every skeleton of `green_k` of the orders `1..=k`, accumulated per
 /// vertex on fresh steps at `tstp = n` on the Matsubara grid `ntau`.

@@ -749,7 +749,8 @@ fn check_threeband_dimer_realtime(
 }
 
 /// The three-band real-time dimer gates for a solver selection: both
-/// legs and budgets are those described above.
+/// legs and budgets are those described above. Returns the error of
+/// the quench leg against the exact evolution.
 #[allow(clippy::too_many_arguments)]
 fn check_threeband_dimer_realtime_sel(
     sel: Solver,
@@ -759,7 +760,7 @@ fn check_threeband_dimer_realtime_sel(
     with_stationarity: bool,
     kanamori: bool,
     quench: RtQuench,
-) {
+) -> f64 {
     check_threeband_dimer_realtime_full(
         sel,
         order,
@@ -769,7 +770,7 @@ fn check_threeband_dimer_realtime_sel(
         kanamori,
         quench,
         false,
-    );
+    )
 }
 
 /// [`check_threeband_dimer_realtime_sel`], plus the optional V/2
@@ -784,7 +785,7 @@ fn check_threeband_dimer_realtime_full(
     kanamori: bool,
     quench: RtQuench,
     with_scaling: bool,
-) {
+) -> f64 {
     use std::time::Instant;
 
     use nqist::ed::{EdEvolution, hamiltonian_at};
@@ -1089,10 +1090,12 @@ fn check_threeband_dimer_realtime_full(
             ]
         };
         let mut w = 0.0f64;
-        for mode in [0usize, 1, 2] {
-            let points_mode = points.clone();
-            for (n, j) in points_mode {
-                let gf = solver.get_spgf(&verts, n as i64, &q_ints);
+        // One call of get_spgf per comparison point: the three orbitals
+        // come out of the same call, and the solver keeps nothing of the
+        // loops of the order 3 between calls (minutes per call here).
+        for (n, j) in points.clone() {
+            let gf = solver.get_spgf(&verts, n as i64, &q_ints);
+            for mode in [0usize, 1, 2] {
                 let g_ret = gf[mode].ret.raw_block_at(n as i64, j as i64)[0];
                 let g_les = gf[mode].less.raw_block_at(j as i64, n as i64)[0];
                 for (tag, a, b) in [
@@ -1123,11 +1126,15 @@ fn check_threeband_dimer_realtime_full(
     // Order 2 (OCA with its one-line vertex diagrams of G and the
     // statistics-sign fix) measures 1.575e-3 on the density dimer and
     // 1.190e-3 on the full-Kanamori dimer (6.627e-2 before the fix,
-    // i.e. no better than NCA).
+    // i.e. no better than NCA). Order 3 (the chain evaluator) measures
+    // 1.455e-5 on the density dimer at (6, 64), against 3.529e-4 for
+    // the order 2 on the same grid.
     let budget = if order == 1 {
         if kanamori { 1.0e-1 } else { 8.0e-2 }
-    } else {
+    } else if order == 2 {
         5.0e-3
+    } else {
+        1.0e-4
     };
     assert!(
         w < budget,
@@ -1150,6 +1157,7 @@ fn check_threeband_dimer_realtime_full(
             "OCA quench error must scale as V^4 (ratio ~1/16): V {w:.3e}, V/2 {w_half:.3e}"
         );
     }
+    w
 }
 
 /// Tier 2 gate: three-band real-time NCA with the full dimer. Two
@@ -1202,6 +1210,30 @@ fn threeband_dimer_realtime_oca_vs_ed() {
 #[ignore = "heavy: three-band XCA(2) real-time dimer (~1 h); run manually"]
 fn threeband_dimer_realtime_xca_oca_vs_ed() {
     check_threeband_dimer_realtime_sel(Solver::Xca, 2, 24, 64, true, false, RtQuench::J);
+}
+
+/// Solver-selection parity: XCA order 3 in real time through the chain
+/// evaluator on the three-band density dimer, against the exact unitary
+/// evolution, next to the order 2 on the same grid. The grid is the
+/// smallest the chain evaluator accepts for this model, `(nt, ntau) =
+/// (6, 64)`; the stationarity legs are left out (the orders 1 and 2
+/// keep their gates above). Measured: `max |G - G_ed|` 1.455e-5 at the
+/// order 3 against 3.529e-4 at the order 2, 24 times better. About
+/// 2 h 50 min in release: 11 min for the order 2, then 31 min of
+/// equilibrium, 101 min of propagation and 29 min for the four
+/// comparisons of the order 3. Ignored by default,
+/// `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "heavy: three-band XCA(3) real-time dimer (about 2 h 50 min in release); run via scripts/heavy_gates.sh"]
+fn threeband_dimer_realtime_xca3_vs_ed() {
+    let w2 = check_threeband_dimer_realtime_sel(Solver::Xca, 2, 6, 64, false, false, RtQuench::J);
+    let w3 = check_threeband_dimer_realtime_sel(Solver::Xca, 3, 6, 64, false, false, RtQuench::J);
+    println!("realtime J-quench, orders 2 and 3 [three-band]: worst |G - G_ed| {w2:.3e}, {w3:.3e}");
+    // the order 3 beats the order 2 on the same grid
+    assert!(
+        w3 < w2 / 10.0,
+        "order 3 {w3:.3e} does not beat the order 2 {w2:.3e} by a factor of 10"
+    );
 }
 
 /// Full rotationally-invariant three-band Kanamori (Bz = 0.2) in real

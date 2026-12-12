@@ -11,6 +11,7 @@ gates=(
     "holstein_dimer|holstein_dimer_correlators_vs_ed|10 s (the default correlators with the phonon, Xca(1..4) vs ED)"
     "holstein_dimer|density_coupled_dimer_xca1_to_xca4_vs_ed|90 s (the phonon coupled to the density, Xca(1..4) vs ED)"
     "holstein_dimer|holstein_dimer_realtime_xca3_vs_ed|25 min (Xca(3) in real time with the phonon, the chain evaluator, vs ED)"
+    "holstein_dimer|two_band_atom_realtime_xca2_density_phonon_vs_ed|4 min (Xca(2) in real time with the phonon on the total density of a two-band atom, the two-time kernel next to the chain evaluator and to ED)",
     "threeband_dimer|threeband_dimer_realtime_oca_vs_ed|90 min"
     "threeband_dimer|threeband_kanamori_realtime_bz_quench_oca_vs_ed|35 min"
     "threeband_dimer|threeband_kanamori_realtime_delta_quench_oca_vs_ed|35 min"
@@ -20,6 +21,7 @@ gates=(
     "threeband_dimer|threeband_kanamori_realtime_xca_oca_vs_ed|80 min (twin)"
     "threeband_dimer|threeband_dimer_xca_series_vs_ed|25-32 min (Xca(1..3) in equilibrium vs ED)"
     "threeband_dimer|threeband_kanamori_bz_xca_series_vs_ed|30-32 min (Xca(1..3) in equilibrium vs ED)"
+    "threeband_dimer|threeband_dimer_realtime_xca3_vs_ed|170 min (Xca(2) and Xca(3) in real time, the chain evaluator, vs ED)",
     "ppsc_ref|oca_realtime_matches_reference|30-60 min"
     "ppsc_ref|xca_oca_realtime_matches_reference|30-60 min (twin)"
     "ppsc_ref|two_band_oca_matches_reference|13 min"

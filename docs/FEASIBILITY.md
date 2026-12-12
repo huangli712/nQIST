@@ -2736,6 +2736,10 @@ the repository
   and was wiped by the reboot of 2026-12-11 20:24; the probe files are
   gone and have to be rewritten. The numbers above stand.
 
+  Update 2026-12-12 (later the same day): the user approved the fix;
+  `green2` follows the rule of the loops of every order now, see the
+  subsection on the fix in the session of 2026-12-11 -> 12-12.
+
 ### Not verified
 
 - The classes with bosonic lines at the order 4 (chain evaluator
@@ -2926,6 +2930,10 @@ route at the real-time order 2; the gates miss it because every
 real-time test with a boson bath is single-band Holstein on the
 doublon. `green2` was not changed: that is the user's decision.
 
+  Update 2026-12-12 (later the same day): the user approved the fix of
+  `green2`; it is described in the subsection "The order-2 two-time
+  kernel with bosonic lines: the fix" below.
+
 ### The optional cutoff of the equilibrium engine (#4b)
 
 The equilibrium half of the fourth suggestion of 2026-12-11 ("move the
@@ -3052,19 +3060,167 @@ The reference of these gates is the exact diagonalization, not
 TRIQS/xca: the repository holds no three-band Kanamori reference of
 TRIQS/xca.
 
+### The real-time three-band dimer at the order 3 (#7b)
+
+The real-time half of the seventh suggestion: is a smoke gate of the
+real-time three-band XCA at the order 3 within reach? It was measured
+once, in a copy of the working tree outside the repository, with the
+quench leg of the existing twin only (the density-density dimer, the J
+quench, a small real-time grid `(nt_rt, ntau) = (6, 64)`, no
+stationarity legs): `check_threeband_dimer_realtime_sel(Solver::Xca, 3,
+6, 64, false, false, RtQuench::J)`. It runs and passes. The largest
+deviation from the exact evolution is 1.455e-5 over the three orbitals,
+the retarded and the lesser component and the four comparison points
+`(5,0)`, `(6,0)`, `(6,3)`, `(6,5)`, against the budget of 5e-3 of the
+twin. The orders 1 and 2 of the same twin measured 6.552e-2 and
+1.575e-3 on the grids `(24, 128)` and `(24, 64)`: other grids and other
+comparison points, so no ratio is formed with them.
+
+The cost answers the question. One run took 12956 s (3 h 36 min),
+release, with a load average between two and eleven from other work on
+the machine:
+
+- equilibrium: 1636 s (27 min; two Matsubara steps of the order 3);
+- the real-time propagation: 6092 s (102 min) for seven steps, about
+  870 s each;
+- the comparison with the exact evolution: about 87 min.
+
+The comparison is slow for two reasons that are in the code.
+`get_spgf_xca` (`src/solver.rs`) keeps nothing of the loops between
+calls: every call enumerates the skeletons of the loops of the
+Green's function anew, with a fresh weight cache, and evaluates them
+through the chain evaluator again. And the twin calls it inside its
+loop over the three orbitals (`tests/threeband_dimer/main.rs`): twelve
+calls for four points, eight of them repeating a point; the phase as a
+whole took the 87 min above, about 7 min per call. One reading trap:
+the line `done in` of the twin counts from the start of the equilibrium
+loop; the propagation alone is that time less the equilibrium.
+
+So one leg on a small grid costs three and a half hours. The
+stationarity legs and the grid of the gates of the orders 1 and 2,
+`(24, 64)`, would be several times that (an estimate: 25 steps instead
+of seven; not run). No gate was added. Whether a gate of this length
+belongs in the heavy tier, and whether the twin should call `get_spgf`
+once per comparison point (four calls instead of twelve), is left to
+the user. The log is `target/reg-r5b/snapshot/7b_snapshot_run.out`.
+
+  Update 2026-12-12 (later the same day): the user decided to add the
+  gate and to call `get_spgf` once per comparison point. Both are in.
+  The twin returns the error of the quench leg and has a budget of 1e-4
+  for the order 3. The gate `threeband_dimer_realtime_xca3_vs_ed`
+  (`tests/threeband_dimer`) runs the order 2 and then the order 3 on the
+  same small grid, with the stationarity legs left out, and asks for the
+  order 3 to beat the order 2 by a factor of 10: measured 3.529e-4 and
+  1.455e-5, a factor of 24. Heavy, ignored, registered in
+  `scripts/heavy_gates.list`; 10299.90 s (2 h 52 min) in release: 11 min
+  for the order 2, then 31 min of equilibrium, 101 min of propagation
+  and 29 min for the four comparisons of the order 3 (four calls of
+  `get_spgf` instead of twelve: 29 min instead of 87). The span on the
+  wall clock was longer by about 99 min because the machine suspended in
+  between: the time a process measures does not include a suspend,
+  `CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC` does. The log is
+  `target/reg-r5b/logs/r7b/xca3_rt_gate.txt`.
+
+### The order-2 two-time kernel with bosonic lines: the fix (`green2`)
+
+The user approved the fix on 2026-12-12. The order-2 two-time kernel of
+the Green's function in real time is the production route of `get_spgf`
+at the order 2. The native OCA route was left alone, see below.
+
+- What was wrong (`src/xca_rt/skeleton.rs`, `green2`): the kernel reads
+  the product `prefactor * rt_flip` per skeleton, and for a bosonic line
+  it was `+1`, independent of the sector the loop closes in. The rule
+  that the exact evolution supports is the prefactor `i^2 stat xi_sd` of
+  the loops of every order, so a bosonic line has to carry `-xi_sd`: a
+  bosonic loop closing in an even sector came out with the other sign,
+  one closing in an odd sector was right (there the two rules agree).
+
+- The fix: `prefactor = -1` (`i^2`) for a line of either statistics;
+  `gd_sign = -1` for a backward fermionic line and `+1` otherwise (the
+  pairing sign alone, kept for the tests); `rt_flip = gd_sign * xi_sd`
+  for a fermionic and for a bosonic line. The product for a fermionic
+  line is unchanged. The documentation of the three fields states the
+  rule and the old one.
+
+- The gate: `two_band_atom_realtime_xca2_density_phonon_vs_ed` in
+  `tests/holstein_dimer` (heavy, ignored, registered in
+  `scripts/heavy_gates.list`; about 4 min in release). The two-band atom
+  of the verdict above (U = 2, mu = -U/2, beta 5; phonon omega 0.7 with
+  12 levels on the total density; h = 0.025, `(nt, ntau) = (24, 128)`; g
+  0.15 and 0.30), the same order-2 solver through `get_spgf` (the
+  two-time kernel) and through `get_correlator_tstp` with the odd pair
+  `(c, c^dag)` (the chain evaluator), next to the order 1 and to the
+  exact evolution. Budgets: the two routes of the order 2 within 1e-7 of
+  each other (measured 5.6e-10 and 3.8e-10), and the order 2 closer to
+  the exact evolution than half the order 1 (measured 8.044e-2 ->
+  1.055e-2 at g 0.15 and 3.109e-1 -> 1.267e-1 at g 0.30; the margin of
+  that budget is 1.23 at g 0.30 only). The gate run before the fix
+  failed on its first budget: the kernel 1.457e-1 from the exact
+  evolution at g 0.15, worse than the order 1, and 1.357e-1 away from
+  the chain evaluator.
+
+- The unit gate: `green_k_reproduces_green2_with_a_bosonic_line`
+  (`src/xca_rt/tests.rs`). `green_k(., 2)` reproduces `green2` skeleton
+  by skeleton, the prefactor of the kernel included, and a bosonic loop
+  of the order 2 closes in an even sector. The phonon has to sit on a
+  constant vertex for that: with the density vertex the two bosonic
+  loops of the fixture close in odd sectors only (a first version of the
+  gate asserted an even one and failed on that count). The old rule put
+  back temporarily, the gate fails with `-1` against `+1`.
+
+- `green_skeletons_match_the_nca_and_oca_enumerations`: the fermionic
+  lines still match the descriptors of the native OCA enumeration item
+  by item. For a bosonic line the two disagree now by design; the test
+  asserts the relation instead (native `prefactor = +1`,
+  `gd_sign = xi_sd`, `rt_flip = 1`; here `-1`, `+1`, `xi_sd`).
+
+- Regression against the final-byte logs of #4b, the bytes before this
+  fix apart from the loop swap of `get_spgf` in the three-band twins
+  (queue `target/reg-r5b/reg_g2.sh`, logs `target/reg-r5b/logs/g2reg/`):
+  the library has 296 -> 297 tests, 271 print the same, 25 differ in
+  timing only, the one added is the unit gate. `holstein_dimer`,
+  `singleband_dimer`, `xca_twoband_dimer`, `spectral_dimer`,
+  `xca_dimer`, `multi_driver`, `ipt_quench` and `xca_dmft` are unchanged
+  (the real-time Holstein twins of the orders 1 and 2 included;
+  `holstein_dimer` has one more ignored test). `threeband_dimer` differs
+  on its 8 real-time twins in the order and the number of the
+  intermediate "worst so far" lines only, as verified for the loop swap.
+
+- `ppsc_ref`: 37 tests: 35 print the same, 0 differ in timing only, and
+  2 only in which of the equal worst values is reported
+  (`oca_realtime_tiny_fine_matches_reference`,
+  `oca_realtime_tiny_matches_reference`; the known run-to-run variation
+  of `ppsc_ref`, reproduced with this binary by 4 direct runs of each,
+  `target/reg-r5b/logs/g2reg/ties/`).
+
+- Not touched: the native OCA route (`Solver::Ppsc`, `src/oca.rs`) keeps
+  the old rule in its real-time order-2 descriptors of the Green's
+  function (`prefactor * rt_flip = +1` for a bosonic line). By code it
+  would give the same wrong values on the same configurations, but it
+  was not run on one. Its line-by-line parity with the C++ PPSC was done
+  on the single-band doublon case, which cannot tell the two rules
+  apart; whether the C++ code has the rule was not looked at. The user
+  shelved the question on 2026-12-12.
+
 ### Not verified
 
 - The order 4: no gate of the correlators. Multi-band models: no gate of
   the real-time correlators.
 - With a boson bath the real-time correlators are verified against the
   reference recursion and, on the Matsubara axis at the step 0, against
-  the equilibrium engine; there is no real-time twin against the phonon
-  ED.
+  the equilibrium engine. Against the phonon ED in real time there is
+  the odd pair `(c, c^dag)` on the two-band atom only (the gate of the
+  `green2` fix); no even pair.
 - A two-band real-time model with a fermionic bath and a phonon: not
   tested (the verdict above is the two-band atom).
-- The correlator steps do not use the order-2 two-time kernel. With a
-  boson bath an odd pair through `get_correlator_tstp` and the
-  Green's function through `get_spgf` therefore differ at the order 2 on
-  the loops above until `green2` is decided (the single-band dimer with
-  the phonon on the total density: equal to 1e-10).
+- The native OCA route (`Solver::Ppsc`, `src/oca.rs`) keeps the old rule
+  for a bosonic line in its real-time order-2 descriptors of the Green's
+  function: it was not run on a configuration that reaches it, the
+  places that read `gd_sign` directly were not analysed, and whether the
+  C++ PPSC has the rule was not looked at (shelved by the user on
+  2026-12-12).
+- The numbers of the `green2` gate before the fix were taken at g 0.15
+  only, where the gate stops; those at g 0.30 (5.420e-1 from the exact
+  evolution, 4.466e-1 away from the chain evaluator) are from the
+  earlier probe.
 

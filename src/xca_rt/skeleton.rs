@@ -401,22 +401,33 @@ pub(crate) struct Green2<'a> {
     pub op3: DenseMat,
     pub op4: DenseMat,
     pub lam: &'a ContourGreen,
-    /// `-1` for a fermionic line, `+1` for a bosonic one.
+    /// `-1`, the factor `i^2` of the order, for a fermionic and for a
+    /// bosonic line alike.
     pub prefactor: f64,
-    /// Statistics sign of the reflected last-sector propagator. For a
-    /// fermion line it is the channel direction (+1 forward, -1
-    /// backward): the two orderings of a line straddling the vertex
-    /// carry the bath factors `Delta(beta - tau)` and `-Delta(tau)`,
-    /// which enter with the same physical sign, so the flip follows
-    /// the channel and not the particle-number parity of `sd`. Boson
-    /// lines keep the sector sign. The field exists for the tests
-    /// only (the cross-check against the reference descriptor); the
-    /// kernels read the derived [`Self::rt_flip`].
+    /// Pairing sign of the line, for the tests only (the cross-check
+    /// against the reference descriptor; the kernels read the derived
+    /// [`Self::rt_flip`]). For a fermion line it is the channel
+    /// direction (+1 forward, -1 backward): the two orderings of a line
+    /// straddling the vertex carry the bath factors
+    /// `Delta(beta - tau)` and `-Delta(tau)`, which enter with the same
+    /// physical sign, so the flip follows the channel and not the
+    /// particle-number parity of `sd`. A boson line has no pairing
+    /// sign: `+1`. (The reference descriptor of the native OCA
+    /// enumeration keeps the sector sign `xi_sd` of a boson line here
+    /// and `1` in its `rt_flip`; the exact evolution decided against
+    /// that rule, see [`Self::rt_flip`].)
     #[cfg(test)]
     pub gd_sign: f64,
     /// Real-time statistics factor of the skeleton: the real-time
-    /// component formulas follow the sector-parity sign, so the
-    /// `t = 0` contact needs `gd_sign * sig_sd` per fermionic skeleton.
+    /// component formulas follow the sector-parity sign, so every
+    /// skeleton carries `gd_sign * sig_sd`, the line fermionic or
+    /// bosonic. With the prefactor that is `i^2 stat xi_sd`, the
+    /// prefactor of the loops of every order ([`green_k`]): a bosonic
+    /// loop closing in an even sector is not the negative of its
+    /// odd-sector twin. Until 2026-12-12 a bosonic line had `1` here
+    /// and the prefactor `+1`, the rule of the native OCA enumeration;
+    /// the exact evolution decided the rule on the two-band atom with
+    /// the phonon on the total density (`tests/holstein_dimer`).
     pub rt_flip: f64,
 }
 
@@ -447,14 +458,18 @@ pub(crate) fn green2<'a>(
                     continue;
                 }
                 let sig_sd = hs.sectors[sd].sig.as_i64() as f64;
-                let prefactor = if hyb.fermion { -1.0 } else { 1.0 };
-                let gd_sign = if hyb.fermion {
-                    if hyb.backward { -1.0 } else { 1.0 }
+                // i^2 for every line; the pairing sign is that of a
+                // backward fermionic line and of no bosonic line, and
+                // the statistics sign of the closing sector comes on
+                // top for a line of either statistics (the pairing
+                // sign alone is kept for the cross-check against the
+                // reference descriptor)
+                let prefactor = -1.0;
+                let gd_sign = if hyb.fermion && hyb.backward {
+                    -1.0
                 } else {
-                    sig_sd
+                    1.0
                 };
-                // the statistics sign itself is kept for the
-                // cross-check against the reference descriptor only
                 let skel = Green2 {
                     vertex: vi,
                     sa,
@@ -469,7 +484,7 @@ pub(crate) fn green2<'a>(
                     prefactor,
                     #[cfg(test)]
                     gd_sign,
-                    rt_flip: if hyb.fermion { gd_sign * sig_sd } else { 1.0 },
+                    rt_flip: gd_sign * sig_sd,
                 };
                 out.push(skel);
             }
@@ -1136,6 +1151,10 @@ mod tests {
                 let mine: Vec<_> = green2(&hs, &verts, &lines)
                     .into_iter()
                     .map(|g| {
+                        let line = lines
+                            .iter()
+                            .find(|l| std::ptr::eq(l.delta, g.lam))
+                            .expect("the line of the skeleton");
                         (
                             g.vertex,
                             g.sa,
@@ -1150,6 +1169,7 @@ mod tests {
                             g.prefactor,
                             g.gd_sign,
                             g.rt_flip,
+                            line.fermion,
                         )
                     })
                     .collect();
@@ -1186,7 +1206,17 @@ mod tests {
                             && same_block(&a.8, &b.8)
                             && same_block(&a.9, &b.9)
                     );
-                    assert_eq!((a.10, a.11, a.12), (b.10, b.11, b.12));
+                    if a.13 {
+                        assert_eq!((a.10, a.11, a.12), (b.10, b.11, b.12));
+                    } else {
+                        // a bosonic line: the reference descriptor keeps the
+                        // sector sign in `gd_sign` and `1` in `rt_flip`; here
+                        // the sign of the closing sector rides on `rt_flip`
+                        // for a line of either statistics (the exact
+                        // evolution decided so, see `Green2::rt_flip`)
+                        assert_eq!((b.10, b.12), (1.0, 1.0), "the native bosonic descriptor");
+                        assert_eq!((a.10, a.11, a.12), (-1.0, 1.0, b.11));
+                    }
                 }
             }
         }

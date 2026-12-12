@@ -40,6 +40,9 @@
   `chain_loops_with_phonons_match_the_reference`，以及对含声子 ED 的实时孪生
   `holstein_dimer_realtime_xca3_vs_ed`（重型门，约 25 分钟；淬火误差 1.588e-3，1、2 阶是
   4.380e-2、8.651e-3）。详见 `docs/REALTIME_XCA_BATH.md` 第 13 节。
+  2026-12-12 补：实时 2 阶两时核对玻色 G 闭环的符号规则已修正（在偶数扇区闭合的闭环此前
+  反号，由含声子 ED 判定），门是 `two_band_atom_realtime_xca2_density_phonon_vs_ed`
+  （重型门，约 4 分钟），见第 6 节与 `docs/REALTIME_XCA_BATH.md` 13.4 节的更新。
 - 一般算符的单时间关联函数 ⟨T A(τ)B(0)⟩：算符用算符串给出（与 `LocalHamiltonian::Terms`
   同一种表示），缺省集合 S_z–S_z、S_+–S_−、n–n（多带加 n_a–n_b）；对 TRIQS/xca 的
   Hubbard 原子参考 1.3e-10 / 6.5e-10（1、2 阶），对 ED 的误差 9.08e-2 → 3.98e-2（与
@@ -362,10 +365,12 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 | `tests/holstein_dimer::holstein_dimer_correlators_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 10 秒） | Holstein 二聚体（带声子）的缺省关联函数对含声子 ED，1–4 阶逐阶至少好 2 倍，4 阶 < 3e-5、6e-5、6e-3（实测 6.9e-6、1.4e-5、1.5e-3）。修正前 n–n 在 2 阶是 3.3e-1 |
 | `tests/holstein_dimer::density_coupled_atom_density_correlator_is_constant`（默认层，约 4 秒） | 声子耦合总密度的原子极限 `V = 0`、`g = 0.05`：`<T n(τ)n(0)>` 的起伏逐阶至少降 10 倍（实测 70 倍、64 倍：4.3e-3、6.1e-5、9.6e-7），`τ = 0` 处等于位移振子的闭式。与 `holstein_atom_density_correlator_is_constant` 对应，顶点换成 `n_up + n_dn` |
 | `tests/holstein_dimer::density_coupled_dimer_xca1_to_xca4_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 85 秒） | 上游“单个玻色子”教程的算例在 nQIST 里最接近的对应：自旋简并的能级，声子耦合总密度（β = 10、ε = 0.15、浴能级 0.1、V = 0.25、g = 0.5、ω₀ = 1、U = 0、20 个声子能级），对含声子 ED：G 的最大偏差逐阶下降、4 阶 < 5e-2（实测 7.5e-2 → 1.7e-2 → 1.5e-2 → 1.3e-2），三个关联函数同样逐阶下降。强耦合点，级数收敛慢，不是符号缺陷的探测器（修正前也通过） |
+| `tests/holstein_dimer::two_band_atom_realtime_xca2_density_phonon_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 4 分钟） | 两带原子（U = 2、μ = −U/2、J = δ = Bz = 0，β = 5；声子耦合总密度，ω = 0.7、12 个声子能级；h = 0.025、(nt, ntau) = (24, 128)；g = 0.15 与 0.30），实时 2 阶。同一个 2 阶求解器的两条生产路线（`get_spgf` 的两时核、`get_correlator_tstp` 取 (c, c†) 的链式求值器）之差 < 1e-7（实测 5.6e-10、3.8e-10）；2 阶对含声子 ED 的最大偏差不到 1 阶的一半（8.044e-2 → 1.055e-2、3.109e-1 → 1.267e-1）。这是 2 阶两时核对玻色 G 闭环符号规则的门：修正前两时核为 1.457e-1，比 1 阶还差，离链式路线 1.357e-1；单带模型的物理顶点在 2 阶碰不到它。 |
 | `tests/threeband_dimer::threeband_dimer_xca_series_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 25–32 分钟，视负载而定） | 密度型三带二聚体的 XCA 1→3 阶对 512 态 ED：各阶最大偏差 < 2.0e-2、2.0e-3、3.0e-4，且逐阶至少好 5 倍（实测 9.57e-3 / 1.10e-2 / 1.20e-2，4.33e-4 / 6.33e-4 / 8.60e-4，5.88e-5 / 7.13e-5 / 8.55e-5；3 阶比 2 阶好 7–10 倍）。这个二聚体的 3 阶此前没有跑过：一个 Matsubara 步约 12–16 分钟（自洽 7 次迭代，每次约 104–133 秒；2 阶是 1.4 秒），外循环两步。模型在默认截止内（R = 7.16，比值 0.72） |
 | `tests/threeband_dimer::threeband_kanamori_bz_xca_series_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 30–32 分钟，视负载而定） | 完整 Kanamori 三带二聚体（Bz = 0.2）的 XCA 1→3 阶对 ED：各阶 < 2.5e-2、1.5e-3、1.5e-4，逐阶至少好 5 倍（实测 1.23e-2 / 4.91e-3 / 1.77e-2，2.48e-4 / 3.20e-4 / 6.55e-4，2.04e-5 / 2.45e-5 / 4.19e-5；3 阶比 2 阶好 12–16 倍）。一个 Matsubara 步约 14–17 分钟（R = 7.63，比值 0.76） |
+| `tests/threeband_dimer::threeband_dimer_realtime_xca3_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 约 170 分钟） | 实时 3 阶：密度型三带二聚体、J 淬火、链式求值器能接受的最小网格 (nt, ntau) = (6, 64)，不带定常性腿；同一道门里先跑 2 阶再跑 3 阶，要求 3 阶的淬火误差至少比 2 阶小 10 倍（实测 3.529e-4 → 1.455e-5，24 倍），3 阶自身的预算 1e-4。耗时构成：2 阶 11 分钟，3 阶的平衡态 31 分钟、实时传播 101 分钟、与 ED 的比较 29 分钟。 |
 | `ppsc_ref` 两个 Holstein Xca 门 | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数与轨迹只报告 |
-| `solver.rs` 的 `realtime_gf_closure_same_for_order2_and_order3` | `#[ignore]`：实时 ≥3 阶路线暂停 |
+| `solver.rs` 的 `realtime_gf_closure_same_for_order2_and_order3` | `#[ignore]`：实时 ≥3 阶路线暂停（2026-12-12 更正：这个忽略理由已过时，实时 3 阶及以上已接通，见第 7 节；测试本身仍被忽略，夹具的虚时网格不够——去掉忽略后 0.03 秒内 panic，`Solver::Xca: 13 samples for 24 basis functions`——夹具没有修） |
 | `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：夹具只有 8 个虚时点，早于 DLR 引擎（要求 `ntau >= beta xca_w_max`，这里至少 50 个）；忽略理由已于 2026-12-10 更正 |
 | `tests/ppsc_ref` 的 XCA 门（除 prb96 与三带） | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数、err 序列、前两次迭代的分量只报告 |
 | `tests/ppsc_ref::three_band_xca_matches_reference` | `Tol::REF_GRID.scaled(2000.0)`：对参考在 2e-3 内断言（绝对带；实测最大 1.16e-3），轨迹只报告；另断言 DLR 值是原生核的网格收敛极限——原生核从 ntau 64 加密到 128 后离 DLR 值至少近 20 倍且在 5e-6 内（实测 3.46e-5 → 1.03e-6）。把杂质自洽容差放宽到 1e-3 时该断言失败 |
@@ -376,24 +381,41 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 
 重型门的跑法：`scripts/heavy_gates_par.sh` 用 4 个并行进程跑
 `scripts/heavy_gates.list` 里的重型门（清单与 `heavy_gates.sh` 共用；2026-12-12 起为
-32 道。下面的耗时是清单为 22 道时的实测：并行约 4–6 小时，顺序约 15 小时）。
+34 道。下面的耗时是清单为 22 道时的实测：并行约 4–6 小时，顺序约 15 小时）。
 `--dry-run` 看队列与测试二进制的
 sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 脱离运行，`--jobs N` 限进程数，
 位置参数是 `target::test` 的子串（逗号分隔多个，例如 `xca_oca,three_band_xca_refined` 选出 5 道 Xca 门）；
 机器上已有测试进程、总数会超过 4 时拒绝启动（`--allow-busy` 覆盖）。运行目录
 `<target>/heavy_gates_par/<时间戳>/`（`results.tsv`、`events.log`、`binaries.txt`、每门一个日志）。
 `scripts/xca_dlr_heavy_gates.sh` 仍是顺序脚本（13 道，约 5 小时）。
+2026-12-12 更正：该脚本现在列出 31 道库内重型门（`src/xca_dlr` 的 10 道，加上
+`xca_bridge` 2 道、`dmft` 1 道、`xca_rt` 18 道）；“13 道、约 5 小时”已过时，
+全部跑完的耗时没有重测。
 
 ## 7. 暂停与未做
 
 - 实时 3 阶及以上：`Solver::Xca` 默认报错，`rt_xca_m3` 路线保留但不再由构造函数启用。
+  2026-12-12 更正：已不成立。实时路径的 3 阶及以上走链式求值器
+  （`src/xca_rt/chain.rs`），`Solver::Xca` 不再报错；源码里已无 `rt_xca_m3`。
+  对 ED 的门：单带 `singleband_dimer_realtime_xca3_vs_ed` 与
+  `singleband_dimer_realtime_xca4_vs_ed`、两带 `kanamori_dimer_realtime_xca3_vs_ed`、
+  含声子的 `holstein_dimer_realtime_xca3_vs_ed`；三带 3 阶的实时算例见
+  `docs/FEASIBILITY.md`。
 - 实时工作整体暂停（2026-12-01 决定：先把平衡态做好）。已知并搁置的一处依赖：
   `Solver::Xca` 的实时 1、2 阶默认调用原生 NCA/OCA 的实时核（`update_sigma` 的实时分支，
   开关全关时），待做实时时再处理。
+  2026-12-12 更正：已不成立。实时工作已续做；`Solver::Xca` 的实时自能走
+  `set_sigma_tstp_xca`，G 走 `get_spgf_xca`：1、2 阶用 `src/xca_rt` 自己的两时间线核，
+  3 阶及以上用链式求值器；原生 NCA/OCA 的实时核只在 `Solver::Ppsc` 下使用。
 - 玻色线的未做项：非 Einstein 的玻色浴、DLR 原生驱动（`run_equilibrium_xca_native`）
   带玻色浴都没有做；偶算符关联函数里“费米线越过外部线并同时带玻色线”的符号没有单独
   验证（规则取自上游）。3 阶及以上的玻色图自 2026-12-10 起已接通。
 - 关联函数（WP7）只有虚时轴上的；实时没有。
+  2026-12-12 更正：已不成立。实时的双时关联函数经链式求值器给出：
+  `ImpuritySolver::get_correlator_tstp` 与 `get_default_correlators_tstp`
+  （`src/solver.rs`）；门是 `singleband_dimer_realtime_correlators_vs_ed`（默认层）与
+  `singleband_dimer_realtime_xca3_correlators_vs_ed`（重型门）；
+  说明见 `docs/REALTIME_XCA_BATH.md` 第 14 节。
 - w_max 自检的阈值（1 阶 `1.2 w_max`、2 阶起 `0.95 w_max`、`100 xca_eps`）来自实测：1 阶的三个扫描模型、
   2 阶的一个模型（三带密度型 U = 3 在 Bethe 浴上，比值 0.75–1.125）、一条合成浴极点扫描；3 阶及以上、
   2 阶的其它模型与分立浴没有扫描。

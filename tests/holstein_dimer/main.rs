@@ -1537,3 +1537,225 @@ fn density_coupled_dimer_xca1_to_xca4_vs_ed() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The two-band atom with the phonon on the total density.
+//
+// The vertex of the single-band Holstein bath above is the doublon: the
+// order-2 loops of the Green's function with one bosonic line close in
+// the odd sectors only, where the sign rules of a bosonic line that
+// were tried against each other coincide. The total density of a
+// two-band atom has blocks in the even sectors too, and there the
+// order-2 kernel of `get_spgf` and the chain evaluator of
+// `get_correlator_tstp` disagreed by one sign per loop closing in an
+// even sector. The exact evolution on the fermion + phonon space
+// decides between the two rules.
+// ---------------------------------------------------------------------------
+
+/// Local Hamiltonian of the two-band atom at quarter filling, without a
+/// fermionic bath: the density-type series `U n_up n_dn` per orbital,
+/// no Hund's coupling, no crystal field, no field.
+fn two_band_atom_ham(len: usize) -> LocalHamiltonian {
+    LocalHamiltonian::TwoBand {
+        mu: -0.5 * U_HUB,
+        u: vec![U_HUB; len],
+        j: vec![0.0; len],
+        delta: vec![0.0; len],
+        bz: vec![0.0; len],
+    }
+}
+
+/// Phonon mode coupled to the total density of the two-band atom (`n`
+/// of each of the four modes) through the series `gvec`.
+fn two_band_density_phonon(gvec: &[f64]) -> PhononSpec {
+    PhononSpec {
+        nph: NPH,
+        omega: OMEGA,
+        couplings: (0usize..4)
+            .map(|m| PhononCoupling {
+                ops: vec![(m, true), (m, false)],
+                lambda: gvec.to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// [`boson_bath`] of the constant coupling `g` with the total density
+/// as the vertex (the blocks of `Operator::density`, non-zero in the
+/// even and the odd sectors alike).
+fn density_bath(hs: &HilbertSpace, nt: usize, ntau: usize, h: f64, g: f64) -> BosonBath {
+    let mut bath = boson_bath(hs, nt, ntau, h, &vec![g; nt + 2]);
+    bath.blocks = nqist::xca_bridge::Operator::density(hs)
+        .expect("the total density")
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(s, blk)| blk.as_ref().map(|(_, m)| (s, m.clone())))
+        .collect();
+    bath
+}
+
+/// The two-band atom of the XCA order `order`, the phonon coupled to
+/// the total density through `g` (`None`: no phonon): the equilibrium
+/// solved to `1e-10`, the propagation up to the last step, with the
+/// Green's function vertices of the two spin-up modes.
+fn two_band_atom_run(
+    order: usize,
+    g: Option<f64>,
+    nt_rt: usize,
+    ntau: usize,
+    h_rt: f64,
+) -> (ImpuritySolver, [GfVertex; 2]) {
+    let kt = 5usize;
+    let hs = build(2, SectorClass::SpinResolved);
+    let verts = [
+        GfVertex {
+            op_ann_fl: hs.flavor(0, 0, false),
+            op_cre_fl: hs.flavor(0, 0, true),
+        },
+        GfVertex {
+            op_ann_fl: hs.flavor(1, 0, false),
+            op_cre_fl: hs.flavor(1, 0, true),
+        },
+    ];
+    let mut solver = ImpuritySolver::with_solver(
+        nt_rt,
+        ntau,
+        BETA,
+        h_rt,
+        kt,
+        Solver::Xca,
+        order,
+        hs.clone(),
+        two_band_atom_ham(nt_rt + 2),
+    );
+    solver.solve_atomic();
+    solver.set_boson_bath(g.map(|g| density_bath(&hs, nt_rt, ntau, h_rt, g)));
+    let mut last: Vec<f64> = Vec::new();
+    for _ in 1..=200 {
+        solver.pp_step(-1, &[]);
+        let gm = solver.get_spgf_mat(&verts, &[]);
+        let cur: Vec<f64> = gm.iter().flatten().map(|z| z.re).collect();
+        let converged =
+            !last.is_empty() && last.iter().zip(&cur).all(|(a, b)| (a - b).abs() < 1.0e-10);
+        if converged {
+            break;
+        }
+        last = cur;
+    }
+    solver.set_t0();
+    for tstp in 0..=(kt as i64) {
+        solver.pp_step(tstp, &[]);
+    }
+    for tstp in (kt + 1) as i64..=(nt_rt as i64) {
+        solver.extrapolate_timestep(tstp - 1);
+        solver.pp_step(tstp, &[]);
+    }
+    (solver, verts)
+}
+
+/// The two production routes of the XCA order 2 in real time next to
+/// each other and to the exact evolution, on a vertex with blocks in
+/// the even sectors: the two-band atom with the phonon on the total
+/// density. `get_spgf` takes the two-time kernel;
+/// `get_correlator_tstp` with the odd pair `(c, c^dag)` takes the chain
+/// evaluator, whose loop prefactor `i^k stat xi_sd` was calibrated
+/// against the exact evolution; the order-1 solver stands next to them
+/// for the ratio. Measured, the worst deviations from the exact
+/// evolution over both components: at `g = 0.15` 8.044e-2 at the order
+/// 1 and 1.055e-2 at the order 2, at `g = 0.30` 3.109e-1 and 1.267e-1;
+/// the two routes of the order 2 differ by 5.6e-10 and 3.8e-10. Until
+/// 2026-12-12 the two-time kernel gave a bosonic loop closing in an
+/// even sector with the other sign: 1.457e-1 from the exact evolution
+/// at `g = 0.15`, worse than the order 1, and 1.357e-1 away from the
+/// chain evaluator. About 4 min in release; ignored by default,
+/// `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "about 4 min in release; registered in scripts/heavy_gates.list"]
+fn two_band_atom_realtime_xca2_density_phonon_vs_ed() {
+    use nqist::ed::{EdEvolution, hamiltonian_at_phonon};
+    use nqist::xca_bridge::Operator;
+
+    let (h_rt, nt_rt, ntau) = (0.025, 24usize, 128usize);
+    let hs = build(2, SectorClass::SpinResolved);
+    let len = nt_rt + 2;
+    let op = |term: Vec<(usize, bool)>| Operator::from_terms(&hs, &[(Complex::ONE, term)]).unwrap();
+    let pairs = [
+        (op(vec![(0, false)]), op(vec![(0, true)])),
+        (op(vec![(1, false)]), op(vec![(1, true)])),
+    ];
+    let pts = [
+        (6usize, 0usize),
+        (nt_rt / 2, 0),
+        (nt_rt / 2, nt_rt / 4),
+        (nt_rt, 0),
+        (nt_rt, nt_rt / 2),
+        (nt_rt, nt_rt - 1),
+    ];
+    let ham = two_band_atom_ham(len);
+    let ed = |g: f64| {
+        let h0 = hamiltonian_at_phonon(
+            &ham,
+            &hs,
+            &[],
+            &[],
+            -1,
+            &two_band_density_phonon(&vec![g; len]),
+        );
+        EdEvolution::build_quench_with_layout(&h0, &h0, nt_rt, h_rt, BETA, &[0, 1], 4)
+    };
+    for g in [0.15f64, 0.30] {
+        let started = std::time::Instant::now();
+        let ev = ed(g);
+        let (s1, v1) = two_band_atom_run(1, Some(g), nt_rt, ntau, h_rt);
+        let (s2, v2) = two_band_atom_run(2, Some(g), nt_rt, ntau, h_rt);
+        // the worst deviations: of the order 1, of the order 2 through
+        // the two-time kernel and through the chain evaluator, and
+        // between the two routes of the order 2
+        let mut d = [0.0f64; 4];
+        for (mode, (a, b)) in pairs.iter().enumerate() {
+            for (n, j) in pts {
+                let g1 = s1.get_spgf(&v1, n as i64, &[]);
+                let g2 = s2.get_spgf(&v2, n as i64, &[]);
+                let steps = s2.get_correlator_tstp(&[a], &[b], n as i64, &[]).unwrap();
+                for (p1, p2, ch, exact) in [
+                    (
+                        g1[mode].ret.raw_block_at(n as i64, j as i64)[0],
+                        g2[mode].ret.raw_block_at(n as i64, j as i64)[0],
+                        steps[0].ret.raw_block_at(n as i64, j as i64)[0],
+                        ev.greens_ret(mode, n, j),
+                    ),
+                    (
+                        g1[mode].less.raw_block_at(j as i64, n as i64)[0],
+                        g2[mode].less.raw_block_at(j as i64, n as i64)[0],
+                        steps[0].less.raw_block_at(j as i64, n as i64)[0],
+                        ev.greens_les(mode, j, n),
+                    ),
+                ] {
+                    d[0] = d[0].max((p1 - exact).abs());
+                    d[1] = d[1].max((p2 - exact).abs());
+                    d[2] = d[2].max((ch - exact).abs());
+                    d[3] = d[3].max((p2 - ch).abs());
+                }
+            }
+        }
+        println!(
+            "two-band atom, phonon on the density g {g:.2}: |order 1 - ED| {:.3e}, |order 2 two-time - ED| {:.3e}, |order 2 chain - ED| {:.3e}, |two-time - chain| {:.3e} ({:.1} s)",
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            started.elapsed().as_secs_f64()
+        );
+        // the two routes of one order are the same skeletons: they
+        // agree to the fitting precision of the two-time lines
+        assert!(d[3] < 1.0e-7, "two-time minus chain {:.3e}", d[3]);
+        // and the order 2 beats the order 1 against the exact evolution
+        assert!(
+            d[1] < 0.5 * d[0],
+            "order 2 {:.3e} does not beat order 1 {:.3e}",
+            d[1],
+            d[0]
+        );
+    }
+}
