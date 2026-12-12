@@ -287,6 +287,8 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 - 只支持纯费米浴与 1、2 阶；带玻色浴或阶数 ≥ 3 时断言失败。
   （2026-12-09 更新：两时间线核本身仍然只到 2 阶；`Solver::Xca` 在阶数 ≥ 3 改走链式求值器，见第 12 节。
   玻色浴在 3 阶及以上仍然被拒绝。）
+  （2026-12-11 更新：`rt_xca_twotime` 这个开关已经不在了，`Solver::Xca` 的实时 1、2 阶默认走两时间线核，
+  而且带玻色通道；阶数 ≥ 3 的链式求值器也接受玻色浴。见第 13 节。）
 - `set_sigma_tstp_twotime`：先清零触到的行；对每个不同的通道 Δ（正向、反向各一）在窗口
   `0..=max(tstp, kt)` 上建一条 `TwoTimeLine::new_svd`，该 Δ 的全部 NCA/OCA 图共用；2 阶在 1 阶之上累加。
 - 不能缓存：`run_realtime` 每个时间步做 `iter_rtime` 次内迭代，每次都重写 Δ 的当前行。
@@ -405,6 +407,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
   格林函数的闭环走 `chain::add_green_tstp_chain`。闭环 = 关联函数本身（弦 0）加 k−1 条浴线的连通弦图
   （1, 1, 4, 27, 248, …）；嵌套的配对属于 Dyson 方程，不重复计入。
 - 只接受纯费米浴：阶数 ≥ 3 带玻色浴时 `set_sigma_tstp_xca` 断言失败（玻色线只到 2 阶）。
+  （2026-12-11 更新：断言已去掉，玻色线进入链式求值器，见第 13 节。）
 - 单带与多带走同一条代码：算符是扇区态上的块（`DenseMat`），1×1 的块就是标量。多带模型要求更细的虚时
   网格（12.3 第 1 条）。
 - `rt_twotime_tol` / `rt_twotime_max_rank` 同样是链式求值器拟合核的容差与秩上限。
@@ -512,6 +515,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
   浴为空时平衡态引擎压缩不了（`the weights sum to zero`），回退到 24 个极点的完整 DLR 基，4 阶的 Matsubara 卷积
   因此一次 7 分钟，单线程、没有进度行；有浴时同一个求值只要 2 秒左右。两带 4 阶与三带 3 阶及以上没有跑过。
 - **带玻色浴的 3 阶及以上没有实现。**
+  （2026-12-11 更新：已实现并有门，见第 13 节。）
 
 ### 12.6 性能（2026-12-09）
 
@@ -623,3 +627,173 @@ lmix 早已是列模式）。
   `src/solver.rs`（`set_sigma_tstp_xca`、`get_spgf_xca`）。
 - 测试：`src/xca_rt/tests.rs`；重型门的清单与估时在 `scripts/xca_dlr_heavy_gates.sh`，ED 孪生登记在
   `scripts/heavy_gates.list`。
+
+## 13. 玻色线进入链式求值器（2026-12-11）
+
+### 13.1 改动
+
+- `src/solver.rs`：`set_sigma_tstp_xca` 去掉「阶数 ≥ 3 不带玻色浴」的断言；玻色通道（`d0`、`d0_cc`）各有自己的
+  通道号（`chain_channel`）；`sigma_chain_functions` 与 `get_spgf_xca` 把玻色线交给链式求值器；`chain_grid_report`
+  支持玻色通道（更细的网格上用引擎的 Einstein 极点形式取值）。
+- `src/xca_rt/skeleton.rs`：`green_k` 不再对玻色浴返回错误；前因子里去掉每条玻色线的 `(−ξ_sd)`（13.2）。
+- `src/xca_bridge.rs`：原来断言「3 阶及以上拒绝玻色浴」的 `should_panic` 测试换成 3 阶冒烟测试
+  `solver_xca_takes_a_boson_bath_in_real_time_at_orders_ge_3`。
+- 链式求值器本身（`arc.rs`、`chain.rs`、`recursion.rs`、`green.rs`）没有改：统计性质全部经等值线函数自己的 `sign`，
+  核表以存储地址为键，Einstein 模的 Matsubara 分量在基里精确可表示。
+
+### 13.2 修正的一处符号缺陷（`green_k` 的前因子）
+
+- 现象：玻色子耦合总密度（`n↑ + n↓`）时，参照递归的 3 阶 G 闭环对引擎的偏差在两个网格上都是 5.7e-2，不随网格
+  下降。两条玻色线的类两侧相同，差别全在「一条玻色线 + 一条费米线」的类（11 种骨架）。
+- 规律（实测）：这类闭环满足「递归 = 引擎 × (−ξ_sd)」，ξ_sd 是闭环出发扇区的统计符号（±1）：出发扇区 `|0⟩`（偶）
+  的 5 种反号，`|↓⟩`（奇）的 6 种相同。2 阶（常数顶点）同样成立：`|0⟩` 的闭环 +5.650e-7 对 −5.650e-7。
+- 判定：同构闭环在不同扇区必须同号——2 阶常数顶点里每个扇区的贡献是 `Tr[ρ c↑(τ) n c↑†(0)]`，恒正；3 阶的两对
+  镜像骨架（T1 对 T2、T8 对 T9）由 Wick 定理同样得到同号同大小。引擎对，递归错。Σ 的前因子里本来就没有 ξ、
+  也没有玻色因子，与引擎一致。
+- 来源：前因子 `i^k × stat × ξ_sd × (−ξ_sd)^{玻色线条数}` 在玻色线条数为奇数时把 ξ 消成 0 个，而闭环读数里带
+  一个 ξ_sd（1 阶没有积分，两者相消，两个扇区同号）。文档原话「玻色线再带一次闭合符号，于是不带符号」只在
+  ξ ≡ −1 时成立，而 ξ_sd 是 ±1。修正后的前因子是 `i^k × stat × ξ_sd`，玻色线不带因子：只有「奇数条玻色线 +
+  偶扇区」的闭环翻转。
+- 修正后：常数顶点的 2、3 阶递归与引擎在三个 τ 上逐位相同；密度顶点 3 阶的偏差从 5.67e-2 降到 1.5e-5 ~ 1.7e-5。
+- 影响面：单带、玻色子耦合双占据（现有全部玻色浴的用法）时，2 阶的玻色 G 闭环不闭合，3 阶只剩在 `|↓⟩`
+  闭合的一种，所以已有的实时孪生门与结果都不受影响。受影响的是耦合到总密度这类顶点，以及多带模型里在
+  偶扇区闭合的闭环。
+
+### 13.3 门（`src/xca_rt/tests.rs`；原子极限的 4 个扇区加一个 Einstein 模，顶点取双占据或总密度）
+
+- `recursion_holstein_matches_xca_dlr_on_the_matsubara_axis`（Σ 的 1–3 阶，参照递归对引擎）：骨架数双占据
+  10 / 12 / 76、密度 14 / 36 / 452；细网格（ntau 32）最坏 2.5e-4、2.3e-4（双占据 2、3 阶）与 5.6e-5、
+  6.7e-5（密度 2、3 阶），粗细比 8 以上（阈值 2e-3、8）。
+- `green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis`（G 的 2–3 阶，对引擎）：细网格最大 2.13e-4
+  （双占据 3 阶），粗细比至少 24（阈值 1e-3、8）。旧规则下密度 3 阶在两个网格上都是 5.7e-2。
+- `chain_loops_with_phonons_match_the_reference`（链式求值器对参照递归，gtr / les / lmix，网格 12/32）：
+  2 阶 3.6e-13 以内；3 阶双占据 1.2e-9 以内，密度 [8.1e-9, 6.6e-10, 1.1e-6]（阈值 1e-11、1e-5）。
+  链式求值器随 `green_k` 的前因子一起得到修正，自己没有另一份符号。
+- `chain_loops_with_phonons_converge_to_the_reference`（重型，12/32 对 12/64）：密度 3 阶的偏差是虚轴上的
+  离散化差别，lmix 1.1e-6 → 5.0e-9（12/128 上 2.2e-11，每加密一倍降约 220 倍）；只加密实轴不变。
+- `holstein_dimer_realtime_xca3_vs_ed`（`tests/holstein_dimer`，重型，release 约 25 分钟）：生产路径的 3 阶
+  对「费米子 + 声子空间」的严格演化——原子极限漂移 4.065e-11、定常性漂移 1.455e-9、声子耦合淬火下
+  max |G − G_ed| 1.588e-3（1、2 阶是 4.380e-2、8.651e-3）。
+- 库默认层 245 通过 / 0 失败 / 36 忽略；与 12-10 的最终字节逐测试比较，没有任何现有测试的数字变化
+  （差异只有新增的测试、panic 消息里的源码行号和末尾的计数）。
+
+### 13.4 未决：2 阶两时核的 G 闭环在同一类构型上带着旧规则
+
+- 实测（`add_green_tstp_2_twotime`，即生产路径的 2 阶两时核，对修正后的参照递归，常数顶点）：出发扇区
+  `|0⟩` 的玻色 G 闭环比值 −1.0003，`|↓⟩` 的 +1.0002 ~ +1.0004（五个虚时点一致）。`green2` 对玻色线让
+  `gd_sign` 保留扇区符号 ξ_sd（`rt_flip` 为 1），所以在偶扇区闭合的玻色 G 闭环仍是反号的。
+- 现有已验证的配置都碰不到它（13.2 的影响面）；G 的 2 阶两时核带玻色线此前没有任何测试。
+- 没有改：`green2` 与原生 OCA 的 G 描述符逐项对标（`green_skeletons_match_the_nca_and_oca_enumerations`），
+  改它要同时面对原生实现与 C++ 的对标，留给用户决定。眼下的状态是：这类构型上 2 阶沿用旧规则，
+  3 阶及以上用修正后的规则。
+
+**更新（2026-12-12，ED 判定）**：在工作树的逐字节快照上做了三个探针，与含声子的严格演化比较
+（证据在仓库被忽略的 `target/reg-r5b/green2/`）。
+
+- 声子耦合到单位算符（常数顶点，诊断用）：它可以位移掉，G 与 g 无关（ED 确认到 1e-13）。原子极限
+  ξ = 1.2、g = 0.15 时 1 阶对 ED 2.031e-2、2 阶两时核 3.034e-2、2 阶链式求值器（修正后的规则）6.983e-4；
+  g = 0.45 时 1.550e-1、2.650e-1、3.348e-2。两时核在 2 阶比 1 阶还差，多出的偏差随 g 大致按 g² 增长；
+  链式求值器在向 ED 收敛。
+- 单带模型的物理顶点在 2 阶碰不到它：双占据顶点在 2 阶没有玻色 G 闭环；密度耦合的单带二聚体上两条
+  路线只差 1e-10（g 到 0.45）。
+- 两带原子极限（`TwoBand`，U = 2，J = δ = Bz = 0，μ = −U/2，β = 5）带声子耦合到总密度：这是物理顶点，
+  旧规则在生产路径上是真实缺陷。g = 0.15 / 0.30 / 0.45 时 1 阶对 ED 8.044e-2 / 3.109e-1 / 5.419e-1，
+  2 阶两时核 1.457e-1 / 5.420e-1 / 8.414e-1，2 阶链式求值器 1.055e-2 / 1.267e-1 / 3.774e-1，而声子对 G 的
+  整个效应（ED(g) − ED(0)）只有 3.922e-2 / 1.145e-1 / 2.522e-1。
+
+结论：ED 支持修正后的规则（玻色线不带符号）。多带模型带玻色浴的实时 2 阶走的是错的规则；现有门碰不到，
+因为带玻色浴的实时测试都是单带 Holstein（双占据顶点）。是否修正 `green2` 留给用户决定，没有改。
+
+### 13.5 没有做的
+
+- 4 阶带玻色线的类（链式对引擎）没有门；多带模型带玻色浴的实时路径只有冒烟测试。
+- 4 阶三条玻色线的全玻色闭环在该夹具上只出现在 `|↓⟩`，新旧规则在那里一致，没法用它独立证伪修正。
+
+### 13.6 位置索引
+
+- 代码：`src/xca_rt/skeleton.rs`（`green_k` 的前因子）；`src/solver.rs`（`set_sigma_tstp_xca`、`get_spgf_xca`、
+  `chain_channel`、`chain_grid_report`）。
+- 测试：`src/xca_rt/tests.rs`（13.3 的前四条）、`tests/holstein_dimer/main.rs`（实时孪生）；
+  `scripts/heavy_gates.list` 与 `scripts/heavy_gates.sh` 的文件头登记了实时孪生。
+
+## 14. 实时双时关联函数（2026-12-11 → 12-12）
+
+### 14.1 入口与分量约定
+
+- `ImpuritySolver::get_correlator_tstp(ops_tau, ops_0, tstp, pp_ints) -> Result<Vec<GreenTimeStep>, String>`
+  （`Solver::Xca`）：算符对按下标一一对应，`(ops_tau[k], ops_0[k])`，每个算符对一个步；一对算符必须同一种
+  费米宇称。`get_default_correlators_tstp(tstp, pp_ints)` 给默认集合（`xca_bridge::default_correlators`）。
+- 1 阶到 `order` 全部走链式求值器：`correlator_k` 的闭环经 `GreenLoop::from_green_k` 交给 `add_green_tstp_chain`，
+  与 3 阶及以上的 G 闭环同一条路，没有为 1、2 阶另写两时核。
+- 分量约定（对精确演化实测，1–3 阶）。记 (A, B) = (ops_tau[k], ops_0[k])，s = −1（费米型对）或 +1（玻色型对）：
+  - `less(j, tstp) = i⟨B(t_tstp) A(t_j)⟩`；
+  - `ret(tstp, j) − conj(less(j, tstp)) = i·s·⟨A(t_tstp) B(t_j)⟩`；
+  - `lmix(0, ntau − m)` 是 `i·s·⟨T A(τ_m) B(t_tstp)⟩` 的共轭。
+
+  三个分量里钉住的顶点都带 `op_tau`。对费米型对（一个模的湮灭与产生算符）就是 G 的 G⁻、G⁺（从而 G^R）与
+  Matsubara 分量：关联函数步与 `get_spgf` 的差至多 3.218e-10（1–3 阶，ret、les、lmix 的全部元素）。
+- lmix 只在第 0 步等于平衡态关联函数。第 n 步是 ⟨T A(−iτ)B(t_n)⟩，依赖 t_n（谱表示里多一个因子
+  e^{+iω t_n}），本来就是复数；与 Lehmann 值比较必须取 `tstp = 0`。
+- 虚时网格分辨不了闭环要读的 Matsubara 分量时，链式求值器的网格报告作为 `Err` 返回。
+- 错误路径（`correlator_tstp_refuses_what_it_cannot_compute`）：非 `Solver::Xca`、两个列表长度不等、步数不在
+  实轴上、一对算符奇偶不一致，都在任何求值之前返回 `Err`。
+
+### 14.2 实现：通用环遍历与偶对的前因子
+
+- `src/xca_rt/skeleton.rs`：`green_k` 的环遍历抽成通用核心 `loops`，外部两点经 trait `External` 给出（G 用
+  `Vertex::Flavor`，一般算符对用 `Operator` 在各扇区上的块）。`green_k` 的签名不变，成为薄包装，它现有的测试
+  与数字逐位不变。新增 `correlator_vertex`（同宇称检查，对应上游的 `correlator_statistics`）与 `correlator_k`。
+- 前因子：奇算符对就是 G 的规则 `i^k × stat × ξ_sd`；偶算符对再乘 `(−1)^{c+1}`，c 是与外部弦 `v₀–v_p`
+  交叉的费米内部线数，玻色线不计。
+- 标定（`even_pair_loops_match_xca_dlr_on_the_matsubara_axis`，对平衡态引擎，步 0 的 lmix）：奇对的比值是 `+i`，
+  偶对是 `−i`。4 对算符（n–n、Sz–Sz、S₊–S₋、S₋–S₊）× 3 阶 × 3 种玻色设置（无玻色浴、双占据顶点、密度顶点）
+  全部一致；虚时网格加密到 128 点，偏差降到 2e-8。最初给偶对定的常数 −1 被数据否定（n–n 的 3 阶 22 个闭环的
+  比值是 −0.52i 到 −0.59i 的混合），改成 `(−1)^{c+1}` 之后全部是 `−i`。
+- 链式求值器对参照递归（`chain_correlator_loops_match_the_reference`）：1–2 阶 2.5e-15 以内（含没有任何积分
+  顶点的 1 阶闭环），无玻色浴的 3 阶 9.4e-10；带声子的 3 阶的偏差随虚时网格消失（12/32 → 12/64 降 206–680 倍，
+  重型门 `chain_correlator_loops_with_phonons_converge_to_the_reference`）。多对算符经生产入口各自累加正确
+  （`chain_correlator_steps_accumulate_per_pair`，1.8e-15）。
+- 这条规则与平衡态引擎对偶算符关联函数的规则（2026-12-11 的修正）是同一条：偶对只数费米内部线的配对奇偶，
+  奇对再数上外部弦，两者之比是 `(−1)^c`。
+
+### 14.3 精确演化一侧的推广（`src/ed.rs`）
+
+- `EdEvolution::build_quench_tracking[_with_layout]`：除了湮灭算符，还追踪若干「系数 × 算符串」的加权和的
+  Heisenberg 演化（与 `Operator::from_terms` 的项同一类型、同一模式编号）。原来的 `build_quench_with_layout`
+  改为对它的委托，矩阵运算的次序不变，已有的结果逐位不变。
+- 取值：`correlator_gtr(a, b, n, np) = i·s·⟨X_a(t_n) X_b(t_np)⟩`、
+  `correlator_les(a, b, n, np) = i⟨X_b(t_n) X_a(t_np)⟩`（b 在较晚的时刻，与 14.1 的存放一致）。对 (c, c†) 两者
+  与 `greens_gtr` / `greens_les` 逐位相同；一对算符必须同一种宇称。
+
+### 14.4 门与实测（`tests/singleband_dimer/main.rs`）
+
+- 夹具是单带 Hubbard 二聚体（`check_singleband_dimer_realtime` 的浴与网格、U 淬火 2.0 → 2.4），24 个实时刻、
+  64 个虚时点。算符对：偶对 n、Sz、S₊–S₋、S₋–S₊，与费米型对 (c↑, c†↑)。
+  `check_singleband_correlators_realtime(order, 24, 64)` 返回 12 个数。
+- 对求解器自身（三个阶相同）：第 0 步的 Matsubara 轴对同一求解器的平衡态引擎至多 3.597e-7；等时值的步间
+  漂移至多 1.349e-7；费米型对对 `get_spgf` 至多 3.218e-10；等时求和规则 ⟨n²⟩ = n + 2d 与 4⟨Sz²⟩ = n − 2d 对
+  求解器自身的观测量至多 8.410e-11。最后这一条是求解器状态的恒等式（长度为零的弧里放不进内部线），与阶数
+  无关，所以卡在 1e-8。
+- 对精确演化（1 / 2 / 3 阶，逐阶单调下降）：第 0 步的 Matsubara 轴 1.433e-1 / 4.619e-2 / 6.272e-3；定常态末步的
+  gtr 与 les 1.033e-1 / 1.722e-2 / 1.805e-3；U 淬火的等时值 1.237e-2 / 6.272e-4 / 4.211e-5，非等时的 gtr 与
+  les 1.010e-1 / 1.720e-2 / 1.806e-3。关联函数对 ED 的偏差比 G 收敛得慢（同一模型 G 的孪生是 6.997e-2、
+  4.767e-3、7.860e-4、5.745e-5），与平衡态 n–n 对 ED 的已知行为一致。
+- `singleband_dimer_realtime_correlators_vs_ed`（默认层，1、2 阶；release 约 3 秒，debug 34 秒）：2 阶对 ED 的
+  每一项偏差至少比 1 阶减半。
+- `singleband_dimer_realtime_xca3_correlators_vs_ed`（重型，release 约 19 秒，已登记 `scripts/heavy_gates.list`）。
+
+### 14.5 没有做的
+
+- 4 阶没有门；多带模型的实时关联函数没有门。
+- 带玻色线的实时关联函数只验证到「链式对参照递归」与「步 0 对平衡态引擎」这两层，没有对含声子 ED 的实时孪生。
+- 关联函数步不走 2 阶两时核，所以 13.4 的旧规则不涉及关联函数；反过来，带玻色浴时费米型对经
+  `get_correlator_tstp` 与 `get_spgf` 的 2 阶在 13.4 的那一类构型上会差一个符号，哪一边对取决于 green2 的判定。
+
+### 14.6 位置索引
+
+- 代码：`src/solver.rs`（`get_correlator_tstp`、`get_default_correlators_tstp`、`get_correlator_xca`）；
+  `src/xca_rt/skeleton.rs`（`loops`、`External`、`correlator_vertex`、`correlator_k`）；`src/ed.rs`
+  （`build_quench_tracking`、`correlator_gtr`、`correlator_les`）；`src/xca_bridge.rs`
+  （`Operator::block_op` 为 `pub(crate)`）。
+- 测试：`src/xca_rt/tests.rs`（14.2）；`src/solver.rs`（错误路径）；`src/ed.rs`（单元测试 3 条）；
+  `tests/singleband_dimer/main.rs`（14.4）；`scripts/heavy_gates.list` 与 `scripts/heavy_gates.sh` 的文件头。

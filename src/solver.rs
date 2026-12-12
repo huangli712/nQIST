@@ -94,6 +94,14 @@ pub enum Solver {
     Ipt,
 }
 
+/// The margin that [`XcaSettings::auto_w_max`] and
+/// [`ImpuritySolver::xca_grid_for`] give the largest level difference `R`
+/// of a model: `w_max >= 1.2 R` keeps `R <= 0.83 w_max`, inside the range
+/// where the pseudo-particle self-consistency converges from the order 2
+/// on ([`crate::xca_bridge::Engine::level_hint`]: it stalls from
+/// `R = w_max` on; the `1.05` of that warning leaves `R = 0.95 w_max`).
+const XCA_CUTOFF_MARGIN: f64 = 1.2;
+
 /// The settings of `Solver::Xca` ([`ImpuritySolver::set_xca_settings`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct XcaSettings {
@@ -122,12 +130,22 @@ pub struct XcaSettings {
     /// switching of the self-energy first (robust at low temperature, where
     /// the direct root finder fails).
     pub normalization: Normalization,
+    /// Raise the cutoff so that it covers the largest level difference
+    /// `R` of the model on its own: `w_max` becomes `max(w_max, 1.2 R)`,
+    /// never below the `w_max` given and never beyond what the
+    /// imaginary-time grid resolves (`ntau >= beta w_max`); the cutoff
+    /// taken is [`ImpuritySolver::xca_w_max`]. A solver on a grid that is
+    /// too coarse for it keeps the warning of
+    /// [`crate::xca_bridge::Engine::level_hint`];
+    /// [`ImpuritySolver::xca_grid_for`] gives a grid and a cutoff that
+    /// fit together. Off: `w_max` as given.
+    pub auto_w_max: bool,
 }
 
 impl XcaSettings {
     /// The defaults: `w_max = 10`, `eps = 1e-10`, the compression on
     /// down to `1e-10`, `tol = 1e-10`, `maxiter = 200`, the `Classic`
-    /// normalization.
+    /// normalization, `auto_w_max` off.
     pub const DEFAULT: Self = Self {
         w_max: 10.0,
         eps: 1e-10,
@@ -136,6 +154,7 @@ impl XcaSettings {
         tol: 1e-10,
         maxiter: 200,
         normalization: Normalization::Classic,
+        auto_w_max: false,
     };
 }
 
@@ -187,6 +206,8 @@ pub struct ImpuritySolver {
     /// imaginary-time grid must resolve its basis, `ntau >= beta
     /// xca_w_max`.
     pub xca_w_max: f64,
+    /// [`XcaSettings::auto_w_max`] of the settings in force.
+    xca_auto_w_max: bool,
     /// DLR accuracy of the hybridization expansion of `Solver::Xca`
     /// ([`crate::xca_bridge`]), of every order in equilibrium.
     pub xca_eps: f64,
@@ -295,6 +316,7 @@ impl ImpuritySolver {
             rt_lines: std::cell::RefCell::new(LineCache::new()),
             chain_grid_warned: false,
             xca_w_max: XcaSettings::DEFAULT.w_max,
+            xca_auto_w_max: XcaSettings::DEFAULT.auto_w_max,
             xca_eps: XcaSettings::DEFAULT.eps,
             xca_compress: XcaSettings::DEFAULT.compress,
             xca_hyb_tol: XcaSettings::DEFAULT.hyb_tol,
@@ -337,7 +359,8 @@ impl ImpuritySolver {
     /// two-time separable lines of the bath components (no
     /// time-translation invariance needed); orders >= 3 the chain
     /// evaluator `xca_rt::chain` (blocks on the states of the sectors,
-    /// single- and multi-band models; no boson bath), which reads every
+    /// single- and multi-band models; fermionic and bosonic bath
+    /// lines), which reads every
     /// propagator and bath line as
     /// stored too.
     pub fn with_solver(
@@ -370,25 +393,83 @@ impl ImpuritySolver {
     /// Build the engine behind `Solver::Xca` (and drop it for the other
     /// solvers): the model on the DLR basis of cutoff `xca_w_max` and
     /// accuracy `xca_eps`, with the normalization scheme
-    /// `xca_normalization`. The imaginary-time grid must resolve the basis
-    /// at the Matsubara step, `ntau >= beta xca_w_max`.
+    /// `xca_normalization`; under [`XcaSettings::auto_w_max`] the cutoff is
+    /// raised to cover the largest level difference of the model first
+    /// ([`Self::raise_xca_w_max`]). The imaginary-time grid must resolve the
+    /// basis at the Matsubara step, `ntau >= beta xca_w_max`.
     fn build_xca_engine(&mut self) {
         self.xca = if self.solver == Solver::Xca {
-            let mut engine = crate::xca_bridge::Engine::new(
-                &self.hs,
-                &self.ham,
-                self.order,
-                self.beta,
-                self.xca_w_max,
-                self.xca_eps,
-                self.ntau,
-            )
-            .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
-            engine.normalization = self.xca_normalization;
+            let mut engine = self.xca_engine(self.xca_w_max);
+            if self.xca_auto_w_max && self.raise_xca_w_max(engine.largest_rate) {
+                engine = self.xca_engine(self.xca_w_max);
+            }
             Some(engine)
         } else {
             None
         };
+    }
+
+    /// The engine of the model on the DLR basis of cutoff `w_max` and
+    /// accuracy `xca_eps`, with the normalization scheme in force.
+    fn xca_engine(&self, w_max: f64) -> crate::xca_bridge::Engine {
+        let mut engine = crate::xca_bridge::Engine::new(
+            &self.hs,
+            &self.ham,
+            self.order,
+            self.beta,
+            w_max,
+            self.xca_eps,
+            self.ntau,
+        )
+        .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+        engine.normalization = self.xca_normalization;
+        engine
+    }
+
+    /// [`XcaSettings::auto_w_max`]: raise `xca_w_max` to
+    /// `max(xca_w_max, XCA_CUTOFF_MARGIN rate)`, `rate` the largest level
+    /// difference of the model, as far as the imaginary-time grid resolves
+    /// it (`ntau >= beta xca_w_max`). Whether the cutoff changed: the
+    /// engine has to be rebuilt then.
+    fn raise_xca_w_max(&mut self, rate: f64) -> bool {
+        let covering = self.xca_w_max.max(XCA_CUTOFF_MARGIN * rate.max(0.0));
+        let mut w_max = covering.min(self.ntau as f64 / self.beta);
+        while self.beta * w_max > self.ntau as f64 {
+            w_max = f64::from_bits(w_max.to_bits() - 1);
+        }
+        let changed = w_max > self.xca_w_max;
+        if changed {
+            self.xca_w_max = w_max;
+        }
+        changed
+    }
+
+    /// The imaginary-time grid and the DLR cutoff of `Solver::Xca` when
+    /// they follow the model `(hs, ham)` at the order `order`: the cutoff
+    /// covers the largest level difference `R` of the model without going
+    /// below `w_max`, `max(w_max, 1.2 R)`, and the grid resolves it,
+    /// `ntau = ceil(beta w_max)`. For
+    /// `ImpuritySolver::with_solver(nt, ntau, beta, ..)` and
+    /// `XcaSettings { w_max, .. }`: a solver built this way has a grid for
+    /// [`XcaSettings::auto_w_max`] to act on.
+    pub fn xca_grid_for(
+        hs: &HilbertSpace,
+        ham: &LocalHamiltonian,
+        order: usize,
+        beta: f64,
+        w_max: f64,
+    ) -> Result<(f64, usize), String> {
+        let engine = crate::xca_bridge::Engine::new(
+            hs,
+            ham,
+            order,
+            beta,
+            w_max,
+            XcaSettings::DEFAULT.eps,
+            0,
+        )?;
+        let w_max = w_max.max(XCA_CUTOFF_MARGIN * engine.largest_rate.max(0.0));
+        Ok((w_max, ((beta * w_max).ceil() as usize).max(1)))
     }
 
     /// Apply the settings of `Solver::Xca`: the engine is rebuilt on the
@@ -475,6 +556,7 @@ impl ImpuritySolver {
 
     pub fn set_xca_settings(&mut self, settings: XcaSettings) {
         self.xca_w_max = settings.w_max;
+        self.xca_auto_w_max = settings.auto_w_max;
         self.xca_eps = settings.eps;
         self.xca_compress = settings.compress;
         self.xca_hyb_tol = settings.hyb_tol;
@@ -1347,6 +1429,82 @@ impl ImpuritySolver {
             .collect())
     }
 
+    /// Real-time two-time correlators of the operator pairs
+    /// `(A, B) = (ops_tau[k], ops_0[k])` at the real-time step `tstp >= 0`
+    /// (`Solver::Xca`): one step per pair, the loops of the orders 1 to
+    /// `order` through the chain evaluator of `xca_rt::chain` on the
+    /// propagators and the bath of the last step, like the crossing
+    /// orders of [`Self::get_spgf`]. The operators of a pair must share
+    /// one fermion parity. The components are those of a Green's
+    /// function with `A` and `B` in the roles of the annihilation and
+    /// the creation operator (`s = -1` for a fermionic pair, `+1` for a
+    /// bosonic one), stored the way the steps of [`Self::get_spgf`] are:
+    /// `less(j, tstp) = i <B(t_tstp) A(t_j)>`;
+    /// `ret(tstp, j) - conj(less(j, tstp)) = i s <A(t_tstp) B(t_j)>`;
+    /// `lmix(0, ntau - m)` is the conjugate of
+    /// `i s <T A(tau_m) B(t_tstp)>`. For a fermionic pair (the
+    /// annihilation and the creation operator of a mode) these are the
+    /// lesser, the greater (so the retarded) component and the Matsubara
+    /// axis of the Green's function of the mode. The imaginary-time grid
+    /// of the solver must resolve the Matsubara components the loops
+    /// read (the error is the report of the chain evaluator).
+    pub fn get_correlator_tstp(
+        &self,
+        ops_tau: &[&crate::xca_bridge::Operator],
+        ops_0: &[&crate::xca_bridge::Operator],
+        tstp: i64,
+        pp_ints: &[Hybridization],
+    ) -> Result<Vec<GreenTimeStep>, String> {
+        if !matches!(self.solver, Solver::Xca) {
+            return Err("two-time correlators in real time need Solver::Xca".to_string());
+        }
+        if ops_tau.len() != ops_0.len() {
+            return Err(format!(
+                "correlators: {} operators at the time tau against {} at the time 0",
+                ops_tau.len(),
+                ops_0.len()
+            ));
+        }
+        if tstp < 0 {
+            return Err(format!(
+                "correlators: the step {tstp} is not on the real-time axis"
+            ));
+        }
+        let contour = Contour::new(
+            self.nt as i64,
+            self.ntau as i64,
+            1,
+            1,
+            self.nt as f64 * self.h,
+            self.beta,
+        );
+        self.check_real_time_grid();
+        self.get_correlator_xca(&contour, ops_tau, ops_0, tstp, pp_ints)
+    }
+
+    /// The default set of two-time correlators of the model
+    /// ([`crate::xca_bridge::default_correlators`]) at the real-time
+    /// step `tstp` ([`Self::get_correlator_tstp`]): `(name, step)` per
+    /// pair.
+    pub fn get_default_correlators_tstp(
+        &self,
+        tstp: i64,
+        pp_ints: &[Hybridization],
+    ) -> Result<Vec<(String, GreenTimeStep)>, String> {
+        use crate::xca_bridge::Operator;
+        let set = crate::xca_bridge::default_correlators(&self.hs)?;
+        let (ops_tau, ops_0): (Vec<&Operator>, Vec<&Operator>) = (
+            set.iter().map(|(_, a, _)| a).collect(),
+            set.iter().map(|(_, _, b)| b).collect(),
+        );
+        let steps = self.get_correlator_tstp(&ops_tau, &ops_0, tstp, pp_ints)?;
+        Ok(set
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .zip(steps)
+            .collect())
+    }
+
     /// Real-time single-particle Green's functions per GF vertex at
     /// `tstp >= 0` (blueprint `get_spgf`): the NCA/OCA kernels under
     /// `Solver::Ppsc`, the xca_rt kernels under `Solver::Xca`
@@ -1467,6 +1625,58 @@ impl ImpuritySolver {
             );
         }
         out
+    }
+
+    /// The correlator loops of the orders 1 to `order` through the chain
+    /// evaluator ([`Self::get_correlator_tstp`]): the skeletons of
+    /// `xca_rt::skeleton::correlator_k` of the pairs on the lines of the
+    /// step, wrapped as the loops of the Green's functions are in
+    /// [`Self::get_spgf_xca`], one step per pair.
+    fn get_correlator_xca(
+        &self,
+        contour: &Contour,
+        ops_tau: &[&crate::xca_bridge::Operator],
+        ops_0: &[&crate::xca_bridge::Operator],
+        tstp: i64,
+        pp_ints: &[Hybridization],
+    ) -> Result<Vec<GreenTimeStep>, String> {
+        let verts: Vec<xca_rt::skeleton::CorrelatorVertex> = ops_tau
+            .iter()
+            .zip(ops_0)
+            .map(|(op_tau, op_0)| xca_rt::skeleton::correlator_vertex(&self.hs, op_0, op_tau))
+            .collect::<Result<_, String>>()?;
+        let sk = xca_rt::skeleton::lines(pp_ints, self.boson.as_ref());
+        let mut out: Vec<GreenTimeStep> = (0..verts.len())
+            .map(|_| GreenTimeStep::new(contour, tstp, Sign::Fermi, Complex::ZERO))
+            .collect();
+        let mut cache = xca_rt::arc::WeightCache::new(self.h, self.beta / self.ntau as f64);
+        let mut loops = Vec::new();
+        for k in 1..=self.order {
+            loops.extend(
+                xca_rt::skeleton::correlator_k(&self.hs, &verts, &sk, k)
+                    .iter()
+                    .map(|g| xca_rt::chain::GreenLoop::from_green_k(g, &self.pp_g)),
+            );
+        }
+        // the grid of the solver must resolve the Matsubara components
+        // the loops read: said before anything is fitted
+        let functions = self.chain_functions(pp_ints, loops.iter().map(|l| &l.chain));
+        if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
+            return Err(report);
+        }
+        let integ = Integrator::new(self.kt as i64);
+        xca_rt::chain::add_green_tstp_chain(
+            tstp,
+            &loops,
+            self.beta,
+            self.kt as i64,
+            &integ,
+            &mut cache,
+            self.rt_twotime_tol,
+            self.rt_twotime_max_rank,
+            &mut out,
+        );
+        Ok(out)
     }
 
     /// Full two-time single-particle Green's function on the real-time
@@ -1704,6 +1914,47 @@ mod tests {
             eps_do: vec![0.0; nt + 2],
         };
         ImpuritySolver::new(nt, ntau, 5.0, 0.02, kt, 1, hs, ham)
+    }
+
+    /// The real-time two-time correlators
+    /// ([`ImpuritySolver::get_correlator_tstp`]) refuse what they cannot
+    /// compute, before anything is evaluated: a solver that is not
+    /// `Solver::Xca`, lists of different lengths, a step off the
+    /// real-time axis, and a pair of both fermion parities.
+    #[test]
+    fn correlator_tstp_refuses_what_it_cannot_compute() {
+        use crate::xca_bridge::Operator;
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = SingleBand {
+            mu: 0.0,
+            u: vec![3.0; 8],
+            eps_up: vec![0.0; 8],
+            eps_do: vec![0.0; 8],
+        };
+        let n_up = Operator::number(&hs, 0, 0).unwrap();
+        let n_dn = Operator::number(&hs, 0, 1).unwrap();
+        let c_up = Operator::from_terms(&hs, &[(Complex::ONE, vec![(0, false)])]).unwrap();
+        let ppsc = bench_solver(6, 32, 3);
+        let err = ppsc
+            .get_correlator_tstp(&[&n_up], &[&n_dn], 0, &[])
+            .unwrap_err();
+        assert!(err.contains("Solver::Xca"), "{err}");
+        let xca = ImpuritySolver::with_solver(6, 64, 5.0, 0.02, 3, Solver::Xca, 1, hs.clone(), ham);
+        let err = xca
+            .get_correlator_tstp(&[&n_up], &[&n_dn, &n_up], 0, &[])
+            .unwrap_err();
+        assert!(err.contains("operators at the time tau against"), "{err}");
+        let err = xca
+            .get_correlator_tstp(&[&n_up], &[&n_dn], -1, &[])
+            .unwrap_err();
+        assert!(err.contains("not on the real-time axis"), "{err}");
+        let err = xca
+            .get_correlator_tstp(&[&n_up], &[&c_up], 0, &[])
+            .unwrap_err();
+        assert!(
+            err.contains("the operators must share one fermion parity"),
+            "{err}"
+        );
     }
 
     #[test]

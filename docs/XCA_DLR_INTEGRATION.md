@@ -33,8 +33,13 @@
   的 `<T n(tau) n(0)>` 必须与 tau 无关，`g = 0.05` 时网格上的起伏逐阶为
   9.7e-5 → 6.1e-7 → 3.1e-9）与 `holstein_dimer_xca3_xca4_vs_ed`（重型门，约 11 秒：
   二聚体上 G 的 3、4 阶对含声子 ED，最大偏差 3.832509e-4、8.070901e-5；连同 1、2 阶是
-  4.020649e-2 → 4.573012e-3 → 3.832509e-4 → 8.070901e-5）。实时路径的 3 阶及以上仍然
-  拒绝玻色浴。
+  4.020649e-2 → 4.573012e-3 → 3.832509e-4 → 8.070901e-5）。实时路径的 3 阶及以上自 2026-12-11
+  起也接受玻色浴（链式求值器；此前拒绝）：门是 `src/xca_rt/tests.rs` 里参照递归与链式求值器
+  对本引擎的 `recursion_holstein_matches_xca_dlr_on_the_matsubara_axis`、
+  `green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis`、
+  `chain_loops_with_phonons_match_the_reference`，以及对含声子 ED 的实时孪生
+  `holstein_dimer_realtime_xca3_vs_ed`（重型门，约 25 分钟；淬火误差 1.588e-3，1、2 阶是
+  4.380e-2、8.651e-3）。详见 `docs/REALTIME_XCA_BATH.md` 第 13 节。
 - 一般算符的单时间关联函数 ⟨T A(τ)B(0)⟩：算符用算符串给出（与 `LocalHamiltonian::Terms`
   同一种表示），缺省集合 S_z–S_z、S_+–S_−、n–n（多带加 n_a–n_b）；对 TRIQS/xca 的
   Hubbard 原子参考 1.3e-10 / 6.5e-10（1、2 阶），对 ED 的误差 9.08e-2 → 3.98e-2（与
@@ -146,6 +151,10 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
 粒子数变化判定（`Evaluator::correlator_is_fermionic`），混用报错。配对符号只数费米线：奇算符的
 关联函数把外部那一对算作一条费米线，偶算符的不算。
 
+实时的双时关联函数（`ImpuritySolver::get_correlator_tstp`、`get_default_correlators_tstp`，1 阶到求解器的阶数
+都走实时链式求值器）：第 0 步的左混合分量与这里 `get_correlator` 的值一致（门实测至多 3.6e-7）；入口、分量
+约定与门见 `REALTIME_XCA_BATH.md` 第 14 节。
+
 两条要求：
 
 - **网格分辨基**：`ntau ≥ β · xca_w_max`。比率 1.0 时 Δ 的拟合误差约 1e-11，0.625 时
@@ -181,6 +190,24 @@ let op = Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true), (mode, fa
   （`hybridization_fit_residual`，相对 Δ 最大幅度的残差），超过 `100 xca_eps` 时警告。实测
   （β = 5、`w_max = 10`、ntau = 50）：浴极点在 0.8 / 1.0 / 1.1 / 1.2 / 1.5 / 2 / 3 倍 `w_max` 处的相对残差
   为 1.0e-11 / 8.0e-13 / 2.2e-9 / 2.0e-8 / 6.9e-7 / 9.9e-6 / 6.8e-5，比值约 1.17 以上的浴极点会被报出来。
+
+可选的自动选取（默认关闭）：`XcaSettings { auto_w_max: true, .. }`（配置键
+`xca_auto_w_max`）让截止自己盖住模型的最大能级差：取 `max(w_max, 1.2 R)`，只抬不降，
+并以网格能分辨的上限 `ntau / β` 为界；实际采用的截止记在 `ImpuritySolver::xca_w_max`。
+余量取 1.2 而不是警告里建议的 1.05：`R / (1.05 R) = 0.952` 仍超过 2 阶起的警告线
+0.95，而 1.2 给出 0.83，落在上面实测能收敛的区间（0.94 以内）。网格不够时截止停在
+`ntau / β`，原有的警告照旧给出。新建求解器时用
+`ImpuritySolver::xca_grid_for(&hs, &ham, order, beta, w_max)` 直接得到配套的
+`(w_max, ntau)`（`ntau = ceil(β w_max)`），交给 `with_solver` 与
+`XcaSettings { w_max, .. }`。三带密度型 U = 3、J = 0.4（R = 11.25，β = 5，2 阶）：
+ntau 128 时取 13.5，ntau 64 时以网格为界取 12.8（比值 0.879，不再警告），ntau 50 时
+保持 10 与警告；`xca_grid_for` 给出 `(13.5, 68)`。默认关闭：不设置时就是上面的行为，
+截止、警告与数字同前。
+在 prb96 的模型上（两个轨道，U = 15、J = 0.6，β = 1，R = 30.03）：默认截止下平衡态
+DMFT 循环因赝粒子自洽 200 次迭代不收敛而失败，`tests/ppsc_ref` 的那道门因此手工设
+`w_max = 30`；打开开关后在同一网格（ntau = 200）上截止升到 36.04，循环 32 次迭代收敛，
+与手工设 30 的结果一致（迭代数相同，末差 8.931e-9）。门：
+`auto_w_max_converges_where_the_default_cutoff_fails`。
 
 归一化方案 `xca_normalization`（TRIQS/xca 的 `normalization`）：每次自洽迭代里怎样把 η 调到
 `−Tr 𝒢(β) = 1`。
@@ -314,6 +341,11 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 - 3 阶的代价按带数增长得比 2 阶快得多：2→3 阶单带 ×54、两带 ×334、三带 ×549；两带→三带在 1 阶
   是 ×11、2 阶 ×59、3 阶 ×96。三带 3 阶一次解 8.3 小时，一次 DMFT 循环（约 35 次解）要 12 天，
   现在的求值器做不了。
+- 上面的三带是半满 Bethe 浴、全通道杂化的算例。在二聚体 `tests/threeband_dimer` 上（只
+  有自旋向上三个通道杂化），3 阶的一次自洽解是 1520 s（密度型）和 1813 s（完整
+  Kanamori），各 7 次迭代；机器负载 8 时各约 32 分钟。同一次运行里，3 阶的一个
+  Matsubara 步是 932 s，2 阶是 9.6 s。两道门（第 6 节）：
+  `threeband_dimer_xca_series_vs_ed`、`threeband_kanamori_bz_xca_series_vs_ed`。
 
 ## 6. 门禁分流
 
@@ -330,6 +362,8 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 | `tests/holstein_dimer::holstein_dimer_correlators_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 10 秒） | Holstein 二聚体（带声子）的缺省关联函数对含声子 ED，1–4 阶逐阶至少好 2 倍，4 阶 < 3e-5、6e-5、6e-3（实测 6.9e-6、1.4e-5、1.5e-3）。修正前 n–n 在 2 阶是 3.3e-1 |
 | `tests/holstein_dimer::density_coupled_atom_density_correlator_is_constant`（默认层，约 4 秒） | 声子耦合总密度的原子极限 `V = 0`、`g = 0.05`：`<T n(τ)n(0)>` 的起伏逐阶至少降 10 倍（实测 70 倍、64 倍：4.3e-3、6.1e-5、9.6e-7），`τ = 0` 处等于位移振子的闭式。与 `holstein_atom_density_correlator_is_constant` 对应，顶点换成 `n_up + n_dn` |
 | `tests/holstein_dimer::density_coupled_dimer_xca1_to_xca4_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，约 85 秒） | 上游“单个玻色子”教程的算例在 nQIST 里最接近的对应：自旋简并的能级，声子耦合总密度（β = 10、ε = 0.15、浴能级 0.1、V = 0.25、g = 0.5、ω₀ = 1、U = 0、20 个声子能级），对含声子 ED：G 的最大偏差逐阶下降、4 阶 < 5e-2（实测 7.5e-2 → 1.7e-2 → 1.5e-2 → 1.3e-2），三个关联函数同样逐阶下降。强耦合点，级数收敛慢，不是符号缺陷的探测器（修正前也通过） |
+| `tests/threeband_dimer::threeband_dimer_xca_series_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 25–32 分钟，视负载而定） | 密度型三带二聚体的 XCA 1→3 阶对 512 态 ED：各阶最大偏差 < 2.0e-2、2.0e-3、3.0e-4，且逐阶至少好 5 倍（实测 9.57e-3 / 1.10e-2 / 1.20e-2，4.33e-4 / 6.33e-4 / 8.60e-4，5.88e-5 / 7.13e-5 / 8.55e-5；3 阶比 2 阶好 7–10 倍）。这个二聚体的 3 阶此前没有跑过：一个 Matsubara 步约 12–16 分钟（自洽 7 次迭代，每次约 104–133 秒；2 阶是 1.4 秒），外循环两步。模型在默认截止内（R = 7.16，比值 0.72） |
+| `tests/threeband_dimer::threeband_kanamori_bz_xca_series_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 30–32 分钟，视负载而定） | 完整 Kanamori 三带二聚体（Bz = 0.2）的 XCA 1→3 阶对 ED：各阶 < 2.5e-2、1.5e-3、1.5e-4，逐阶至少好 5 倍（实测 1.23e-2 / 4.91e-3 / 1.77e-2，2.48e-4 / 3.20e-4 / 6.55e-4，2.04e-5 / 2.45e-5 / 4.19e-5；3 阶比 2 阶好 12–16 倍）。一个 Matsubara 步约 14–17 分钟（R = 7.63，比值 0.76） |
 | `ppsc_ref` 两个 Holstein Xca 门 | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数与轨迹只报告 |
 | `solver.rs` 的 `realtime_gf_closure_same_for_order2_and_order3` | `#[ignore]`：实时 ≥3 阶路线暂停 |
 | `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：夹具只有 8 个虚时点，早于 DLR 引擎（要求 `ntau >= beta xca_w_max`，这里至少 50 个）；忽略理由已于 2026-12-10 更正 |
@@ -340,8 +374,10 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 | `tests/ppsc_ref::three_band_xca_refined_grid_matches_native`（新重型门，`scripts/heavy_gates.sh`） | Xca 与原生核同在 ntau 256：平衡态 d ≤ 2e-7，START n ≤ 5e-6、Q ≤ 3e-6，实时行在打印分辨率内（release 53 秒） |
 | `tests/ppsc_ref::prb96_xca_photodoping_matches_reference` | 保持机器精度（`w_max = 30`），通过 |
 
-重型门的跑法：`scripts/heavy_gates_par.sh` 用 4 个并行进程跑 `scripts/heavy_gates.list` 里的 22 道门
-（清单与 `heavy_gates.sh` 共用；并行约 4–6 小时，顺序约 15 小时）。`--dry-run` 看队列与测试二进制的
+重型门的跑法：`scripts/heavy_gates_par.sh` 用 4 个并行进程跑
+`scripts/heavy_gates.list` 里的重型门（清单与 `heavy_gates.sh` 共用；2026-12-12 起为
+32 道。下面的耗时是清单为 22 道时的实测：并行约 4–6 小时，顺序约 15 小时）。
+`--dry-run` 看队列与测试二进制的
 sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 脱离运行，`--jobs N` 限进程数，
 位置参数是 `target::test` 的子串（逗号分隔多个，例如 `xca_oca,three_band_xca_refined` 选出 5 道 Xca 门）；
 机器上已有测试进程、总数会超过 4 时拒绝启动（`--allow-busy` 覆盖）。运行目录

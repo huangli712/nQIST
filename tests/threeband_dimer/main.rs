@@ -618,6 +618,71 @@ fn threeband_kanamori_bz_xca_oca_vs_ed() {
     check_dimer_vs_ed(Solver::Xca, 2, kanamori_bz_ham(), 1.5e-3);
 }
 
+/// Equilibrium gate of the XCA series for a three-band model: the
+/// errors of the orders 1, 2 and 3 against the 512-state exact
+/// reference must stay below `budgets[order - 1]`, orbital by orbital,
+/// and must fall by a factor of 5 from order to order (the criterion of
+/// `xca_twoband_dimer_converges_to_exact` in `tests/xca_twoband_dimer`).
+fn check_xca_series_vs_ed(ham: LocalHamiltonian, budgets: [[f64; 3]; 3]) {
+    let mut errors: Vec<[f64; 3]> = Vec::new();
+    for order in 1..=3usize {
+        let started = std::time::Instant::now();
+        let err = dimer_errors(&ham, Solver::Xca, order, 1.0);
+        println!(
+            "threeband Xca order {order}: max |G-Ged| orb1 {:+.6e} orb2 {:+.6e} orb3 {:+.6e} ({} s)",
+            err[0],
+            err[1],
+            err[2],
+            started.elapsed().as_secs()
+        );
+        errors.push(err);
+    }
+    for o in 0..3 {
+        for order in 0..3 {
+            assert!(
+                errors[order][o] < budgets[order][o],
+                "order {}, orbital {o}: {errors:?}",
+                order + 1
+            );
+        }
+        assert!(
+            errors[1][o] < 0.2 * errors[0][o] && errors[2][o] < 0.2 * errors[1][o],
+            "orbital {o}: the series must fall order by order: {errors:?}"
+        );
+    }
+}
+
+/// The XCA series on the density-density three-band dimer: orders 1 to
+/// 3 against the exact reference, falling order by order. The orders 1
+/// and 2 are those of the default gates above; the order 3 had not been
+/// run on this dimer before. It measures 5.88e-5 / 7.13e-5 / 8.55e-5
+/// against 4.33e-4 / 6.33e-4 / 8.60e-4 at the order 2 (a factor 7 to
+/// 10). Its Matsubara step costs about 12 minutes (7 iterations of
+/// the pseudo-particle self-consistency at 104 s each, against 1.4 s at
+/// the order 2), and the outer loop takes two of them. HEAVY: 25 to
+/// 32 min in a release build, depending on the load (1520 s on a quiet
+/// machine, 1917 s with the machine loaded); ignored for the default
+/// suite, run via `scripts/heavy_gates.sh`.
+#[test]
+#[ignore = "heavy: three-band XCA(3) equilibrium dimer, density model (25 to 32 min); run via scripts/heavy_gates.sh"]
+fn threeband_dimer_xca_series_vs_ed() {
+    check_xca_series_vs_ed(density_ham(), [[2.0e-2; 3], [2.0e-3; 3], [3.0e-4; 3]]);
+}
+
+/// The XCA series on the full Kanamori three-band dimer with Bz = 0.2:
+/// orders 1 to 3 against the exact reference, falling order by order.
+/// The order 3 measures 2.04e-5 / 2.45e-5 / 4.19e-5 against 2.48e-4 /
+/// 3.20e-4 / 6.55e-4 at the order 2 (a factor 12 to 16). HEAVY: 30 to
+/// 32 min in a release build, depending on the load (1813 s on a quiet
+/// machine, 1941 s with the machine loaded); the Matsubara step of the
+/// order 3 takes 14 minutes here, against 12 on the density-density
+/// model. Ignored for the default suite, run via `scripts/heavy_gates.sh`.
+#[test]
+#[ignore = "heavy: three-band XCA(3) equilibrium dimer, full Kanamori (30 to 32 min); run via scripts/heavy_gates.sh"]
+fn threeband_kanamori_bz_xca_series_vs_ed() {
+    check_xca_series_vs_ed(kanamori_bz_ham(), [[2.5e-2; 3], [1.5e-3; 3], [1.5e-4; 3]]);
+}
+
 // ------------------------------------------------------------------
 // real-time dimer: stationarity + J quench against EdEvolution
 // ------------------------------------------------------------------

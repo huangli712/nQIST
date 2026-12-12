@@ -844,6 +844,21 @@ fn holstein_dimer_realtime_xca_oca_vs_ed() {
     check_holstein_dimer_realtime(Solver::Xca, 2, false);
 }
 
+/// Solver-selection parity: XCA order 3 in real time through the chain
+/// evaluator with the bosonic lines (the orders 1 and 2 are the gates
+/// above), the same three legs: stationarity without and with the
+/// bath, the phonon-coupling quench against the exact evolution on the
+/// fermion + phonon space. Measured: drifts 4.065e-11 and 1.455e-9,
+/// `max |G - G_ed|` 1.588e-3 under the quench (4.380e-2 and 8.651e-3
+/// at the orders 1 and 2). About 24 min in release on a loaded
+/// machine, most of it in the equilibrium window of each leg; ignored
+/// by default, `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "about 25 min in release; registered in scripts/heavy_gates.list"]
+fn holstein_dimer_realtime_xca3_vs_ed() {
+    check_holstein_dimer_realtime(Solver::Xca, 3, false);
+}
+
 /// `<T n(tau) n(0)>` of the Holstein atom (`V = 0`, the default set of
 /// [`ImpuritySolver::get_default_correlators`]) at the XCA orders 1-3 and
 /// `g = 0.05`: `n` is diagonal, so the correlator does not depend on

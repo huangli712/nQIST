@@ -474,7 +474,7 @@ impl Operator {
 
     /// The operator as the block-sparse operator of `xca_dlr` on the
     /// Fock space of `model`.
-    fn block_op(&self, model: &Model) -> BlockOp {
+    pub(crate) fn block_op(&self, model: &Model) -> BlockOp {
         let fock = &model.fock;
         // the blocks of `xca_dlr` are indexed by block, the sectors of
         // nQIST by sector: block `block_of_sector[s]` is sector `s`
@@ -1615,6 +1615,255 @@ mod tests {
                 .expect("Solver::Xca")
                 .level_hint()
                 .is_none()
+        );
+    }
+
+    /// [`XcaSettings::auto_w_max`]: the cutoff is raised to cover the
+    /// largest level difference of the model, `max(w_max, 1.2 R)`, as far
+    /// as the imaginary-time grid resolves it and never beyond, and never
+    /// below the `w_max` given; off (the default) nothing moves. The
+    /// three-band case of `tests/ppsc_ref` (`R = 11.25`, `beta = 5`, order
+    /// 2): `ntau = 128` resolves `25.6` and takes `1.2 R = 13.5`; `ntau =
+    /// 64` resolves `12.8` and takes that (`R = 0.879 w_max`: no warning,
+    /// where the default cutoff warns); `ntau = 50` resolves `10.0` and
+    /// keeps the cutoff and the warning: the grid is the limit then.
+    #[test]
+    fn auto_w_max_raises_the_cutoff_as_far_as_the_grid_resolves() {
+        let hs = build(3, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::ThreeBand {
+            mu: 0.0,
+            u: vec![3.0; 6],
+            j: vec![0.4; 6],
+            delta: vec![0.0; 6],
+            bz: vec![0.0; 6],
+        };
+        let auto = XcaSettings {
+            auto_w_max: true,
+            ..XcaSettings::DEFAULT
+        };
+        // (ntau, the cutoff limited by the grid, whether the level hint warns)
+        for (ntau, limited, warned) in [
+            (128usize, None, false),
+            (64, Some(12.8), false),
+            (50, Some(10.0), true),
+        ] {
+            let mut solver = ImpuritySolver::with_solver(
+                4,
+                ntau,
+                5.0,
+                0.02,
+                5,
+                Family::Xca,
+                2,
+                hs.clone(),
+                ham.clone(),
+            );
+            assert_eq!(solver.xca_w_max, 10.0, "the default, ntau = {ntau}");
+            let engine = solver.xca.as_ref().expect("Solver::Xca");
+            assert!(
+                engine.level_hint().is_some(),
+                "the default warns, ntau = {ntau}"
+            );
+            let rate = engine.largest_rate;
+            solver.set_xca_settings(auto);
+            let engine = solver.xca.as_ref().expect("Solver::Xca");
+            eprintln!(
+                "ntau = {ntau}: largest level difference {rate:.3}, cutoff taken {} (ratio {:.3}): {}",
+                solver.xca_w_max,
+                rate / solver.xca_w_max,
+                engine.level_hint().as_deref().unwrap_or("no warning")
+            );
+            let taken = limited.unwrap_or(1.2 * rate);
+            assert!(
+                (solver.xca_w_max - taken).abs() <= 4.0 * f64::EPSILON * taken,
+                "ntau = {ntau}: {}",
+                solver.xca_w_max
+            );
+            assert!(
+                ntau as f64 >= 5.0 * solver.xca_w_max,
+                "the grid resolves it, ntau = {ntau}"
+            );
+            assert_eq!(engine.level_hint().is_some(), warned, "ntau = {ntau}");
+            // off again: the cutoff given is back
+            solver.set_xca_settings(XcaSettings::DEFAULT);
+            assert_eq!(solver.xca_w_max, 10.0, "ntau = {ntau}");
+            assert!(
+                solver
+                    .xca
+                    .as_ref()
+                    .expect("Solver::Xca")
+                    .level_hint()
+                    .is_some()
+            );
+        }
+        // never below the cutoff given: the single-band dimer (U = 1) lies
+        // inside the default one
+        let (hs, ham, _, _) = dimer(4, 80, 8.0, 0.02);
+        let mut solver = ImpuritySolver::with_solver(4, 80, 8.0, 0.02, 5, Family::Xca, 1, hs, ham);
+        solver.set_xca_settings(auto);
+        assert_eq!(solver.xca_w_max, 10.0, "a model inside the default cutoff");
+        assert!(
+            solver
+                .xca
+                .as_ref()
+                .expect("Solver::Xca")
+                .level_hint()
+                .is_none()
+        );
+    }
+
+    /// [`ImpuritySolver::xca_grid_for`]: the cutoff covers the largest
+    /// level difference with the margin `1.2` and the grid resolves it
+    /// (the Matsubara step of the engine accepts the pair); a model inside
+    /// the cutoff given keeps it.
+    #[test]
+    fn xca_grid_for_gives_a_grid_that_resolves_the_covering_cutoff() {
+        let hs = build(3, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::ThreeBand {
+            mu: 0.0,
+            u: vec![3.0; 6],
+            j: vec![0.4; 6],
+            delta: vec![0.0; 6],
+            bz: vec![0.0; 6],
+        };
+        let (w_max, ntau) = ImpuritySolver::xca_grid_for(&hs, &ham, 2, 5.0, 10.0).unwrap();
+        let mut engine = Engine::new(&hs, &ham, 2, 5.0, w_max, 1e-10, ntau).unwrap();
+        eprintln!(
+            "three-band U = 3, order 2: w_max = {w_max:.3} (ratio {:.3}), ntau = {ntau}",
+            engine.largest_rate / w_max
+        );
+        assert!((w_max - 1.2 * engine.largest_rate).abs() < 1e-12, "{w_max}");
+        assert_eq!(ntau, (5.0 * w_max).ceil() as usize);
+        assert!(engine.level_hint().is_none());
+        engine
+            .solve(&[], None)
+            .expect("the grid resolves the cutoff");
+        // a model inside the cutoff given keeps it: the single-band dimer
+        let (hs, ham, _, _) = dimer(4, 80, 8.0, 0.02);
+        let (w_max, ntau) = ImpuritySolver::xca_grid_for(&hs, &ham, 1, 8.0, 10.0).unwrap();
+        assert_eq!((w_max, ntau), (10.0, 80));
+        Engine::new(&hs, &ham, 1, 8.0, w_max, 1e-10, ntau)
+            .unwrap()
+            .solve(&[], None)
+            .expect("the grid resolves the cutoff");
+    }
+
+    /// [`XcaSettings::auto_w_max`] on the model of prb96
+    /// (`tests/ppsc_ref`: two orbitals with `U = 15`, `J = 0.6` at
+    /// `beta = 1`, largest level difference `30.03`). With the default
+    /// cutoff the equilibrium DMFT loop of the order 1 fails: the
+    /// pseudo-particle self-consistency does not converge in 200
+    /// iterations (that gate sets `w_max = 30` by hand). With the switch
+    /// the loop on the same grid (`ntau = 200`) converges without any
+    /// setting: the cutoff is raised to `1.2 R = 36.04`, and the loop
+    /// takes the same 32 iterations and ends at the same error as with
+    /// `30` (`8.931e-9` for both). About 1 s in release, 18 s in a debug
+    /// build.
+    #[test]
+    fn auto_w_max_converges_where_the_default_cutoff_fails() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let hop: f64 = include_str!("../data/ppsc/prb96_photodoping/tseries.txt")
+            .lines()
+            .next()
+            .expect("t-series")
+            .trim()
+            .parse()
+            .expect("t-series value");
+        let (nt, ntau) = (6usize, 200usize);
+        let tvec = vec![hop; nt + 2];
+        let hs = build(2, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::TwoBand {
+            mu: 0.0,
+            u: vec![15.0; nt + 2],
+            j: vec![0.6; nt + 2],
+            delta: vec![0.0; nt + 2],
+            bz: vec![0.0; nt + 2],
+        };
+        let thirty = XcaSettings {
+            w_max: 30.0,
+            ..XcaSettings::DEFAULT
+        };
+        let switch = XcaSettings {
+            auto_w_max: true,
+            ..XcaSettings::DEFAULT
+        };
+        // (label, settings, whether the Matsubara step has to fail): the
+        // default cutoff, the value that gate sets by hand, the switch
+        let mut solved = Vec::new();
+        for (label, settings, fails) in [
+            ("default", XcaSettings::DEFAULT, true),
+            ("w_max = 30", thirty, false),
+            ("auto_w_max", switch, false),
+        ] {
+            let mut solver = ImpuritySolver::with_solver(
+                nt,
+                ntau,
+                1.0,
+                0.02,
+                5,
+                Family::Xca,
+                1,
+                hs.clone(),
+                ham.clone(),
+            );
+            solver.set_xca_settings(settings);
+            let cutoff = solver.xca_w_max;
+            let run = catch_unwind(AssertUnwindSafe(|| {
+                crate::dmft::run_equilibrium_multi(
+                    &mut solver,
+                    &tvec,
+                    &[0, 1, 2, 3],
+                    0.5,
+                    1e-8,
+                    100,
+                )
+                .0
+            }));
+            let log = match run {
+                Ok(log) => log,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    eprintln!("{label}: cutoff {cutoff} fails: {msg}");
+                    assert!(
+                        fails
+                            && msg
+                                .contains("the pseudo-particle self-consistency did not converge"),
+                        "{label}: {msg}"
+                    );
+                    continue;
+                }
+            };
+            assert!(!fails, "{label}: the Matsubara step must fail here");
+            let last = log.iter_lines.last().expect("an iteration");
+            eprintln!(
+                "{label}: cutoff {cutoff} -> {}, converged = {} after {} DMFT iterations, {last}",
+                solver.xca_w_max,
+                log.converged,
+                log.iter_lines.len()
+            );
+            assert!(log.converged, "{label}: the DMFT loop did not converge");
+            let error = last.rsplit(' ').next().unwrap().parse::<f64>().unwrap();
+            let rate = solver.xca.as_ref().expect("Solver::Xca").largest_rate;
+            solved.push((log.iter_lines.len(), error, solver.xca_w_max, rate));
+        }
+        // (DMFT iterations, final error, cutoff, largest level difference)
+        let (by_hand, automatic) = (&solved[0], &solved[1]);
+        assert!(
+            (by_hand.0 as i64 - automatic.0 as i64).abs() <= 2,
+            "the same DMFT path: {by_hand:?} against {automatic:?}"
+        );
+        assert!(
+            (automatic.1 - by_hand.1).abs() <= 1e-3 * by_hand.1,
+            "the same final error: {by_hand:?} against {automatic:?}"
+        );
+        assert!(
+            (automatic.2 - 1.2 * automatic.3).abs() < 1e-12,
+            "the cutoff covers the level difference with the margin: {automatic:?}"
         );
     }
 

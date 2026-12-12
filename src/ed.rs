@@ -378,8 +378,10 @@ impl EdReference {
 /// Real-time correlators of a quenched impurity + bath system: the
 /// thermal initial state comes from `h0`, and the propagation is
 /// piecewise constant with the per-step Hamiltonians. Only the
-/// requested `modes` are tracked. Memory grows as
-/// `modes.len() * (nsteps + 1) * dim^2`.
+/// requested `modes` are tracked, and the operators of
+/// [`EdEvolution::build_quench_tracking_with_layout`] when there are.
+/// Memory grows as
+/// `(modes.len() + operators) * (nsteps + 1) * dim^2`.
 pub struct EdEvolution {
     dt: f64,
     modes: Vec<usize>,
@@ -387,6 +389,11 @@ pub struct EdEvolution {
     /// Heisenberg-evolved annihilation operators `A(t_n) = U^dag c U`
     /// at `t_n = n * dt`, per tracked mode.
     a_t: Vec<Vec<DenseMat>>,
+    /// Heisenberg-evolved tracked operators `U^dag O U` at `t_n`, per
+    /// operator, and whether each is fermionic (an odd number of
+    /// fermion operators in every one of its strings).
+    o_t: Vec<Vec<DenseMat>>,
+    odd: Vec<bool>,
 }
 
 impl EdEvolution {
@@ -442,6 +449,8 @@ impl EdEvolution {
             modes: modes.to_vec(),
             rho0: thermal_density(h0, beta),
             a_t,
+            o_t: Vec::new(),
+            odd: Vec::new(),
         }
     }
 
@@ -470,6 +479,25 @@ impl EdEvolution {
         modes: &[usize],
         nfbits: usize,
     ) -> EdEvolution {
+        Self::build_quench_tracking_with_layout(h0, h1, nt, dt, beta, modes, &[], nfbits)
+    }
+
+    /// [`EdEvolution::build_quench_with_layout`] tracking the weighted
+    /// sums of operator strings `ops` too (the terms of
+    /// [`crate::xca_bridge::Operator::from_terms`]; every string acts on
+    /// the fermion modes, like the string of
+    /// [`EdReference::expectation`]): the two-time correlators of their
+    /// pairs are [`Self::correlator_gtr`] and [`Self::correlator_les`].
+    pub fn build_quench_tracking_with_layout(
+        h0: &DenseMat,
+        h1: &DenseMat,
+        nt: usize,
+        dt: f64,
+        beta: f64,
+        modes: &[usize],
+        ops: &[Vec<(Complex, Vec<(usize, bool)>)>],
+        nfbits: usize,
+    ) -> EdEvolution {
         let lay = Layout::new(nfbits, h0.size() >> nfbits);
         assert_eq!(
             lay.dim(),
@@ -477,6 +505,10 @@ impl EdEvolution {
             "ed: layout does not match the Hamiltonian size"
         );
         let mut a_t: Vec<Vec<DenseMat>> = modes.iter().map(|&m| vec![c_matrix(&lay, m)]).collect();
+        let mut o_t: Vec<Vec<DenseMat>> = ops
+            .iter()
+            .map(|op| vec![operator_matrix(&lay, op)])
+            .collect();
         let mut u = identity(h0.size());
         let prop = spectral_propagator(h1, dt);
         for _ in 0..nt {
@@ -486,18 +518,43 @@ impl EdEvolution {
                 let cm = c_matrix(&lay, m);
                 a_t[mi].push(ua.mat_mul(&cm).mat_mul(&u));
             }
+            for (oi, op) in ops.iter().enumerate() {
+                let om = operator_matrix(&lay, op);
+                o_t[oi].push(ua.mat_mul(&om).mat_mul(&u));
+            }
         }
         EdEvolution {
             dt,
             modes: modes.to_vec(),
             rho0: thermal_density(h0, beta),
             a_t,
+            o_t,
+            odd: ops.iter().map(|op| operator_odd(op)).collect(),
         }
+    }
+
+    /// [`EdEvolution::build_quench_tracking_with_layout`] with the
+    /// layout of [`EdEvolution::build_quench`].
+    pub fn build_quench_tracking(
+        h0: &DenseMat,
+        h1: &DenseMat,
+        nt: usize,
+        dt: f64,
+        beta: f64,
+        modes: &[usize],
+        ops: &[Vec<(Complex, Vec<(usize, bool)>)>],
+    ) -> EdEvolution {
+        let nfbits = nfbits_of_pow2(h0.size());
+        Self::build_quench_tracking_with_layout(h0, h1, nt, dt, beta, modes, ops, nfbits)
     }
 
     /// Number of stored time points (`nsteps + 1`, `t_n = n * dt`).
     pub fn ntimes(&self) -> usize {
-        self.a_t.first().map(|v| v.len()).unwrap_or(0)
+        self.a_t
+            .first()
+            .or_else(|| self.o_t.first())
+            .map(|v| v.len())
+            .unwrap_or(0)
     }
 
     /// `G^>(t_n, t_np) = -i Tr[rho0 A(t_n) A^dag(t_np)]`.
@@ -524,6 +581,53 @@ impl EdEvolution {
         let aa = self.a_t[k][n].mat_mul(&self.a_t[k][np].adjoint());
         let ad = self.a_t[k][np].adjoint().mat_mul(&self.a_t[k][n]);
         Complex::new(0.0, -1.0) * (trace_prod(&self.rho0, &aa) + trace_prod(&self.rho0, &ad))
+    }
+
+    /// The number of tracked operators.
+    pub fn noperators(&self) -> usize {
+        self.o_t.len()
+    }
+
+    fn operator_index(&self, a: usize) -> usize {
+        if a >= self.o_t.len() {
+            panic!("ed: operator {a} not tracked");
+        }
+        a
+    }
+
+    /// `Tr[rho0 X_a(t_n) X_b(t_np)]` for the tracked operators `a`, `b`
+    /// ([`EdEvolution::build_quench_tracking_with_layout`]).
+    pub fn operator_trace(&self, a: usize, n: usize, b: usize, np: usize) -> Complex {
+        let (x, y) = (self.operator_index(a), self.operator_index(b));
+        trace_prod(&self.rho0, &self.o_t[x][n].mat_mul(&self.o_t[y][np]))
+    }
+
+    /// The greater component of the two-time correlator of the tracked
+    /// pair `(a, b)`, the operator `a` at the later time `t_n`:
+    /// `-i <X_a(t_n) X_b(t_np)>` for an odd pair, the Green's function
+    /// of a mode for its annihilation and creation operators
+    /// ([`Self::greens_gtr`]); `i <X_a(t_n) X_b(t_np)>` for an even
+    /// pair. The operators of a pair must share one fermion parity.
+    pub fn correlator_gtr(&self, a: usize, b: usize, n: usize, np: usize) -> Complex {
+        self.one_parity(a, b);
+        let sign = if self.odd[a] { -1.0 } else { 1.0 };
+        Complex::new(0.0, sign) * self.operator_trace(a, n, b, np)
+    }
+
+    /// The lesser component of the tracked pair `(a, b)`, the operator
+    /// `b` at the later time: `i <X_b(t_n) X_a(t_np)>` for a pair of
+    /// either parity ([`Self::greens_les`] for an odd pair).
+    pub fn correlator_les(&self, a: usize, b: usize, n: usize, np: usize) -> Complex {
+        self.one_parity(a, b);
+        Complex::new(0.0, 1.0) * self.operator_trace(b, n, a, np)
+    }
+
+    fn one_parity(&self, a: usize, b: usize) {
+        let (x, y) = (self.operator_index(a), self.operator_index(b));
+        assert!(
+            self.odd[x] == self.odd[y],
+            "ed: the operators of a correlator must share one fermion parity"
+        );
     }
 
     fn mode_index(&self, mode: usize) -> usize {
@@ -584,6 +688,35 @@ fn apply_term(h: &mut DenseMat, lay: &Layout, coeff: Complex, ops: &[(usize, boo
             h.set(row, idx, cur + coeff * s);
         }
     }
+}
+
+/// The weighted sum of operator strings `terms` in the occupation
+/// basis.
+fn operator_matrix(lay: &Layout, terms: &[(Complex, Vec<(usize, bool)>)]) -> DenseMat {
+    let mut om = DenseMat::zeros(lay.dim());
+    for (coeff, ops) in terms {
+        for idx in 0..lay.dim() {
+            let (f, p) = lay.split(idx);
+            if let Some((tgt, s)) = apply_ops(ops, f as u64) {
+                let at = lay.join(tgt as usize, p);
+                om.set(at, idx, om.get(at, idx) + *coeff * s);
+            }
+        }
+    }
+    om
+}
+
+/// Whether the weighted sum of operator strings `terms` is fermionic:
+/// every string then has an odd number of operators (an operator
+/// without strings is even).
+fn operator_odd(terms: &[(Complex, Vec<(usize, bool)>)]) -> bool {
+    let odd = |ops: &[(usize, bool)]| ops.len() % 2 == 1;
+    let first = terms.first().is_some_and(|(_, ops)| odd(ops));
+    assert!(
+        terms.iter().all(|(_, ops)| odd(ops) == first),
+        "ed: an operator has strings of both fermion parities"
+    );
+    first
 }
 
 /// Full joint-space Hamiltonian: the complete impurity sector
@@ -1345,5 +1478,112 @@ mod tests {
         worst = worst.max((flip[0] - (ed.expectation(&N_UP) - ed.expectation(&DOCC))).abs());
         println!("ED Lehmann correlator: worst {worst:.3e}");
         assert!(worst < 1e-13, "Lehmann correlator mismatch: {worst:.3e}");
+    }
+
+    /// The strings `n_up + n_dn`, `S_z`, `S_+` and `S_-` of the single
+    /// band as weighted sums of operator strings.
+    fn even_strings() -> [Vec<(Complex, Vec<(usize, bool)>)>; 4] {
+        [
+            vec![(Complex::ONE, N_UP.to_vec()), (Complex::ONE, N_DN.to_vec())],
+            vec![
+                (Complex::new(0.5, 0.0), N_UP.to_vec()),
+                (Complex::new(-0.5, 0.0), N_DN.to_vec()),
+            ],
+            vec![(Complex::ONE, S_PLUS.to_vec())],
+            vec![(Complex::ONE, S_MINUS.to_vec())],
+        ]
+    }
+
+    #[test]
+    fn tracked_annihilation_and_creation_reproduce_the_greens_functions() {
+        // the pair (c, c^dag) of every mode tracked as operators is
+        // the Green's function of the mode, at every step of the quench
+        let hs = build(2, SectorClass::SpinResolved);
+        let h0 = hamiltonian_at(&twoband_ham(2.0, 0.4, 0.8, 8), &hs, &dimer_bath(), &[], -1);
+        let h1 = hamiltonian_at(&twoband_ham(3.0, 0.4, 0.8, 8), &hs, &dimer_bath(), &[], -1);
+        let modes = [0usize, 1, 2, 3];
+        let ops: Vec<Vec<(Complex, Vec<(usize, bool)>)>> = modes
+            .iter()
+            .flat_map(|&m| {
+                [
+                    vec![(Complex::ONE, vec![(m, false)])],
+                    vec![(Complex::ONE, vec![(m, true)])],
+                ]
+            })
+            .collect();
+        let ev = EdEvolution::build_quench_tracking(&h0, &h1, 25, 0.06, BETA, &modes, &ops);
+        let plain = EdEvolution::build_quench(&h0, &h1, 25, 0.06, BETA, &modes);
+        assert_eq!(ev.noperators(), 2 * modes.len());
+        assert_eq!(ev.ntimes(), plain.ntimes());
+        let mut worst = 0.0f64;
+        for (k, &m) in modes.iter().enumerate() {
+            let (c, cdag) = (2 * k, 2 * k + 1);
+            for (n, np) in [(0usize, 0usize), (9, 0), (25, 12), (20, 7)] {
+                worst = worst
+                    .max((ev.correlator_gtr(c, cdag, n, np) - plain.greens_gtr(m, n, np)).abs());
+                // the lesser entry at `(np, n)`: the creation operator
+                // at the later time
+                worst = worst
+                    .max((ev.correlator_les(c, cdag, n, np) - plain.greens_les(m, np, n)).abs());
+            }
+        }
+        println!("ED tracked (c, c^dag) against the Green's functions: worst {worst:.3e}");
+        assert!(worst < 1e-13, "tracked Green's functions: {worst:.3e}");
+    }
+
+    #[test]
+    fn tracked_even_correlators_without_a_quench_match_lehmann() {
+        // H(t) = h0: at equal times the greater component of an even
+        // pair is i times the expectation of the product `X_a X_b` and
+        // the lesser one i times that of `X_b X_a` (the Lehmann
+        // correlators at tau = 0; they differ for the two spin flips:
+        // the bath lifts the spin symmetry), and both components depend
+        // on the time difference alone
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = singleband_ham(2.0, 2);
+        let bath = dimer_bath();
+        let h = hamiltonian_at(&ham, &hs, &bath, &[], -1);
+        let ed = EdReference::build(&ham, &hs, &bath, &[], BETA);
+        let ops = even_strings();
+        let ev = EdEvolution::build_quench_tracking(&h, &h, 20, 0.05, BETA, &[0, 1], &ops);
+        let i = Complex::new(0.0, 1.0);
+        let mut worst = 0.0f64;
+        for a in 0..ops.len() {
+            for b in 0..ops.len() {
+                let (ab, ba) = (
+                    ed.correlator_tau(&ops[a], &ops[b], &[0.0])[0],
+                    ed.correlator_tau(&ops[b], &ops[a], &[0.0])[0],
+                );
+                for t in [0usize, 7, 20] {
+                    worst = worst.max((ev.correlator_gtr(a, b, t, t) - i * ab).abs());
+                    worst = worst.max((ev.correlator_les(a, b, t, t) - i * ba).abs());
+                }
+                for (n, np) in [(12usize, 2usize), (20, 4), (9, 8)] {
+                    worst = worst.max(
+                        (ev.correlator_gtr(a, b, n, np) - ev.correlator_gtr(a, b, n - 2, np - 2))
+                            .abs(),
+                    );
+                    worst = worst.max(
+                        (ev.correlator_les(a, b, n, np) - ev.correlator_les(a, b, n - 2, np - 2))
+                            .abs(),
+                    );
+                }
+            }
+        }
+        println!("ED tracked even correlators without a quench: worst {worst:.3e}");
+        assert!(worst < 1e-12, "tracked even correlators: {worst:.3e}");
+    }
+
+    #[test]
+    #[should_panic(expected = "share one fermion parity")]
+    fn tracked_correlators_refuse_a_pair_of_both_parities() {
+        let hs = build(1, SectorClass::SpinResolved);
+        let h = hamiltonian_at(&singleband_ham(2.0, 2), &hs, &dimer_bath(), &[], -1);
+        let ops = [
+            vec![(Complex::ONE, N_UP.to_vec())],
+            vec![(Complex::ONE, vec![(0, false)])],
+        ];
+        let ev = EdEvolution::build_quench_tracking(&h, &h, 4, 0.05, BETA, &[], &ops);
+        let _ = ev.correlator_gtr(0, 1, 1, 0);
     }
 }

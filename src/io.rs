@@ -441,8 +441,8 @@ impl CaseConfig {
 impl XcaSettings {
     /// Read the `xca_*` keys of a case (`xca_w_max`, `xca_eps`,
     /// `xca_compress`, `xca_hyb_tol`, `xca_tol`, `xca_maxiter`,
-    /// `xca_normalization`); an absent key keeps its value of
-    /// [`Self::DEFAULT`].
+    /// `xca_normalization`, `xca_auto_w_max`); an absent key keeps its value
+    /// of [`Self::DEFAULT`].
     pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
         let d = Self::DEFAULT;
         Ok(Self {
@@ -453,6 +453,7 @@ impl XcaSettings {
             tol: t.get_f64("xca_tol").unwrap_or(d.tol),
             maxiter: t.get_usize("xca_maxiter").unwrap_or(d.maxiter),
             normalization: t.get_normalization("xca_normalization")?,
+            auto_w_max: t.get_bool("xca_auto_w_max").unwrap_or(d.auto_w_max),
         })
     }
 }
@@ -738,7 +739,8 @@ eps = 0.0
         let cfg = CaseConfig::from_str(&format!(
             "{base}solver = \"xca\"\n\
              xca_w_max = 8\nxca_eps = 1e-12\nxca_compress = false\n\
-             xca_hyb_tol = 1e-9\nxca_tol = 1e-11\nxca_maxiter = 50\n"
+             xca_hyb_tol = 1e-9\nxca_tol = 1e-11\nxca_maxiter = 50\n\
+             xca_auto_w_max = true\n"
         ))
         .expect("config");
         assert_eq!(cfg.solver, Solver::Xca);
@@ -753,6 +755,7 @@ eps = 0.0
                 tol: 1e-11,
                 maxiter: 50,
                 normalization: Normalization::Classic,
+                auto_w_max: true,
             }
         );
         // strict: an unknown solver or a non-string is an error
@@ -766,6 +769,7 @@ eps = 0.0
         ))
         .expect("config");
         assert_eq!(cfg.xca.normalization, Normalization::OdeRoot);
+        assert!(!cfg.xca.auto_w_max, "an absent key keeps its default");
         for (name, want) in [
             ("classic", Normalization::Classic),
             ("root", Normalization::Root),

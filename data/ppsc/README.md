@@ -222,7 +222,11 @@ atomic-limit leg), `tests/xca_twoband_dimer` at the order 3
 for both variants, the atomic-limit drift 1.1e-9, the stationarity
 drift 6.7e-8 at most; about 20 minutes on six worker threads, 35
 with a sequential evaluator) and `tests/holstein_dimer` at the orders
-1 and 2 (a boson bath is refused from the order 3 on).
+1 to 3 (since 2026-12-11 the order 3 goes through the chain evaluator
+with the bosonic lines: `holstein_dimer_realtime_xca3_vs_ed`, a heavy
+gate of about 25 minutes, atomic-limit drift 4.065e-11, stationarity
+drift 1.455e-9, worst |G - G_ed| under the phonon-coupling quench
+1.588e-3 against 4.380e-2 and 8.651e-3 at the orders 1 and 2).
 
 ## Holstein coupling convention
 

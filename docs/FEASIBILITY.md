@@ -2638,3 +2638,433 @@ above was on the side of the XCA correlator. Scripts and dumps:
   default set adds `n_a - n_b` there): the same code path, no gate.
 - The density-coupled level beyond the dimer (the Bethe lattice of the
   tutorial, through DMFT).
+
+## Session 2026-12-11: the bosonic lines of the real-time chain evaluator
+
+### What was wrong
+
+The Green's function loops of the real-time enumeration (`green_k` in
+`src/xca_rt/skeleton.rs`: the reference recursion and the chain
+evaluator of the orders >= 3) carried a statistics sign that depends on
+the parity of the sector the loop closes in whenever the loop holds an
+odd number of bosonic lines. With the phonon coupled to the total
+density the reference recursion missed the equilibrium engine
+(`xca_dlr`, gated against the phonon ED) by 5.7e-2 at the order 3 on
+both grids, while the classes with two bosonic lines and every
+self-energy loop agreed. Skeleton by skeleton (eleven types at the
+order 3, the constant vertex at the order 2) the reference is the
+engine times `-xi_sd`, the statistics sign of the closing sector: the
+five types closing in `|0>` (even) negated, the six closing in `|down>`
+(odd) right. Three Wick arguments (the constant vertex at the order 2,
+where every sector contributes `Tr[rho c(tau) n c^dag(0)] > 0`; two
+mirror pairs at the order 3) put the two sectors on the same sign: the
+engine is right.
+
+### Fix (`src/xca_rt/skeleton.rs`)
+
+The prefactor of a loop was `i^k stat xi_sd (-xi_sd)^b` with `b` bosonic
+lines. The closing read of the loop carries `xi_sd` once whatever the
+lines are, so the prefactor has to carry it exactly once: it is `i^k
+stat xi_sd` now and a bosonic line carries no sign (the old doc line "a
+bosonic line carries the closing sign once more, so that it carries
+none" held for `xi = -1` only; `xi_sd` is +1 or -1 by the parity). Only
+loops with an odd number of bosonic lines closing in an even sector
+change sign. The self-energy loops never had the factor (`sigma1`,
+`sigma2`, `sigma_m` carry no statistics sign of a sector at all) and
+agree with the engine for both vertices.
+
+Reach: with the phonon on the doublon, the only vertex every boson bath
+in the repository uses, the order-2 bosonic Green's function loop does
+not close and at the order 3 only the loop closing in `|down>` does, so
+no gated real-time result changes. The defect reaches phonon vertices
+with matrix elements in even sectors (the total density) and the
+multi-band models.
+
+### Gates (release)
+
+- `recursion_holstein_matches_xca_dlr_on_the_matsubara_axis`
+  (self-energy, orders 1-3, the reference recursion against `xca_dlr`
+  with the same bath): 10/12/76 skeletons on the doublon, 14/36/452 on
+  the density; at most 2.5e-4 and 6.7e-5 on the fine grid, a drop of
+  at least 8.
+- `green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis` (Green's
+  function, orders 2-3): at most 2.13e-4 on the fine grid, a drop of
+  at least 24; 5.7e-2 on both grids before the fix. With the constant
+  vertex (a temporary probe, not a gate) the reference equals the
+  engine to all five printed digits at the orders 2 and 3.
+- `chain_loops_with_phonons_match_the_reference` (the chain evaluator
+  against the reference recursion, three components, the grid 12/32):
+  within 3.6e-13 at the order 2; at the order 3 within 1.2e-9 on the
+  doublon and [8.1e-9, 6.6e-10, 1.1e-6] on the density. The chain
+  evaluator follows the fix through the prefactor and has no sign of
+  its own.
+- `chain_loops_with_phonons_converge_to_the_reference` (heavy): the
+  order-3 deviation on the density is a discretization difference of
+  the imaginary axis, 1.1e-6 -> 5.0e-9 -> 2.2e-11 on 12/32, 12/64 and
+  12/128 (about a factor 220 per doubling), unchanged by refining the
+  real axis alone.
+- `holstein_dimer_realtime_xca3_vs_ed` (`tests/holstein_dimer`, heavy,
+  about 25 min): the production path at the order 3 against the exact
+  evolution on the fermion + phonon space, drifts 4.065e-11 (atomic
+  limit) and 1.455e-9 (stationary), worst |G - G_ed| 1.588e-3 under the
+  phonon-coupling quench against 4.380e-2 and 8.651e-3 at the orders 1
+  and 2.
+
+The default layer of the library: 245 passed / 0 failed / 36 ignored.
+Against the final bytes of 2026-12-10, test by test, no printed number
+of an existing test changes (the differences are the new tests, source
+line numbers inside panic messages and the counts of the last line).
+
+### Open: the order-2 two-time kernel keeps the old rule
+
+Through `add_green_tstp_2_twotime` (the production route of the order
+2) a bosonic Green's function loop closing in `|0>` is -1.0003 times
+the fixed reference, one closing in `|down>` +1.0002 to +1.0004 (the
+constant vertex; `green2` keeps the sector sign in `gd_sign` for a
+bosonic line and has `rt_flip = 1`). No gated configuration reaches
+these loops, and the order-2 kernel with a bosonic line had no test at
+all. It was not changed: `green2` is pinned to the descriptor of the
+native OCA enumeration
+(`green_skeletons_match_the_nca_and_oca_enumerations`), so the fix
+touches the native implementation and its parity with the C++ code as
+well. Until it is decided, the orders 1-2 keep the old rule on these
+loops and the orders >= 3 use the fixed one. The probe is kept outside
+the repository
+(`/tmp/opencode/xca_rt_rewire/rb/green2_boson_sign_probe.*`).
+
+  Update 2026-12-12: `/tmp` is a memory file system on this machine
+  and was wiped by the reboot of 2026-12-11 20:24; the probe files are
+  gone and have to be rewritten. The numbers above stand.
+
+### Not verified
+
+- The classes with bosonic lines at the order 4 (chain evaluator
+  against the engine): no gate.
+- The all-bosonic loops of the order 4: on the atomic fixture they only
+  close in `|down>`, where the old and the new rule agree, so they
+  could not falsify the fix independently.
+- Multi-band models with a boson bath in real time: a smoke test only.
+
+## Session 2026-12-11 -> 12-12: real-time two-time correlators of general operators
+
+### What was built
+
+- `ImpuritySolver::get_correlator_tstp(ops_tau, ops_0, tstp, pp_ints)`
+  and `get_default_correlators_tstp(tstp, pp_ints)` (`Solver::Xca`): one
+  `GreenTimeStep` per pair of operators, the pairs given index-wise; the
+  operators of a pair must share one fermion parity (the loop has to
+  close on the sector it starts from).
+- Every order from 1 to `order` goes through the chain evaluator. The
+  enumeration of the Green's function loops (`green_k`) became a general
+  core (`loops` in `src/xca_rt/skeleton.rs`) whose two external
+  operators are supplied through one trait; `correlator_k` builds the
+  loops of a pair of general operators and they are wrapped exactly like
+  the Green's function loops. The chain evaluator, the arc tables and
+  the reference recursion were not changed, and no two-time kernel was
+  written: the loops of the orders 1 and 2 (the order 1 has no
+  integration vertex at all) are evaluated by the chain evaluator too.
+- The exact evolution (`src/ed.rs`) tracks general operators besides the
+  annihilation operators (`EdEvolution::build_quench_tracking`) and
+  returns their two-time correlators (`correlator_gtr`,
+  `correlator_les`). For a creation-annihilation pair they reproduce
+  `greens_gtr` and `greens_les` bit for bit.
+
+### Rules that were measured, not derived
+
+- The prefactor of a loop with a pair of even operators (n, Sz, S+, S-)
+  is the prefactor of the Green's function loop times `(-1)^(c+1)`, `c`
+  the number of fermionic internal lines crossing the external chord; a
+  bosonic line never counts. A pair of odd operators takes the
+  Green's function rule unchanged. The first guess, a constant -1, was
+  wrong: at the order 3 the 22 loops of n-n against the equilibrium
+  engine gave a mixture of -0.52i and -0.59i instead of -i. With the
+  rule above 4 operator pairs x 3 orders x 3 boson settings (no bath,
+  doublon vertex, density vertex) agree with the engine on the Matsubara
+  axis at the step 0 (2e-8 at 128 imaginary-time points). This is the
+  pairing-parity rule of the equilibrium engine (the session of
+  2026-12-11 on even correlators) seen from the real-time side.
+- The layout of the three components, measured against the exact
+  evolution at the orders 1-3. For the pair (A, B) = (ops_tau[k],
+  ops_0[k]) with `s = -1` (odd pair) or `+1` (even pair):
+  `less(j, tstp) = i <B(t_tstp) A(t_j)>`,
+  `ret(tstp, j) - conj(less(j, tstp)) = i s <A(t_tstp) B(t_j)>`, and
+  `lmix(0, ntau - m)` is the conjugate of
+  `i s <T A(tau_m) B(t_tstp)>`. The pinned vertex carries `op_tau` in
+  all three components. For an odd pair of one mode these are G^<, G^>
+  and the Matsubara axis of the Green's function (at most 3.218e-10
+  against `get_spgf`).
+- `lmix` equals the equilibrium correlator at the step 0 only. At the
+  step n it is `<T A(-i tau) B(t_n)>`, complex and dependent on `t_n`
+  (the factor e^{+i w t_n} of the spectral representation); a first
+  comparison at the step 12 against Lehmann values read a real part of
+  -1.8e-2 that is legitimate.
+- At equal times the correlators are identities of the state of the
+  solver, at every order: `<n^2> = n + 2 d` and `4 <Sz^2> = n - 2 d`
+  against the observables of the solver to 8.410e-11 (no internal line
+  fits into an arc of length zero). They are gated at 1e-8.
+
+### Gates (release)
+
+- `correlator_k` structural tests (`src/xca_rt/skeleton.rs`): an odd
+  pair reproduces `green_k` skeleton by skeleton, an even pair gets the
+  prefactor above, the parity checks; `green_k` kept its six tests.
+- `even_pair_loops_match_xca_dlr_on_the_matsubara_axis` (default layer,
+  2.0 s release / 22 s debug; no bath at the orders 1-3, phonon at the
+  orders 1-2) and the heavy
+  `even_pair_loops_with_phonons_converge_to_the_reference` (phonon at
+  the order 3, two vertices, 32 -> 64 points: at most 1.6e-6 on the fine
+  grid, a drop of at least 41).
+- `chain_correlator_loops_match_the_reference` (the chain evaluator
+  against the reference recursion; 3.7 s release / 40 s debug): the
+  orders 1-2 within 2.5e-15 for three boson settings and four pairs, the
+  order 3 without bath within 9.4e-10; the heavy
+  `chain_correlator_loops_with_phonons_converge_to_the_reference`
+  (phonon at the order 3, 12/32 -> 12/64: a drop of 206-680 on the
+  imaginary axis alone).
+- `chain_correlator_steps_accumulate_per_pair`: through the production
+  entry `add_green_tstp_chain_on` every pair lands in its own step and
+  the three components are stored as above (1.8e-15).
+- `tests/singleband_dimer` (Hubbard dimer, U quench 2.0 -> 2.4, 24 real
+  times, 64 imaginary times):
+  `singleband_dimer_realtime_correlators_vs_ed` (default layer, the
+  orders 1 and 2, 3 s release / 34 s debug, every deviation from ED at
+  least halves from the order 1 to the order 2) and the heavy
+  `singleband_dimer_realtime_xca3_correlators_vs_ed` (19 s,
+  registered). Against the exact evolution at the orders 1 / 2 / 3: the
+  Matsubara axis at the step 0 1.433e-1 / 4.619e-2 / 6.272e-3; greater
+  and lesser component of the stationary state 1.033e-1 / 1.722e-2 /
+  1.805e-3; equal times under the quench 1.237e-2 / 6.272e-4 / 4.211e-5,
+  off them 1.010e-1 / 1.720e-2 / 1.806e-3. Against the solver itself
+  (the same at every order): the Matsubara axis at the step 0 against
+  the equilibrium engine to 3.597e-7, the equal-time drift 1.349e-7, the
+  odd pair against the Green's function 3.218e-10, the equal-time
+  identities 8.410e-11. The correlators converge more slowly than the
+  Green's function of the same model (6.997e-2, 4.767e-3, 7.860e-4,
+  5.745e-5), as the equilibrium n-n correlator does.
+- `correlator_tstp_refuses_what_it_cannot_compute` (`src/solver.rs`):
+  not `Solver::Xca`, lists of different lengths, a step not on the real
+  axis, a pair of mixed parity: an `Err` before any evaluation.
+
+### Regression: HEAD against the working tree
+
+The default layers of the library and of the ten integration targets,
+HEAD `64dd621` (exported with `git archive` and built in its own target
+directory) against the working tree, both release, one test thread, the
+output on; the logs, the scripts and the comparison are kept in the
+git-ignored `target/reg-r5b/` of the repository. Of the 418 tests
+present on both sides: 343 print the same, 66 differ in timing only, 4
+only in the source line numbers inside panic messages, 3 only in the
+position reported for an exact tie, and 2 in substance.
+
+- The two: `green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis`
+  fails on HEAD (Density, order 3: 5.665e-2 / 5.674e-2 on the two grids)
+  and passes on the working tree (5.626e-4 / 1.681e-5): the commit
+  carries the gate but not the fix of `green_k`. And
+  `hamilton::tests::terms_reject_a_term_that_leaves_a_spin_resolved_sector`
+  carries the one-time note of the panic hook on HEAD; on the working
+  tree the first panic of the process is the new
+  `ed::tests::tracked_correlators_refuse_a_pair_of_both_parities`, so
+  the note stands there (one line on each side).
+- The three: `oca_realtime_tiny_matches_reference`,
+  `oca_realtime_tiny_fine_matches_reference` and
+  `xca_oca_realtime_tiny_fine_matches_reference` of `tests/ppsc_ref`
+  report another entry among exact ties (the worst value and both of its
+  numbers are the same). The HEAD binary alone, run four times, reported
+  two different locations on each of the five lines involved, so this is
+  not a difference between the two codes.
+- Only on HEAD: `xca_rt::tests::tmp_g_holstein_classes`, a temporary
+  measurement of the session of 2026-12-11 that the commit carries in
+  the default layer (removed in the working tree). Only on the working
+  tree: 17 tests (14 of the library, 2 of `tests/singleband_dimer`, 1 of
+  `tests/holstein_dimer`).
+- Passed / failed / ignored: the library 244 / 1 / 35 on HEAD against
+  255 / 0 / 38 on the working tree; `holstein_dimer` 15 / 0 / 3 against
+  15 / 0 / 4, `singleband_dimer` 9 / 0 / 2 against 10 / 0 / 3; the other
+  eight targets the same counts on both sides. The build of the library
+  tests warns 11 times on HEAD and 9 times on the working tree (the
+  dead wrappers `atom_dlr_green` and `atom_dlr_sigma` are gone).
+- Cost: `tests/ppsc_ref` alone takes about 75 min per side with one test
+  thread (about 55 of them in `prb96_xca_photodoping_matches_reference`,
+  which is not ignored).
+
+### The order-2 two-time kernel: the exact-diagonalization verdict
+
+The open rule of the session of 2026-12-11 (a bosonic Green's function
+loop closing in an even sector is negated by `green2`) was put to the
+exact evolution on a byte-identical snapshot of the working tree, with
+three probes: the Green's function of the orders 1 and 2 on the
+production route, the order 2 through the chain evaluator, and the
+exact evolution with the phonon. The evidence is kept in the
+git-ignored `target/reg-r5b/green2/` of the repository.
+
+- Phonon on the identity (a diagnostic vertex; analytically `G` does
+  not depend on the coupling because the phonon can be displaced away,
+  and the exact evolution confirms it to 1e-13), atomic limit, level
+  1.2: at g 0.15 / 0.30 / 0.45 the order 1 misses the exact evolution by
+  2.031e-2 / 7.553e-2 / 1.550e-1, the order-2 two-time kernel by
+  3.034e-2 / 1.204e-1 / 2.650e-1 and the order 2 through the chain
+  evaluator by 6.983e-4 / 9.059e-3 / 3.348e-2. The kernel is worse than
+  the order 1 and its excess grows like g^2; the chain evaluator
+  converges. A first guess that the order 1 would be exact here was
+  wrong.
+- The physical vertices of the single-band models do not reach the rule
+  at the order 2: with the doublon there is no bosonic Green's function
+  loop, with the total density the loops close in odd sectors only
+  (density-coupled single-band dimer, g up to 0.45: the kernel and the
+  chain evaluator equal to 1e-10).
+- A physical case reaches it: the two-band atom (`TwoBand`, U = 2,
+  J = delta = bz = 0, mu = -U/2, beta 5) with the phonon on the total
+  density. Worst |G - G_ed| at g 0.15 / 0.30 / 0.45: order 1
+  8.044e-2 / 3.109e-1 / 5.419e-1, order-2 two-time kernel
+  1.457e-1 / 5.420e-1 / 8.414e-1, order-2 chain evaluator
+  1.055e-2 / 1.267e-1 / 3.774e-1, while the whole effect of the phonon,
+  G_ed(g) - G_ed(0), is 3.922e-2 / 1.145e-1 / 2.522e-1.
+
+The exact evolution supports the fixed rule: a bosonic line carries no
+sign. Multi-band models with a boson bath are wrong on the production
+route at the real-time order 2; the gates miss it because every
+real-time test with a boson bath is single-band Holstein on the
+doublon. `green2` was not changed: that is the user's decision.
+
+### The optional cutoff of the equilibrium engine (#4b)
+
+The equilibrium half of the fourth suggestion of 2026-12-11 ("move the
+checks of the preconditions forward"): a DLR cutoff `w_max` that is too
+small for the level differences of the model was a warning only
+(`Engine::level_hint`), and the Matsubara step of such a model fails
+late, after 200 iterations of the pseudo-particle self-consistency
+(measured below at the order 1); from the order 2 on a DMFT loop is
+known to stall at a `3e-10` plateau instead (`Engine::level_hint`). As
+agreed with the user the default is unchanged and there is an optional
+way:
+
+- `XcaSettings::auto_w_max` (off by default; the key `xca_auto_w_max`
+  of a case): when the engine is built the cutoff is raised to cover
+  the largest level difference `R` of the model, `max(w_max, 1.2 R)`,
+  never below the `w_max` given and never beyond what the
+  imaginary-time grid resolves (`ntau >= beta w_max`); the cutoff taken
+  is `ImpuritySolver::xca_w_max`, so the level hint and the real-time
+  path read the same value. On a grid that is too coarse the cutoff
+  stops at `ntau / beta` and the warning stays: the grid is the limit
+  then.
+- `ImpuritySolver::xca_grid_for(hs, ham, order, beta, w_max)` gives a
+  cutoff and a grid that fit, `ntau = ceil(beta w_max)`, for a new
+  solver.
+
+The margin is `1.2` and not the `1.05` that the warning suggests:
+`R / (1.05 R) = 0.952` is still beyond the `0.95` from which the order
+2 warns, while `1.2` gives `0.83`, inside the range measured to
+converge (`0.94 w_max` and below). The cutoff is only raised, never
+lowered: a small `R` says nothing about the poles of the bath. Gates in
+`src/xca_bridge.rs`, default layer:
+
+- `auto_w_max_raises_the_cutoff_as_far_as_the_grid_resolves`: the
+  three-band case of `tests/ppsc_ref` (`R = 11.2498`, `beta = 5`, order
+  2) takes `13.4998` on `ntau = 128`, stops at `12.8` on `ntau = 64`
+  (`R = 0.879 w_max`: no warning, where the default cutoff warns) and
+  keeps `10` and the warning on `ntau = 50`; switched off again, the
+  cutoff given is back; a model inside the default cutoff keeps it.
+- `xca_grid_for_gives_a_grid_that_resolves_the_covering_cutoff`:
+  `(13.5, 68)` for that case, which `Engine::solve` accepts, and
+  `(10.0, 80)` for the single-band dimer at `beta = 8`.
+- `auto_w_max_converges_where_the_default_cutoff_fails`: the model of
+  prb96 (two orbitals, `U = 15`, `J = 0.6`, `beta = 1`, `R = 30.03`).
+  With the default cutoff the equilibrium DMFT loop of the order 1
+  fails, the self-consistency does not converge in 200 iterations (the
+  gate `prb96_photodoping_matches_reference` sets `w_max = 30` by hand
+  for that reason). With the switch the loop on the same grid
+  (`ntau = 200`) converges without any setting: the cutoff is raised to
+  `36.04`, and the loop takes the same 32 iterations and ends at the
+  same error as with `30` (`8.931e-9` for both). 1.1 s in release,
+  18 s in a debug build.
+
+With the switch off nothing moves. The default layers of the library and
+of the ten integration targets, the working tree before the change
+against with it (release, one test thread, every test compared; the logs
+and the comparison are in the git-ignored `target/reg-r5b/`): the
+library has the three new gates and nothing else, and of its other tests
+271 print the same and 18 differ in timing only, 4 only in the line
+number inside a panic message (258 passed, 0 failed, 38 ignored, against
+255 / 0 / 38); the ten integration targets keep their counts on both
+sides and no test was added or removed. Seven of them were run again on
+the final bytes (103 tests on both sides: 53 the same, 50 timing only);
+the other three ran once, on the bytes before the third gate was added,
+whose non-test library is the same (ipt_quench: 1 test, 1 the same;
+xca_dmft: 1 test, 1 the same; ppsc_ref: 34 the same, 3 only in the
+location reported for an exact tie (among exact ties the reported entry
+depends on the order of a HashMap: this binary, run 5 times, reported
+different locations for 6 of its 39 reported worst deviations,
+`target/reg-r5b/ppsc_ref_tie_runs_tree.txt`)). Not exercised: the
+stalling DMFT loop of the OCA case of `tests/ppsc_ref` (the three-band
+Bethe loop whose impurity solve is known to stall from the third or
+fourth iteration on at the default cutoff): that loop takes hours and
+was not rerun with the switch on.
+
+### The equilibrium three-band series at the order 3 (#7a)
+
+The seventh suggestion of 2026-12-11 asked for the three-band XCA at
+the order 3 in equilibrium first. Through `ImpuritySolver` the
+three-band Kanamori model had been compared with the exact solution up
+to the order 2 only (`tests/threeband_dimer`); the order 3 of the
+engine itself was known on the three-orbital triangle model
+(`data/triqs_xca/triangle/beta5`: TRIQS/xca and the exact solution) and
+had been timed on the Bethe bath. Two heavy gates were added next to
+the default ones, `threeband_dimer_xca_series_vs_ed` on the
+density-density dimer and `threeband_kanamori_bz_xca_series_vs_ed` on
+the full Kanamori dimer with `Bz = 0.2`: the XCA series from the order
+1 to the order 3 against the 512-state exact reference, every order
+below its budget and the series falling by a factor of 5 from order to
+order (the criterion of `xca_twoband_dimer_converges_to_exact` in
+`tests/xca_twoband_dimer`). Measured in the repository (release; the
+logs are in `target/reg-r5b/logs/`), the largest deviation per orbital:
+
+- density-density dimer: 9.57e-3 / 1.10e-2 / 1.20e-2 at the order 1,
+  4.33e-4 / 6.33e-4 / 8.60e-4 at the order 2 and 5.88e-5 / 7.13e-5 /
+  8.55e-5 at the order 3, 7 to 10 below the order 2; 1917 s.
+- full Kanamori dimer: 1.23e-2 / 4.91e-3 / 1.77e-2, 2.48e-4 / 3.20e-4 /
+  6.55e-4 and 2.04e-5 / 2.45e-5 / 4.19e-5, 12 to 16 below the order 2;
+  1941 s.
+
+The orders 1 and 2 print the numbers of the default gates. Both models
+lie inside the default cutoff (largest level difference 7.16 and 7.63
+at `w_max = 10`: no warning), so the gates need no setting.
+
+The cost is the news. One Matsubara step of the order 3 takes 728 s
+(density-density) and 862 s (Kanamori) on a quiet machine, 932 s and
+1010 s with the machine loaded: seven iterations of the
+pseudo-particle self-consistency each, two steps in the outer loop. A
+solve of the order 3 takes 1520 s and 1813 s on a quiet machine, about
+32 min loaded; on the density-density dimer the order 2 takes 9.6 s per
+Matsubara step. The 8.3 h of the cost table of
+`docs/XCA_DLR_INTEGRATION.md` is another model: the half-filled Bethe
+bath with every channel hybridized, while the dimer hybridizes the
+three spin-up orbitals only. The gates are registered in
+`scripts/heavy_gates.list` (32 gates since 2026-12-12; 25-32 and 30-32
+min) and in the header of `scripts/heavy_gates.sh`, and the table of
+the gates and the cost section of `docs/XCA_DLR_INTEGRATION.md` carry
+them.
+
+Run through the gate script itself (`scripts/heavy_gates.sh
+--background threeband_dimer_xca_series`), the filter selected that one
+gate and it passed in 1738 s with the same numbers.
+
+The reference of these gates is the exact diagonalization, not
+TRIQS/xca: the repository holds no three-band Kanamori reference of
+TRIQS/xca.
+
+### Not verified
+
+- The order 4: no gate of the correlators. Multi-band models: no gate of
+  the real-time correlators.
+- With a boson bath the real-time correlators are verified against the
+  reference recursion and, on the Matsubara axis at the step 0, against
+  the equilibrium engine; there is no real-time twin against the phonon
+  ED.
+- A two-band real-time model with a fermionic bath and a phonon: not
+  tested (the verdict above is the two-band atom).
+- The correlator steps do not use the order-2 two-time kernel. With a
+  boson bath an odd pair through `get_correlator_tstp` and the
+  Green's function through `get_spgf` therefore differ at the order 2 on
+  the loops above until `green2` is decided (the single-band dimer with
+  the phonon on the total density: equal to 1e-10).
+

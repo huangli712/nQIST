@@ -576,6 +576,23 @@ fn phonon_bath(
     }
 }
 
+/// [`phonon_bath`] with its vertex blocks replaced by the ones of the
+/// phonon vertex `vertex`.
+fn phonon_bath_on(
+    nt: usize,
+    ntau: usize,
+    beta: f64,
+    h: f64,
+    hs: &crate::hilbert::HilbertSpace,
+    vertex: PhononVertex,
+) -> crate::nca::BosonBath {
+    let mut bath = phonon_bath(nt, ntau, beta, h, hs);
+    if let PhononVertex::Density = vertex {
+        bath.blocks = density_blocks(hs);
+    }
+    bath
+}
+
 /// The boson channels through the two-time lines: the order-1 kernel
 /// against the native NCA kernel plus its boson addition (scalar path).
 #[test]
@@ -2160,15 +2177,10 @@ impl Atom {
 }
 
 /// `Sigma^M(tau)` of the order `order` from `xca_dlr` at the times
-/// `taus`, per nQIST sector (scalar blocks).
-fn atom_dlr_sigma(order: usize, taus: &[f64]) -> Vec<Vec<Complex>> {
-    atom_dlr_sigma_on(order, taus, None)
-}
-
-/// [`atom_dlr_sigma`] with the phonon bath of the atomic case
-/// ([`atom_phonon_bath`] on the grid and with the vertex of `phonon`,
-/// when given) attached to the evaluator: every bosonic line a flavour
-/// of its own.
+/// `taus`, per nQIST sector (scalar blocks); with the phonon bath of
+/// the atomic case ([`atom_phonon_bath`] on the grid and with the
+/// vertex of `phonon`, when given) attached to the evaluator: every
+/// bosonic line a flavour of its own.
 fn atom_dlr_sigma_on(
     order: usize,
     taus: &[f64],
@@ -3290,12 +3302,7 @@ fn green_loop_matches_the_order1_and_order2_kernels() {
 /// `G^M(tau)` of the order `order` from `xca_dlr` at the times
 /// `taus`: the correlator of the up-spin annihilation and creation
 /// operators on the nodes of the grid, turned into coefficients and
-/// evaluated.
-fn atom_dlr_green(order: usize, taus: &[f64]) -> Vec<Complex> {
-    atom_dlr_green_on(order, taus, None)
-}
-
-/// [`atom_dlr_green`] with the phonon bath of the atomic case
+/// evaluated; with the phonon bath of the atomic case
 /// ([`atom_phonon_bath`] on the grid and with the vertex of `phonon`,
 /// when given) attached to the evaluator.
 fn atom_dlr_green_on(
@@ -3504,11 +3511,18 @@ fn green_loop_matches_xca_dlr_at_order_4() {
 /// against the equilibrium evaluator with the same bath. The order 1
 /// has no line, so the phase between the two prefactor conventions is
 /// the fermionic one ([`atom_green_relation`]).
+///
+/// Measured on the fine grid `32`: at most `2.2e-4` (doublon, order
+/// 3), after a drop of at least `24` from the grid `16`. What the gate
+/// sees of the enumeration is its sign rule: with a further factor per
+/// bosonic line in the prefactor of `green_k` every loop with one
+/// bosonic line closing in an even sector came out negated, and the
+/// density at the order 3 stayed at `5.7e-2` on both grids.
 #[test]
 fn green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis() {
     let relation = atom_green_relation();
-    const FINE: f64 = 1.0e-2;
-    const DROP: f64 = 4.0;
+    const FINE: f64 = 1.0e-3;
+    const DROP: f64 = 8.0;
     for vertex in [PhononVertex::Doublon, PhononVertex::Density] {
         for order in [2usize, 3] {
             let coarse = atom_green_deviation_on(order, 16, relation, Some((16, vertex)));
@@ -3683,22 +3697,58 @@ fn chain_pairs_the_factors_of_a_propagator_of_rank_2() {
 /// to the largest entry of the component. `two_pole` takes the fixture
 /// with propagators of rank 2 ([`setup_two_pole`]).
 fn chain_loop_deviation(order: usize, nt: usize, ntau: usize, two_pole: bool) -> [f64; 3] {
-    use super::arc::WeightCache;
-    use super::chain::{Tables, green_entry_cuts};
-    use super::recursion::green_entry;
+    chain_loop_deviation_on(order, nt, ntau, two_pole, None)
+}
+
+/// [`chain_loop_deviation`] with the phonon bath of the fixture on the
+/// vertex `phonon` ([`phonon_bath_on`]) when given: the bosonic lines
+/// then are among the lines of the loops.
+fn chain_loop_deviation_on(
+    order: usize,
+    nt: usize,
+    ntau: usize,
+    two_pole: bool,
+    phonon: Option<PhononVertex>,
+) -> [f64; 3] {
     use super::skeleton::{green_k, lines as skel_lines};
     let h = 0.6 / nt as f64;
-    let dtau = BETA / ntau as f64;
     let fx = if two_pole {
         setup_two_pole(h, nt, ntau)
     } else {
         setup_at_tau(h, nt, ntau)
     };
+    let bath = phonon.map(|vertex| phonon_bath_on(fx.nt, ntau, BETA, h, &fx.hs, vertex));
+    let lines = skel_lines(&fx.pp_ints(), bath.as_ref());
+    let verts = verts_up(&fx.hs, 1);
+    chain_skeletons_deviation(
+        &fx,
+        &green_k(&fx.hs, &verts, &lines, order).unwrap(),
+        order,
+        nt,
+        ntau,
+    )
+}
+
+/// The worst deviation of the chain evaluator from the reference
+/// recursion over the loops `loops` of the fixture `fx`, per component
+/// `gtr`, `les`, `lmix`, relative to the largest entry of the
+/// component: on the real-time step `nt` of the grid `nt`/`ntau`, at
+/// every entry away from the start-up rows and from the short blocks
+/// the chain completes ([`green_entry_cuts`]), at least `KT` points
+/// from both ends of the arc.
+fn chain_skeletons_deviation(
+    fx: &Fixture,
+    loops: &[super::skeleton::GreenK],
+    order: usize,
+    nt: usize,
+    ntau: usize,
+) -> [f64; 3] {
+    use super::arc::WeightCache;
+    use super::chain::{Tables, green_entry_cuts};
+    use super::recursion::green_entry;
+    let (h, dtau) = (fx.h, BETA / ntau as f64);
     let integ = Integrator::new(KT);
     let (n, ntau) = (nt as i64, ntau as i64);
-    let lines = skel_lines(&fx.pp_ints(), None);
-    let verts = verts_up(&fx.hs, 1);
-    let loops = green_k(&fx.hs, &verts, &lines, order).unwrap();
     let (mut worst, mut scale) = ([0.0f64; 3], [0.0f64; 3]);
     for (i, g) in loops.iter().enumerate() {
         let sk = g.chain(&fx.pp_g);
@@ -3770,6 +3820,80 @@ fn chain_loops_match_the_reference() {
                 dev[c]
             );
         }
+    }
+}
+
+/// The chain evaluator of the Green's function loops reproduces the
+/// reference recursion with the phonon lines, on the doublon and on
+/// the density, at the orders 2 and 3: the same entries and the grid
+/// `12`/`32` as [`chain_loops_match_the_reference`] (measured: at
+/// most `3.6e-13` at the order 2; at the order 3 at most `1.2e-9` with
+/// the phonon on the doublon and `1.1e-6` on `lmix` with it on the
+/// density, a discretization difference of the imaginary axis, see
+/// [`chain_loops_with_phonons_converge_to_the_reference`]).
+#[test]
+fn chain_loops_with_phonons_match_the_reference() {
+    for vertex in [PhononVertex::Doublon, PhononVertex::Density] {
+        let dev = chain_loop_deviation_on(2, 12, 32, false, Some(vertex));
+        eprintln!(
+            "chain loop order 2 {} vs the reference recursion: worst deviation / scale per component (gtr, les, lmix) {:?}",
+            phonon_suffix(Some((0, vertex))),
+            dev
+        );
+        for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
+            assert!(
+                dev[c] < 1.0e-11,
+                "{which} on 12/32 with the phonon on the {}: {}",
+                phonon_suffix(Some((0, vertex))),
+                dev[c]
+            );
+        }
+        let dev = chain_loop_deviation_on(3, 12, 32, false, Some(vertex));
+        eprintln!(
+            "chain loop order 3 {} vs the reference recursion: worst deviation / scale per component (gtr, les, lmix) {:?}",
+            phonon_suffix(Some((0, vertex))),
+            dev
+        );
+        for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
+            assert!(
+                dev[c] < 1.0e-5,
+                "{which} on 12/32 with the phonon on the {}: {}",
+                phonon_suffix(Some((0, vertex))),
+                dev[c]
+            );
+        }
+    }
+}
+
+/// The deviations at the order 3 with the phonon on the density are
+/// discretization ones of the imaginary axis: on `12`/`32`, `12`/`64`
+/// and `12`/`128` the one of `lmix` is `1.1e-6`, `5.0e-9`, `2.2e-11`,
+/// while refining the real axis alone leaves it unchanged (`24`/`32`
+/// and `24`/`64` measured as well). On `12`/`64` they stay below
+/// `FINE`, after a drop of at least `DROP` from `12`/`32`.
+#[test]
+#[ignore = "the reference recursion of the order 3 with the phonon on the density on two grids: about 45 s in a release build"]
+fn chain_loops_with_phonons_converge_to_the_reference() {
+    const FINE: f64 = 1.0e-7;
+    const DROP: f64 = 20.0;
+    let coarse = chain_loop_deviation_on(3, 12, 32, false, Some(PhononVertex::Density));
+    let fine = chain_loop_deviation_on(3, 12, 64, false, Some(PhononVertex::Density));
+    eprintln!(
+        "chain loop order 3 with the phonon on the density vs the reference recursion: coarse {:?}, fine {:?}",
+        coarse, fine
+    );
+    for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
+        assert!(
+            fine[c] < FINE,
+            "order 3 with the phonon on the density, {which} on 12/64: {}",
+            fine[c]
+        );
+        assert!(
+            fine[c] * DROP <= coarse[c],
+            "order 3 with the phonon on the density, {which}: {} on 12/64 against {} on 12/32",
+            fine[c],
+            coarse[c]
+        );
     }
 }
 
@@ -6130,166 +6254,513 @@ fn loop_columns_are_the_entries_twoband() {
     check_loop_columns_are_the_entries(true, (4, 48, 3, 5.0, 0.05), [1, 8, 96]);
 }
 
-/// TEMPORARY measurement: the order-3 Green's function loops with one
-/// bosonic line and one fermionic line, the reference recursion against
-/// `xca_dlr`, for phonon vertices on single sectors, with every
-/// fermionic line or with the spin-up ones only.
-#[test]
-fn tmp_g_holstein_classes() {
-    use super::recursion::green_entry;
-    use super::skeleton::{green_k, lines as skel_lines};
+// ---------------------------------------------------------------------------
+// The correlator loops of the reference recursion on the Matsubara axis
+// ---------------------------------------------------------------------------
+
+/// `-<T A(tau) B(0)>` of the order `order` from `xca_dlr` at the times
+/// `taus` for the operator pair `(op_0, op_tau)`: `op_0` at the time
+/// `0`, `op_tau` at the time `tau`. The entry `(t, 0, 0)` of
+/// `Evaluator::correlator_order`, the convention of the Green's
+/// function whatever the parity of the operators; with the phonon bath
+/// of the atomic case ([`atom_phonon_bath`] on the grid and with the
+/// vertex of `phonon`, when given) attached to the evaluator.
+fn atom_dlr_correlator_on(
+    order: usize,
+    taus: &[f64],
+    phonon: Option<(usize, PhononVertex)>,
+    op_0: &crate::xca_bridge::Operator,
+    op_tau: &crate::xca_bridge::Operator,
+) -> Vec<Complex> {
     use crate::xca_bridge::Model;
     use crate::xca_dlr::evaluator::Evaluator;
     use crate::xca_dlr::imtime::ImTimeOps;
     use crate::xca_dlr::sectors::atomic_ppgf;
-    use kadanoffbaym::linalg::DenseMat;
     use kadanoffbaym::types::MATSUBARA;
-    let integ = Integrator::new(KT);
-    let relation = atom_green_relation();
     let (hs, ham) = atom_model();
     let itops = ImTimeOps::new(ATOM_BETA, ATOM_BETA * ATOM_W_MAX, ATOM_EPS);
     let model = Model::new(&hs, &ham, MATSUBARA).unwrap();
     let (g0, _) = atomic_ppgf(&model.fock, &model.h_loc, &itops);
-    let (all_poles, all_coeffs) = atom_pole_form();
-    // the bath of spin up only
-    let keep: Vec<usize> = (0..all_poles.len())
-        .filter(|&p| all_coeffs[p][0] != Complex::ZERO)
+    let (poles, coeffs) = atom_pole_form();
+    let mut ev = Evaluator::new(&itops, &model.fock, &poles, &coeffs).unwrap();
+    if let Some((ntau, vertex)) = phonon {
+        let bath = atom_phonon_bath(ntau, &hs, vertex);
+        ev.set_boson_bath(crate::xca_bridge::boson_on_basis(&itops, &bath, &model).unwrap())
+            .unwrap();
+    }
+    let (b0, btau) = (op_0.block_op(&model), op_tau.block_op(&model));
+    let corr = ev.correlator_order(&g0, order, &[&btau], &[&b0]).unwrap();
+    assert_eq!(corr.len(), itops.r);
+    let mut coefs = vec![Complex::ZERO; itops.r];
+    itops.vals2coefs_columns_into(&corr, 1, &mut coefs);
+    taus.iter()
+        .map(|&tau| {
+            let mut out = [Complex::ZERO];
+            itops.coefs2eval_columns_into(&coefs, 1, tau, &mut out);
+            out[0]
+        })
+        .collect()
+}
+
+/// The correlator loops of the reference recursion (the order `order`,
+/// summed) and the correlator of `xca_dlr` of the same order for the
+/// operator pair `(op_0, op_tau)`, per time `tau = beta / 4, beta / 2,
+/// 3 beta / 4, beta`, with the number of loops: the right-mixing
+/// component of the loops at `t = 0`, every internal vertex on C3.
+fn atom_correlator_pair_on(
+    order: usize,
+    ntau: usize,
+    phonon: Option<(usize, PhononVertex)>,
+    op_0: &crate::xca_bridge::Operator,
+    op_tau: &crate::xca_bridge::Operator,
+) -> (Vec<Complex>, Vec<Complex>, usize) {
+    use super::recursion::green_entry;
+    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    let integ = Integrator::new(KT);
+    let atom = Atom::new(ntau);
+    let pp_ints = atom.pp_ints();
+    let bath = phonon.map(|(_, vertex)| atom_phonon_bath(ntau, &atom.hs, vertex));
+    let lines = skel_lines(&pp_ints, bath.as_ref());
+    let verts = [correlator_vertex(&atom.hs, op_0, op_tau).unwrap()];
+    let sks = correlator_k(&atom.hs, &verts, &lines, order);
+    let taus_idx: Vec<usize> = (1..=4).map(|q| ntau * q / 4).collect();
+    let taus: Vec<f64> = taus_idx
+        .iter()
+        .map(|&j| ATOM_BETA * j as f64 / ntau as f64)
         .collect();
-    let up_poles: Vec<f64> = keep.iter().map(|&p| all_poles[p]).collect();
-    let up_coeffs: Vec<Vec<Complex>> = keep.iter().map(|&p| all_coeffs[p].clone()).collect();
-    let one = |s: usize| (s, DenseMat::from_slice(1, 1, &[Complex::ONE]));
-    let two = DenseMat::from_slice(1, 1, &[Complex::new(2.0, 0.0)]);
-    let cases: Vec<(&str, Vec<(usize, DenseMat)>, bool)> = vec![
-        ("sector 2, all lines", vec![one(2)], false),
-        ("sector 1, all lines", vec![one(1)], false),
-        ("singly occupied, all lines", vec![one(1), one(2)], false),
-        ("singly occupied, up lines", vec![one(1), one(2)], true),
-        ("n_up, up lines", vec![one(2), one(3)], true),
-        (
-            "density, up lines",
-            vec![one(1), one(2), (3, two.clone())],
-            true,
-        ),
-    ];
-    for (name, blocks, up_only) in cases {
-        for ntau in [32usize, 96] {
-            let taus_idx: Vec<usize> = (1..=3).map(|q| ntau * q / 4).collect();
-            let taus: Vec<f64> = taus_idx
-                .iter()
-                .map(|&j| ATOM_BETA * j as f64 / ntau as f64)
-                .collect();
-            let (poles, coeffs) = if up_only {
-                (&up_poles, &up_coeffs)
-            } else {
-                (&all_poles, &all_coeffs)
-            };
-            let green_at = |x: Option<f64>| -> Vec<Complex> {
-                let mut ev = Evaluator::new(&itops, &model.fock, poles, coeffs).unwrap();
-                if let Some(x) = x {
-                    let mut bath = atom_phonon_bath(ntau, &hs, PhononVertex::Density);
-                    bath.blocks = blocks.clone();
-                    crate::boson::scale_boson_propagator(&mut bath.d0, x);
-                    crate::boson::scale_boson_propagator(&mut bath.d0_cc, x);
-                    ev.set_boson_bath(
-                        crate::xca_bridge::boson_on_basis(&itops, &bath, &model).unwrap(),
-                    )
-                    .unwrap();
-                }
-                let corr = ev.green_function_order(&g0, 3).unwrap();
-                let n = model.fock.c.len();
-                let col: Vec<Complex> = (0..itops.r).map(|t| corr[t * n * n]).collect();
-                let mut coefs = vec![Complex::ZERO; itops.r];
-                itops.vals2coefs_columns_into(&col, 1, &mut coefs);
-                taus.iter()
-                    .map(|&tau| {
-                        let mut out = [Complex::ZERO];
-                        itops.coefs2eval_columns_into(&coefs, 1, tau, &mut out);
-                        out[0]
-                    })
-                    .collect()
-            };
-            let (gv, g1, gh) = (green_at(None), green_at(Some(1.0)), green_at(Some(0.25)));
-            let class: Vec<Complex> = (0..3)
-                .map(|q| (16.0 * (gh[q] - gv[q]) - (g1[q] - gv[q])) / 3.0)
-                .collect();
-            let atom = Atom::new(ntau);
-            let pp_ints = atom.pp_ints();
-            let mut bath = atom_phonon_bath(ntau, &atom.hs, PhononVertex::Density);
-            bath.blocks = blocks.clone();
-            let lines = if up_only {
-                skel_lines(&pp_ints[..2], Some(&bath))
-            } else {
-                skel_lines(&pp_ints, Some(&bath))
-            };
-            let verts = verts_up(&atom.hs, 1);
-            let sks = green_k(&atom.hs, &verts, &lines, 3).unwrap();
-            let is_b = |d: &kadanoffbaym::types::ContourGreen| {
-                std::ptr::eq(d, &bath.d0) || std::ptr::eq(d, &bath.d0_cc)
-            };
-            let nm = |d: &kadanoffbaym::types::ContourGreen| -> &'static str {
-                for (i, h) in pp_ints.iter().enumerate() {
-                    if std::ptr::eq(h.delta, d) {
-                        return ["fu", "bu", "fd", "bd"][i];
-                    }
-                }
-                "B"
-            };
-            let mut total = vec![Complex::ZERO; 3];
-            let mut count = 0usize;
-            for sk in &sks {
-                if sk.lines.iter().filter(|l| is_b(l.2)).count() != 1 {
-                    continue;
-                }
-                count += 1;
-                let r = sk.chain(&atom.pp_g);
-                let vals: Vec<Complex> = taus_idx
-                    .iter()
-                    .map(|&j| {
-                        green_entry(
-                            &r,
-                            sk.p,
-                            "lmix",
-                            0,
-                            j as i64,
-                            ntau as i64,
-                            0.1,
-                            ATOM_BETA / ntau as f64,
-                            &integ,
-                        ) / relation
-                    })
-                    .collect();
-                for q in 0..3 {
-                    total[q] += vals[q];
-                }
-                if ntau == 96 {
-                    let shown: Vec<String> =
-                        vals.iter().map(|z| format!("{:+.5e}", z.re)).collect();
-                    eprintln!(
-                        "TMP [{name}] p={} gs={:?} lines=[{}]: {}",
-                        sk.p,
-                        sk.gs,
-                        sk.lines
-                            .iter()
-                            .map(|l| format!("{}>{}:{}", l.0, l.1, nm(l.2)))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        shown.join(" ")
-                    );
-                }
-            }
-            let shown: Vec<String> = total.iter().map(|z| format!("{:+.5e}", z.re)).collect();
-            let shown2: Vec<String> = class.iter().map(|z| format!("{:+.5e}", z.re)).collect();
-            let half: Vec<String> = class
-                .iter()
-                .map(|z| format!("{:+.5e}", 0.5 * z.re))
-                .collect();
-            eprintln!(
-                "TMP [{name}] ntau {ntau}: reference ({} loops) {} ; xca_dlr {} ; per channel {}",
-                count,
-                shown.join(" "),
-                shown2.join(" "),
-                half.join(" ")
+    let dlr = atom_dlr_correlator_on(order, &taus, phonon, op_0, op_tau);
+    let mut rec = vec![Complex::ZERO; taus_idx.len()];
+    for sk in &sks {
+        let r = sk.chain(&atom.pp_g);
+        for (q, &j) in taus_idx.iter().enumerate() {
+            rec[q] += green_entry(
+                &r,
+                sk.p,
+                "lmix",
+                0,
+                j as i64,
+                ntau as i64,
+                0.1,
+                ATOM_BETA / ntau as f64,
+                &integ,
             );
         }
     }
+    (rec, dlr, sks.len())
+}
+
+/// The checks of the gates
+/// [`even_pair_loops_match_xca_dlr_on_the_matsubara_axis`] and
+/// [`even_pair_loops_with_phonons_converge_to_the_reference`]
+/// for one phonon setting: the order 1 on both grids of `grids`, then
+/// the orders of `orders` between them. The order 1 has no integral
+/// and must give `relation`, the relation between the two prefactor
+/// conventions, at every time and for every pair. The other orders
+/// must follow it up to the quadrature error of the grid: at every
+/// time the deviation stays below `fine[order - 2]` on the fine grid,
+/// and the deviation falls by at least `drop` when the step is halved,
+/// time by time or on its largest value over the times (the choice of
+/// `time_by_time`). A pair without loops at an order vanishes on both
+/// sides.
+fn check_even_pair_loops(
+    vertex: Option<PhononVertex>,
+    orders: &[usize],
+    grids: (usize, usize),
+    relation: Complex,
+    fine: [f64; 2],
+    drop: f64,
+    time_by_time: bool,
+) {
+    use crate::xca_bridge::Operator;
+    let (hs, _) = atom_model();
+    let (n, sz) = (
+        Operator::density(&hs).unwrap(),
+        Operator::spin_z(&hs).unwrap(),
+    );
+    let (sm, sp) = (
+        Operator::spin_flip(&hs, true).unwrap(),
+        Operator::spin_flip(&hs, false).unwrap(),
+    );
+    let pairs = [("n n", &n, &n), ("Sz Sz", &sz, &sz), ("S- S+", &sm, &sp)];
+    let deviation = |at: &(Vec<Complex>, Vec<Complex>, usize), q: usize| {
+        let want = relation * at.1[q];
+        (at.0[q] - want).abs() / want.abs().max(1.0e-300)
+    };
+    for (name, op_0, op_tau) in pairs.iter() {
+        let on = |order: usize, ntau: usize| {
+            atom_correlator_pair_on(order, ntau, vertex.map(|v| (ntau, v)), op_0, op_tau)
+        };
+        let scale = on(1, grids.0).1.iter().fold(0.0f64, |s, d| s.max(d.abs()));
+        for ntau in [grids.0, grids.1] {
+            let (rec, dlr, count) = on(1, ntau);
+            assert!(count > 0, "order 1, {name}, {vertex:?}: loops");
+            for q in 0..3 {
+                let ratio = rec[q] / dlr[q];
+                assert!(
+                    (ratio - relation).abs() < 1.0e-10,
+                    "order 1, {name}, {vertex:?}, ntau {ntau}, time index {q}: ratio {ratio}, relation {relation}"
+                );
+            }
+        }
+        for &order in orders {
+            let (coarse, fine_at) = (on(order, grids.0), on(order, grids.1));
+            if coarse.2 == 0 {
+                assert_eq!(
+                    fine_at.2, 0,
+                    "{name}, {vertex:?}, order {order}: loops on the fine grid"
+                );
+                for q in 0..3 {
+                    assert!(
+                        coarse.1[q].abs() <= 1.0e-12 * scale
+                            && fine_at.1[q].abs() <= 1.0e-12 * scale,
+                        "{name}, {vertex:?}, order {order}, time index {q}: no loop, the correlators {} and {}",
+                        coarse.1[q],
+                        fine_at.1[q]
+                    );
+                }
+                eprintln!(
+                    "correlator loops against xca_dlr, {name}, {vertex:?}, order {order}: no loop, vanishes on both sides"
+                );
+                continue;
+            }
+            let mut largest = [(0.0f64, 0.0f64); 3];
+            for q in 0..3 {
+                let (c, f) = (deviation(&coarse, q), deviation(&fine_at, q));
+                eprintln!(
+                    "correlator loops against xca_dlr, {name}, {vertex:?}, order {order}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                );
+                assert!(
+                    f < fine[order - 2],
+                    "{name}, {vertex:?}, order {order}, time index {q}: fine {f:.3e}"
+                );
+                if time_by_time {
+                    assert!(
+                        c >= drop * f,
+                        "{name}, {vertex:?}, order {order}, time index {q}: coarse {c:.3e}, fine {f:.3e}"
+                    );
+                }
+                largest[q] = (c, f);
+            }
+            let (lc, lf) = (
+                largest.iter().map(|d| d.0).fold(0.0, f64::max),
+                largest.iter().map(|d| d.1).fold(0.0, f64::max),
+            );
+            if !time_by_time {
+                assert!(
+                    lc >= drop * lf,
+                    "{name}, {vertex:?}, order {order}: largest deviation coarse {lc:.3e}, fine {lf:.3e}"
+                );
+            }
+        }
+    }
+}
+
+/// The correlator loops of the even operator pairs (a density, a spin,
+/// a spin flip) of the reference recursion against the correlator of
+/// the equilibrium evaluator `xca_dlr` (validated against the ED with
+/// hybridization lines) on the Matsubara axis: without phonons at the
+/// orders 1 to 3, with the phonon bath on the doublon and on the total
+/// density at the orders 1 and 2. The odd pairs are the loops of
+/// `green_k` skeleton by skeleton, the ones of
+/// [`green_loop_matches_xca_dlr_on_the_matsubara_axis`]. The order 3
+/// with phonons is
+/// [`even_pair_loops_with_phonons_converge_to_the_reference`].
+///
+/// What the gate sees of the prefactor is its parity rule: an even
+/// pair takes the prefactor of the Green's function loop of its lines
+/// times an overall `-1` and `-1` per fermionic line crossing the
+/// chord `v_0 -- v_p`; a phonon line crossing it does not count. With
+/// the overall `-1` alone the density stood at `2.0` at the order 2
+/// (every loop of that order has one crossing line) and at `0.48` at
+/// the order 3. Measured on the fine grid `32`: at most `7.1e-5` (the
+/// spin, the order 3), after a drop of at least `4.3`, taken on the
+/// largest deviation over the times and not time by time for the sake
+/// of that cell alone: its deviation on the grid `16` is irregular,
+/// `1.9e-4`, `1.1e-4` and `3.0e-4` at the three times against
+/// `6.6e-5` to `7.1e-5` on the grid `32`. Refined further it falls by
+/// `41` to `44` to the grid `64` and by `75` to the grid `128`, like
+/// the density of the order 3 (`1.0e-3`, `3.6e-5`, `6.1e-7`, `7.1e-9`
+/// on the grids `16` to `128`).
+#[test]
+fn even_pair_loops_match_xca_dlr_on_the_matsubara_axis() {
+    const FINE: [f64; 2] = [1.0e-4, 1.0e-3];
+    let relation = -atom_green_relation();
+    check_even_pair_loops(None, &[2, 3], (16, 32), relation, FINE, 2.0, false);
+    check_even_pair_loops(
+        Some(PhononVertex::Doublon),
+        &[2],
+        (16, 32),
+        relation,
+        FINE,
+        2.0,
+        false,
+    );
+    check_even_pair_loops(
+        Some(PhononVertex::Density),
+        &[2],
+        (16, 32),
+        relation,
+        FINE,
+        2.0,
+        false,
+    );
+}
+
+/// The order 3 of the even pairs with the phonon bath, on the doublon
+/// (`46` loops for the density against `22` without phonons, the other
+/// pairs unchanged) and on the total density (the largest set of loops
+/// with phonon lines of these pairs: `134` for the density, `52` for
+/// the spin, `22` for the spin flip), between the grids `32` and `64`,
+/// time by time: the same relation as the default gate, the deviation
+/// below `FINE` on the grid `64` after a fall of at least `DROP`.
+/// Measured on the grid `64`: at most `1.6e-6` (the spin, the loops
+/// without phonons), after a fall of at least `41`; with the vertex on
+/// the total density at most `9.8e-8` after `73`.
+#[test]
+#[ignore = "the reference recursion of the even pairs of the order 3 with phonons on two grids: about 14 s in a release build"]
+fn even_pair_loops_with_phonons_converge_to_the_reference() {
+    const FINE: f64 = 1.0e-5;
+    const DROP: f64 = 20.0;
+    let relation = -atom_green_relation();
+    check_even_pair_loops(
+        Some(PhononVertex::Doublon),
+        &[3],
+        (32, 64),
+        relation,
+        [FINE, FINE],
+        DROP,
+        true,
+    );
+    check_even_pair_loops(
+        Some(PhononVertex::Density),
+        &[3],
+        (32, 64),
+        relation,
+        [FINE, FINE],
+        DROP,
+        true,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The correlator loops in the chain evaluator
+// ---------------------------------------------------------------------------
+
+/// The even operator pairs of the gates of the correlator loops on the
+/// single-band spin-resolved model (the model of the fixture of
+/// [`setup_at_tau`]): the density, the spin and the spin flip.
+fn even_pairs() -> [(
+    &'static str,
+    crate::xca_bridge::Operator,
+    crate::xca_bridge::Operator,
+); 3] {
+    use crate::xca_bridge::Operator;
+    let hs = build(1, SectorClass::SpinResolved);
+    let (n, sz) = (
+        Operator::density(&hs).unwrap(),
+        Operator::spin_z(&hs).unwrap(),
+    );
+    [
+        ("n n", n.clone(), n),
+        ("Sz Sz", sz.clone(), sz),
+        (
+            "S- S+",
+            Operator::spin_flip(&hs, true).unwrap(),
+            Operator::spin_flip(&hs, false).unwrap(),
+        ),
+    ]
+}
+
+/// [`chain_loop_deviation_on`] for the loops of the correlator of the
+/// operator pair `(op_0, op_tau)`: the chain evaluator against the
+/// reference recursion on the stock fixture, the loops of
+/// `skeleton::correlator_k` in place of the ones of `green_k`.
+fn chain_correlator_deviation_on(
+    order: usize,
+    nt: usize,
+    ntau: usize,
+    phonon: Option<PhononVertex>,
+    op_0: &crate::xca_bridge::Operator,
+    op_tau: &crate::xca_bridge::Operator,
+) -> [f64; 3] {
+    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    let h = 0.6 / nt as f64;
+    let fx = setup_at_tau(h, nt, ntau);
+    let bath = phonon.map(|vertex| phonon_bath_on(fx.nt, ntau, BETA, h, &fx.hs, vertex));
+    let lines = skel_lines(&fx.pp_ints(), bath.as_ref());
+    let verts = [correlator_vertex(&fx.hs, op_0, op_tau).unwrap()];
+    let loops = correlator_k(&fx.hs, &verts, &lines, order);
+    chain_skeletons_deviation(&fx, &loops, order, nt, ntau)
+}
+
+/// The chain evaluator of the correlator loops of the even pairs (a
+/// density, a spin, a spin flip) reproduces the reference recursion:
+/// at the orders 1 and 2 without phonons and with the phonon bath on
+/// the doublon and on the density, at the order 3 without phonons; the
+/// same entries and the grid `12`/`32` as
+/// [`chain_loops_match_the_reference`] and
+/// [`chain_loops_with_phonons_match_the_reference`]. Measured: at most
+/// `2.5e-15` at the orders 1 and 2 and `9.4e-10` at the order 3 (`lmix`);
+/// the spin and the spin flip have no loop at the order 2 without
+/// phonons and with the phonon on the doublon, and vanish on both
+/// sides. The order 3 with phonons is
+/// [`chain_correlator_loops_with_phonons_converge_to_the_reference`].
+#[test]
+fn chain_correlator_loops_match_the_reference() {
+    let cases = [
+        (None, 1usize, 1.0e-11),
+        (None, 2, 1.0e-11),
+        (None, 3, 1.0e-7),
+        (Some(PhononVertex::Doublon), 1, 1.0e-11),
+        (Some(PhononVertex::Doublon), 2, 1.0e-11),
+        (Some(PhononVertex::Density), 1, 1.0e-11),
+        (Some(PhononVertex::Density), 2, 1.0e-11),
+    ];
+    for (phonon, order, tol) in cases {
+        for (name, op_0, op_tau) in even_pairs().iter() {
+            let dev = chain_correlator_deviation_on(order, 12, 32, phonon, op_0, op_tau);
+            eprintln!(
+                "chain correlator loops, {name}{suffix}, order {order} vs the reference recursion: worst deviation / scale per component (gtr, les, lmix) {dev:?}",
+                suffix = phonon_suffix(phonon.map(|v| (0, v)))
+            );
+            for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
+                assert!(
+                    dev[c].is_finite() && dev[c] < tol,
+                    "{which} on 12/32{suffix}, {name}, order {order}: {}",
+                    dev[c],
+                    suffix = phonon_suffix(phonon.map(|v| (0, v)))
+                );
+            }
+        }
+    }
+}
+
+/// The deviations at the order 3 with the phonon lines are
+/// discretization ones of the imaginary axis, as the ones of the
+/// Green's function loops are
+/// ([`chain_loops_with_phonons_converge_to_the_reference`]): on
+/// `12`/`32` at most `6.6e-7` (`lmix`, the phonon on the density), on
+/// `12`/`64` at most `3.2e-9`, below `FINE` after a drop of at least
+/// `206` (`DROP`).
+#[test]
+#[ignore = "the reference recursion of the correlator loops of the order 3 with phonons on two grids: about 3 min in a release build"]
+fn chain_correlator_loops_with_phonons_converge_to_the_reference() {
+    const FINE: f64 = 1.0e-7;
+    const DROP: f64 = 20.0;
+    for vertex in [PhononVertex::Doublon, PhononVertex::Density] {
+        for (name, op_0, op_tau) in even_pairs().iter() {
+            let coarse = chain_correlator_deviation_on(3, 12, 32, Some(vertex), op_0, op_tau);
+            let fine = chain_correlator_deviation_on(3, 12, 64, Some(vertex), op_0, op_tau);
+            eprintln!(
+                "chain correlator loops, {name}{suffix}, order 3 vs the reference recursion: coarse {coarse:?}, fine {fine:?}",
+                suffix = phonon_suffix(Some((0, vertex)))
+            );
+            for (c, which) in ["gtr", "les", "lmix"].iter().enumerate() {
+                assert!(
+                    coarse[c] < 1.0e-5,
+                    "{which} on 12/32{suffix}, {name}, order 3: {}",
+                    coarse[c],
+                    suffix = phonon_suffix(Some((0, vertex)))
+                );
+                assert!(
+                    fine[c] < FINE,
+                    "{which} on 12/64{suffix}, {name}, order 3: {}",
+                    fine[c],
+                    suffix = phonon_suffix(Some((0, vertex)))
+                );
+                assert!(
+                    fine[c] * DROP <= coarse[c],
+                    "{which}{suffix}, {name}, order 3: {} on 12/64 against {} on 12/32",
+                    fine[c],
+                    coarse[c],
+                    suffix = phonon_suffix(Some((0, vertex)))
+                );
+            }
+        }
+    }
+}
+
+/// The steps the chain evaluator adds for the correlator loops of
+/// several pairs at once (`chain::add_green_tstp_chain_on` on the
+/// loops of `skeleton::correlator_k`, wrapped as the loops of the
+/// Green's function are): the step of every pair carries the sum of
+/// the entries of its own loops alone, the three components stored as
+/// the steps of a Green's function are (`ret = gtr + conj(les)`, the
+/// lesser component at `(j, tstp)`, the left-mixing one conjugated at
+/// `ntau - m`). The orders 1 and 2 of the three even pairs on the grid
+/// `12`/`32`, the entries away from the start-up rows and from the
+/// short blocks.
+#[test]
+fn chain_correlator_steps_accumulate_per_pair() {
+    use super::arc::WeightCache;
+    use super::chain::{GreenLoop, add_green_tstp_chain_on};
+    use super::recursion::green_entry;
+    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    let (nt, ntau) = (12usize, 32usize);
+    let (h, dtau) = (0.6 / nt as f64, BETA / ntau as f64);
+    let fx = setup_at_tau(h, nt, ntau);
+    let (n, ntau) = (nt as i64, ntau as i64);
+    let pairs = even_pairs();
+    let verts: Vec<_> = pairs
+        .iter()
+        .map(|(_, op_0, op_tau)| correlator_vertex(&fx.hs, op_0, op_tau).unwrap())
+        .collect();
+    let lines = skel_lines(&fx.pp_ints(), None);
+    let mut sks = Vec::new();
+    for order in [1usize, 2] {
+        sks.extend(correlator_k(&fx.hs, &verts, &lines, order));
+    }
+    let chains: Vec<_> = sks
+        .iter()
+        .map(|g| (g.vertex, g.p, g.chain(&fx.pp_g)))
+        .collect();
+    let loops: Vec<GreenLoop> = sks
+        .iter()
+        .map(|g| GreenLoop::from_green_k(g, &fx.pp_g))
+        .collect();
+    let integ = Integrator::new(KT);
+    let mut cache = WeightCache::new(h, dtau);
+    let mut out: Vec<_> = (0..pairs.len())
+        .map(|_| empty_green_step(&fx.contour, n))
+        .collect();
+    add_green_tstp_chain_on(
+        n, &loops, BETA, KT, &integ, &mut cache, 1.0e-12, 64, &mut out, 1,
+    );
+    let sum = |v: usize, which: &str, q: i64| -> Complex {
+        chains
+            .iter()
+            .filter(|(vertex, _, _)| *vertex == v)
+            .map(|(_, p, sk)| green_entry(sk, *p, which, n, q, ntau, h, dtau, &integ))
+            .sum()
+    };
+    let (mut worst, mut scale) = (0.0f64, 0.0f64);
+    let mut check = |got: Complex, want: Complex| {
+        assert!(
+            finite(got) && finite(want),
+            "chain correlator steps: a non-finite entry"
+        );
+        scale = scale.max(want.abs());
+        worst = worst.max((got - want).abs());
+    };
+    for (v, g) in out.iter().enumerate() {
+        for j in KT..=n - KT {
+            let les = sum(v, "les", j);
+            check(g.ret.raw_block_at(n, j)[0], sum(v, "gtr", j) + les.conj());
+            check(g.less.raw_block_at(j, n)[0], les);
+        }
+        for m in KT..=ntau - KT {
+            check(
+                g.lmix.raw_block_at(0, ntau - m)[0],
+                sum(v, "lmix", m).conj(),
+            );
+        }
+    }
+    eprintln!(
+        "chain correlator steps of {} pairs, the orders 1 and 2 on 12/32: worst deviation {worst:.3e} against a scale of {scale:.3e}",
+        pairs.len()
+    );
+    assert!(
+        worst <= 1.0e-11 * scale,
+        "the correlator steps of the pairs: worst deviation {worst:.3e} against a scale of {scale:.3e}"
+    );
 }

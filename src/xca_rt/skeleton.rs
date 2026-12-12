@@ -506,8 +506,13 @@ pub(crate) struct GreenK<'a> {
     pub p: usize,
     /// `i^k` times the statistics signs: the sign of the sector the
     /// loop closes in, `-1` per backward fermionic line and per
-    /// crossing of two fermionic lines; a bosonic line carries the
-    /// closing sign once more, so that it carries none.
+    /// crossing of two fermionic lines. A bosonic line carries no
+    /// sign of its own: the closing sector's sign is `+1` or `-1` by
+    /// the parity of its particle number and cancels the statistics
+    /// sign of the closing read exactly once; a further factor per
+    /// bosonic line turned loops with an odd number of bosonic lines
+    /// in an even sector (every loop with three bosonic lines) into
+    /// the negative of their value against `xca_dlr`.
     pub prefactor: Complex,
 }
 
@@ -534,6 +539,100 @@ impl<'a> GreenK<'a> {
     }
 }
 
+/// The operators at the two external points of a loop ([`loops`]): the
+/// one at `v_0`, which opens the ring, and the one at the vertex
+/// annihilation `v_p`.
+pub(crate) trait External {
+    /// The block of the operator at `v_0` acting on the sector the ring
+    /// starts in: the sector it maps onto and the matrix.
+    fn open(&self, hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)>;
+    /// The block of the operator at `v_p` acting on the sector in front
+    /// of `v_p`.
+    fn close(&self, hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)>;
+    /// Whether the two operators are fermionic (of odd fermion parity).
+    /// An odd pair is the fermionic external line of a Green's function
+    /// loop: the pairing sign of the loop counts it. An even pair (a
+    /// density, a spin) is no fermionic line of the ring (TRIQS/xca
+    /// `get_parity` of a bosonic correlator, the rule of
+    /// `xca_dlr::Evaluator`): against the Green's function loop of the
+    /// same lines its prefactor takes one factor `-1` per fermionic line
+    /// that crosses the chord `v_0 -- v_p` and an overall `-1`.
+    fn fermionic(&self) -> bool;
+}
+
+impl External for GfVertex {
+    fn open(&self, hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)> {
+        Vertex::Flavor(self.op_cre_fl)
+            .block(hs, sector)
+            .map(|(s, m)| (s, m.clone()))
+    }
+    fn close(&self, hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)> {
+        Vertex::Flavor(self.op_ann_fl)
+            .block(hs, sector)
+            .map(|(s, m)| (s, m.clone()))
+    }
+    fn fermionic(&self) -> bool {
+        true
+    }
+}
+
+/// A pair of operators of a two-time correlator: `op_0` sits at `v_0`
+/// (it opens the ring), `op_tau` at `v_p`. The operators of a pair must
+/// share one fermion parity ([`correlator_vertex`]).
+pub(crate) struct CorrelatorVertex<'a> {
+    pub op_0: &'a crate::xca_bridge::Operator,
+    pub op_tau: &'a crate::xca_bridge::Operator,
+    pub fermionic: bool,
+}
+
+impl External for CorrelatorVertex<'_> {
+    fn open(&self, _hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)> {
+        self.op_0.blocks[sector].clone()
+    }
+    fn close(&self, _hs: &HilbertSpace, sector: usize) -> Option<(usize, DenseMat)> {
+        self.op_tau.blocks[sector].clone()
+    }
+    fn fermionic(&self) -> bool {
+        self.fermionic
+    }
+}
+
+/// The pair `(op_0, op_tau)` of a two-time correlator. Both operators
+/// must have one fermion parity each, the same one (TRIQS/xca
+/// `correlator_statistics`; a ring with one odd and one even operator
+/// never returns to the sector it started from). An operator without
+/// blocks counts as even.
+pub(crate) fn correlator_vertex<'a>(
+    hs: &HilbertSpace,
+    op_0: &'a crate::xca_bridge::Operator,
+    op_tau: &'a crate::xca_bridge::Operator,
+) -> Result<CorrelatorVertex<'a>, String> {
+    let parity = |op: &crate::xca_bridge::Operator| -> Result<bool, String> {
+        let mut common: Option<bool> = None;
+        for (src, blk) in op.blocks.iter().enumerate() {
+            if let Some((dst, _)) = blk {
+                let odd = |s: usize| hs.sectors[s].npart.iter().sum::<usize>() & 1 == 1;
+                if common.is_some_and(|c| c != (odd(src) ^ odd(*dst))) {
+                    return Err(format!(
+                        "correlator: an operator has blocks of both fermion parities (source sector {src})"
+                    ));
+                }
+                common = Some(odd(src) ^ odd(*dst));
+            }
+        }
+        Ok(common.unwrap_or(false))
+    };
+    let (p0, ptau) = (parity(op_0)?, parity(op_tau)?);
+    if p0 != ptau {
+        return Err("correlator: the operators must share one fermion parity".to_string());
+    }
+    Ok(CorrelatorVertex {
+        op_0,
+        op_tau,
+        fermionic: p0,
+    })
+}
+
 /// All Green's function skeletons of the order `k >= 1`: vertex loop,
 /// topology loop, assignment of the bath lines to the chords. The
 /// operator at a ring position is the annihilation one of its chord at
@@ -548,9 +647,35 @@ pub(crate) fn green_k<'a>(
     lines: &[Line<'a>],
     k: usize,
 ) -> Result<Vec<GreenK<'a>>, String> {
+    Ok(loops(hs, verts, lines, k))
+}
+
+/// The loops of the order `k >= 1` of the two-time correlators
+/// `<T A(tau) B(0)>`, one Green's function vertex per pair of `verts`
+/// ([`correlator_vertex`]): [`green_k`] with the operators of the pair
+/// in place of the vertex creation at `v_0` and of the vertex
+/// annihilation at `v_p`.
+pub(crate) fn correlator_k<'a>(
+    hs: &HilbertSpace,
+    verts: &[CorrelatorVertex<'a>],
+    lines: &[Line<'a>],
+    k: usize,
+) -> Vec<GreenK<'a>> {
+    loops(hs, verts, lines, k)
+}
+
+/// The skeletons of [`green_k`] and [`correlator_k`]: every ring of an
+/// external pair, a topology and an assignment of the bath lines that
+/// closes.
+fn loops<'a, E: External>(
+    hs: &HilbertSpace,
+    exts: &[E],
+    lines: &[Line<'a>],
+    k: usize,
+) -> Vec<GreenK<'a>> {
     let mut out = Vec::new();
     if k == 0 || (k > 1 && lines.is_empty()) {
-        return Ok(out);
+        return out;
     }
     let m = k - 1;
     let nv = 2 * k;
@@ -559,7 +684,7 @@ pub(crate) fn green_k<'a>(
     for _ in 0..k {
         base *= Complex::I;
     }
-    for (vertex, vert) in verts.iter().enumerate() {
+    for (vertex, ext) in exts.iter().enumerate() {
         for topo in crate::xca_dlr::topology::connected_topologies(k) {
             let vct0 = topo.pairs[0].1;
             // the chord at every ring position, whether the position is
@@ -579,15 +704,20 @@ pub(crate) fn green_k<'a>(
             }
             let mut assign = vec![0usize; m];
             loop {
-                // the statistics signs of the assignment
-                let mut stat = 1.0f64;
+                // the statistics signs of the assignment and whether an
+                // odd number of fermionic lines crosses the chord
+                // `v_0 -- v_p` of the external pair
+                let (mut stat, mut crossing) = (1.0f64, false);
                 for (l, &i) in assign.iter().enumerate() {
                     if lines[i].fermion && lines[i].backward {
                         stat *= -1.0;
                     }
+                    let (a, b) = topo.pairs[l + 1];
+                    if lines[i].fermion && a < vct0 && b > vct0 {
+                        crossing = !crossing;
+                    }
                     for (l2, &i2) in assign.iter().enumerate().skip(l + 1) {
                         if lines[i].fermion && lines[i2].fermion {
-                            let (a, b) = topo.pairs[l + 1];
                             let (c, d) = topo.pairs[l2 + 1];
                             if crosses(a, b, c, d) {
                                 stat *= -1.0;
@@ -597,29 +727,29 @@ pub(crate) fn green_k<'a>(
                 }
                 // walk the ring: the vertex creation opens it
                 for sd in 0..hs.ns() {
-                    let Some((first, op)) = Vertex::Flavor(vert.op_cre_fl).block(hs, sd) else {
+                    let Some((first, op)) = ext.open(hs, sd) else {
                         continue;
                     };
-                    let mut ops = vec![op.clone()];
+                    let mut ops = vec![op];
                     let mut gs = vec![first];
                     let mut sec = first;
                     let mut closed = true;
                     for w in 1..nv {
                         let next = if w == vct0 {
-                            Vertex::Flavor(vert.op_ann_fl).block(hs, sec)
+                            ext.close(hs, sec)
                         } else {
                             let line = &lines[assign[chord[w]]];
                             if is_ann[w] {
-                                line.ann.block(hs, sec)
+                                line.ann.block(hs, sec).map(|(s, m)| (s, m.clone()))
                             } else {
-                                line.cre.block(hs, sec)
+                                line.cre.block(hs, sec).map(|(s, m)| (s, m.clone()))
                             }
                         };
                         let Some((dst, op)) = next else {
                             closed = false;
                             break;
                         };
-                        ops.push(op.clone());
+                        ops.push(op);
                         if w < nv - 1 {
                             gs.push(dst);
                         }
@@ -627,12 +757,12 @@ pub(crate) fn green_k<'a>(
                     }
                     if closed && sec == sd {
                         let sig = hs.sectors[sd].sig.as_i64() as f64;
-                        let mut prefactor = base * Complex::new(stat * sig, 0.0);
-                        for &i in &assign {
-                            if !lines[i].fermion {
-                                prefactor *= Complex::new(-sig, 0.0);
-                            }
-                        }
+                        let parity = if ext.fermionic() || crossing {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let prefactor = base * Complex::new(stat * sig * parity, 0.0);
                         gs.push(sd);
                         out.push(GreenK {
                             vertex,
@@ -660,7 +790,7 @@ pub(crate) fn green_k<'a>(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -1060,5 +1190,163 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `correlator_k` with the operators of a Green's function vertex
+    /// (`c^dag` at `v_0`, `c` at `v_p`) is `green_k`: the same
+    /// skeletons at every order, the prefactors included.
+    #[test]
+    fn correlator_k_reproduces_green_k_for_an_odd_pair() {
+        for norb in [1, 2] {
+            let hs = build(norb, SectorClass::SpinResolved);
+            let (d, dcc) = bath(8, 5.0);
+            let pp_ints = channels(&hs, norb, &d, &dcc);
+            let lines = lines(&pp_ints, None);
+            let mode = 0;
+            let cre =
+                crate::xca_bridge::Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, true)])])
+                    .unwrap();
+            let ann = crate::xca_bridge::Operator::from_terms(
+                &hs,
+                &[(Complex::ONE, vec![(mode, false)])],
+            )
+            .unwrap();
+            let pairs = [correlator_vertex(&hs, &cre, &ann).unwrap()];
+            assert!(pairs[0].fermionic);
+            let verts = [GfVertex {
+                op_ann_fl: hs.flavor(0, 0, false),
+                op_cre_fl: hs.flavor(0, 0, true),
+            }];
+            for k in 1..=3 {
+                let g = green_k(&hs, &verts, &lines, k).unwrap();
+                let c = correlator_k(&hs, &pairs, &lines, k);
+                assert!(!g.is_empty(), "the order {k} has loops");
+                assert_eq!(c.len(), g.len(), "norb {norb}, the order {k}");
+                for (r, s) in c.iter().zip(&g) {
+                    assert_eq!(
+                        (&r.gs, r.vertex, r.order, r.p),
+                        (&s.gs, s.vertex, s.order, s.p)
+                    );
+                    assert_eq!(r.lines.len(), s.lines.len());
+                    for (a, b) in r.lines.iter().zip(&s.lines) {
+                        assert!(a.0 == b.0 && a.1 == b.1 && std::ptr::eq(a.2, b.2));
+                    }
+                    assert_eq!(r.ops.len(), s.ops.len());
+                    for (a, b) in r.ops.iter().zip(&s.ops) {
+                        assert!(same_block(a, b));
+                    }
+                    assert_eq!(r.prefactor, s.prefactor);
+                }
+            }
+        }
+    }
+
+    /// An even pair (a spin, a density) is no fermionic line of the
+    /// ring: its loops stay in the sector they start from, `op_0` at
+    /// `v_0` and `op_tau` at `v_p`, and carry `i^k stat xi_sd` times
+    /// `-1` per fermionic line that crosses the chord `v_0 -- v_p` and
+    /// an overall `-1`; `stat` is counted on the lines of the loop
+    /// alone. The density pair has loops with an odd and with an even
+    /// number of those lines at the order 3.
+    #[test]
+    fn correlator_k_gives_an_even_pair_the_pairing_sign_of_its_lines() {
+        let hs = build(1, SectorClass::SpinResolved);
+        let (d, dcc) = bath(8, 5.0);
+        let pp_ints = channels(&hs, 1, &d, &dcc);
+        let lines = lines(&pp_ints, None);
+        let sz = crate::xca_bridge::Operator::spin_z(&hs).unwrap();
+        let n = crate::xca_bridge::Operator::density(&hs).unwrap();
+        let both = [(&sz, &n), (&n, &n)];
+        for (i, (op_0, op_tau)) in both.into_iter().enumerate() {
+            let pairs = [correlator_vertex(&hs, op_0, op_tau).unwrap()];
+            assert!(!pairs[0].fermionic);
+            for k in 1..=3 {
+                let c = correlator_k(&hs, &pairs, &lines, k);
+                assert!(!c.is_empty(), "pair {i}, the order {k} has loops");
+                let mut base = Complex::ONE;
+                for _ in 0..k {
+                    base *= Complex::I;
+                }
+                let (mut even, mut odd) = (0usize, 0usize);
+                for r in &c {
+                    let sd = *r.gs.last().unwrap();
+                    assert_eq!(r.gs[0], sd, "the even operator at `v_0` keeps the sector");
+                    assert_eq!(r.ops.len(), 2 * k);
+                    assert!(same_block(&r.ops[0], &op_0.blocks[sd].as_ref().unwrap().1));
+                    // the operator at `v_p` acts on the sector in front of it
+                    let front = r.gs[r.p - 1];
+                    assert!(same_block(
+                        &r.ops[r.p],
+                        &op_tau.blocks[front].as_ref().unwrap().1
+                    ));
+                    // the statistics signs of the lines of the loop: the
+                    // backward fermionic lines and the crossings
+                    let mut stat = 1.0f64;
+                    let mut crossing = false;
+                    for (l, &(a, b, dl)) in r.lines.iter().enumerate() {
+                        if std::ptr::eq(dl, &dcc) {
+                            stat *= -1.0;
+                        }
+                        if (a < r.p) != (b < r.p) {
+                            crossing = !crossing;
+                        }
+                        let (a, b) = (a.min(b), a.max(b));
+                        for &(c2, d2, _) in r.lines.iter().skip(l + 1) {
+                            if crosses(a, b, c2.min(d2), c2.max(d2)) {
+                                stat *= -1.0;
+                            }
+                        }
+                    }
+                    if crossing {
+                        odd += 1;
+                    } else {
+                        even += 1;
+                    }
+                    let sig = hs.sectors[sd].sig.as_i64() as f64;
+                    let parity = if crossing { 1.0 } else { -1.0 };
+                    assert_eq!(r.prefactor, base * Complex::new(stat * sig * parity, 0.0));
+                }
+                if i == 1 && k == 3 {
+                    assert!(
+                        even > 0 && odd > 0,
+                        "the density pair: {even} loops without and {odd} with an odd number of lines crossing the chord"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The operators of a pair must have one fermion parity each, the
+    /// same one; an operator without blocks counts as even.
+    #[test]
+    fn correlator_vertex_requires_one_fermion_parity() {
+        let hs = build(1, SectorClass::SpinResolved);
+        let mode = 0;
+        let c =
+            crate::xca_bridge::Operator::from_terms(&hs, &[(Complex::ONE, vec![(mode, false)])])
+                .unwrap();
+        let n = crate::xca_bridge::Operator::density(&hs).unwrap();
+        assert_eq!(
+            correlator_vertex(&hs, &n, &c).err().unwrap(),
+            "correlator: the operators must share one fermion parity"
+        );
+        assert!(
+            correlator_vertex(&hs, &c, &c).unwrap().fermionic,
+            "a pair of odd operators"
+        );
+        // one odd block among even ones
+        let s = (0..hs.ns()).find(|&s| c.blocks[s].is_some()).unwrap();
+        let mut mixed = n.clone();
+        mixed.blocks[s] = c.blocks[s].clone();
+        assert!(
+            correlator_vertex(&hs, &mixed, &n)
+                .err()
+                .unwrap()
+                .contains("both fermion parities")
+        );
+        let empty = crate::xca_bridge::Operator {
+            blocks: vec![None; hs.ns()],
+        };
+        assert!(!correlator_vertex(&hs, &empty, &n).unwrap().fermionic);
     }
 }
