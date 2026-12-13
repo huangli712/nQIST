@@ -3063,7 +3063,7 @@ fn green_k_reproduces_green1_and_green2() {
 /// the even sector as well as in the odd ones (on the density or on
 /// the doublon it closes in the odd sectors alone, where the two rules
 /// of a bosonic line coincide). With the rule that the native OCA
-/// enumeration has for a bosonic line (`prefactor = +1`,
+/// enumeration had for a bosonic line until 2026-12-13 (`prefactor = +1`,
 /// `rt_flip = 1`) the loops closing in an even sector came out with
 /// the other sign; the exact evolution decided the rule
 /// (`tests/holstein_dimer::two_band_atom_realtime_xca2_density_phonon_vs_ed`).

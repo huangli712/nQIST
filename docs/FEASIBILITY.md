@@ -3219,8 +3219,131 @@ at the order 2. The native OCA route was left alone, see below.
   places that read `gd_sign` directly were not analysed, and whether the
   C++ PPSC has the rule was not looked at (shelved by the user on
   2026-12-12).
+  (Resolved on 2026-12-13: the route is fixed and gated, see the next
+  session.)
 - The numbers of the `green2` gate before the fix were taken at g 0.15
   only, where the gate stops; those at g 0.30 (5.420e-1 from the exact
   evolution, 4.466e-1 away from the chain evaluator) are from the
   earlier probe.
 
+## Session 2026-12-12 -> 12-13: the native OCA route with a bosonic line
+
+The user decided on 2026-12-12 to revise the ignored closure test of the
+real-time Green's function, to verify and fix the native OCA route with
+a bosonic line, and to correct two stale sentences of the integration
+document (done before, `docs/XCA_DLR_INTEGRATION.md`). HEAD was
+`20090d6`; nothing was committed in this session.
+
+### The ignored closure test of the real-time Green's function
+
+- `realtime_gf_closure_same_for_order2_and_order3` (`src/solver.rs`) was
+  ignored with the reason "real-time XCA of orders >= 3 is not available
+  yet". Without the `#[ignore]` it stopped at once:
+  `Solver::Xca: 13 samples for 24 basis functions`. The 12 Matsubara
+  points of the fixture are below the smallest grid on which the chain
+  evaluator resolves that propagator (65 points); the fixture has 128
+  now.
+- The assertion `g2 == g3` belonged to the time of one set of real-time
+  kernels for every order. The order 3 is the XCA series up to the order
+  3 now: measured `g3 - g2 = 2.052e-3` against an order-2 increment of
+  `3.907e-2` (the order 2 against the native OCA: `1.1e-16`; the order 1
+  against the native NCA: equal to the last digit). The test is
+  `realtime_gf_closure_of_order3_is_built_on_order2` now: the order-3
+  part exists and is below a tenth of the order-2 part.
+- Still ignored: 34.75 s and 67.90 s in two release runs (382.80 s in a
+  debug one). The library default layer against the logs before the
+  change: 297 against 297, 272 the same, 25 timing only, 0 different
+  (the old and the new name are the one test that moved).
+
+### The native OCA route with a bosonic line: the fix (`src/oca.rs`)
+
+- Measured before the fix (the two-band atom with the phonon on the
+  total density, `g = 0.15` and `0.30`; the order 1 at 2.803e-2 and
+  7.587e-2 from the exact equilibrium, at 8.044e-2 and 3.109e-1 from the
+  exact evolution): the native OCA worse than the NCA, 6.196e-2 and
+  1.223e-1 in equilibrium and 1.457e-1 and 5.420e-1 in real time (the
+  values of the two-time kernel before its own fix, to the last digit).
+  The pseudo-particle self-energies and propagators of the two routes
+  differ by discretization only (at `g = 0.15` / `0.30`: on the
+  Matsubara axis the self-energies by at most 1.5e-5 / 9.7e-5 and the
+  propagators by at most 4.1e-5 / 6.5e-5; in the real-time `ret` and
+  `lmix` components over all the steps 2.3e-7 / 4.9e-6 and 1.3e-7 /
+  7.7e-7; they do not read the vertex diagram): the difference is the
+  vertex diagram alone. Without a fermionic bath the whole order-2
+  correction of the Green's function is its loop with one bosonic line.
+- What was wrong (`build_gf_diagrams_oca_channels`): a bosonic line
+  carried the blueprint's `prefactor = +1` (the Matsubara kernel) and
+  `rt_flip = +1` (the real-time kernels). Now `prefactor = sig_sd` and
+  `rt_flip = -1`: the Matsubara kernel carries no statistics sign
+  whatever sector the loop closes in, and the real-time kernels see
+  `-sig_sd`, the factor of a forward fermionic line. `gd_sign = sig_sd`
+  and the three factors of a fermionic line are unchanged.
+- How it was decided, not derived: at `g = 0.02` the order-1 deviation
+  from the exact equilibrium grows as `g^2` (1.756 at worst, divided by
+  `g^2`) and the XCA order 2 takes it to 0.0041. The native order 2 with
+  the `+1`: right in the even sectors, one sign off in the odd ones (the
+  complement of the `green_k` defect of the round before), so the factor
+  must follow the sector. With that factor in place, four real-time
+  factors were scanned, from the exact evolution: `+1` 1.457e-1, `-1`
+  3.391e-2, `+sig_sd` 1.684e-1, `-sig_sd` 1.055e-2 (the XCA order 2:
+  1.055e-2).
+- The gates (`tests/holstein_dimer`):
+  `two_band_atom_equilibrium_native_oca_density_phonon_vs_ed` (default
+  layer; 1 s in release, 13 s in debug; `g = 0.02`, `ntau = 64`: the
+  order 2 at 5.5e-3 against 1.756 at the order 1, divided by `g^2`, and
+  0.0065 away from the XCA order 2, the discretization of the coarser
+  grid) and `two_band_atom_realtime_native_oca_density_phonon_vs_ed`
+  (heavy, registered; 170 s in release; equilibrium 3.775e-3 and
+  3.825e-2, 1.5e-7 and 7.3e-7 from the XCA order 2; real time 1.055e-2
+  and 1.267e-1). Each factor put back on its own: with the Matsubara one
+  reverted both gates fail (the equilibrium gate: 3.4354 at the order 2
+  against 1.7563; the heavy gate at equilibrium: 6.196e-2); with the
+  real-time one reverted the heavy gate fails in real time (1.684e-1)
+  and the equilibrium gate, which does not touch the real-time kernels,
+  still passes. The file restored to the fixed bytes, both pass.
+- `green_skeletons_match_the_nca_and_oca_enumerations`: for a bosonic
+  line the two descriptors are not equal now; the test asserts that both
+  give the real-time kernels `prefactor * rt_flip = -sig_sd`.
+- The C++ PPSC (`ppsc/oca/gf.cpp`, `construct_gf_diagram`, and
+  `gf_disp.cpp`) has the same rule by reading the code: `prefactor = +1`
+  and the real-time factor `gd_sig * sig(gd) = +1` for a bosonic line.
+  `data/ppsc/ppsc_oca_gf_bosonic_line_sign.patch` carries the change (a
+  new field `rt_sig` of the diagram); it applies cleanly in a dry run
+  and was neither compiled nor applied. The C++ tree was not touched.
+- The existing references are unaffected by construction: on the
+  single-band Holstein decks the phonon couples to the double occupancy
+  of one orbital, and the order-2 bosonic loop of the Green's function
+  does not exist there.
+
+### Regression: the working tree against the green2 regression
+
+The default layers of the library and of the ten integration targets
+(release, `--test-threads=1 --nocapture`, about 66 minutes wall-clock),
+against the logs of the green2 regression, taken before the item-2
+rename and before the fix of this session, per test with `cmp.py`: 441
+common tests, 363 the same, 75 timing only, 3 reported position only, 0
+different. Every step returned 0; the harness counts of the eleven
+targets are those of the baseline plus the new tests. On one side only:
+the renamed closure test (its old name before, its new name now) and
+three gates added since the baseline logs, the two of this session and
+`threeband_dimer_realtime_xca3_vs_ed` (committed in `20090d6` after
+those logs were taken).
+
+The 3 tests of `ppsc_ref` in the class 'reported position only' are the
+pure-fermion twins `oca_realtime_tiny_matches_reference`,
+`oca_realtime_tiny_fine_matches_reference` and
+`xca_oca_realtime_tiny_fine_matches_reference`: among exact ties the
+entry reported as the worst depends on the order of a `HashMap`. The
+binary that wrote the log, run four times more on each of them, reports
+the same worst deviations at different positions and never differs in
+substance (evidence in the git-ignored
+`target/reg-r5b/logs/r3reg/ties/`).
+
+### Not verified
+
+- The C++ patch: not compiled, not run. Whether a C++ deck reaches the
+  configuration (two or more orbitals with a phonon on a diagonal
+  operator) was not looked for.
+- A two-band model with a fermionic bath and a phonon on the native
+  route: not tested (the gates are the two-band atom).
+- The real-time correlators with a boson bath: as in the session before.

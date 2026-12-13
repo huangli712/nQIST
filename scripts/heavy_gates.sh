@@ -32,6 +32,7 @@
 #   - holstein_dimer::density_coupled_dimer_xca1_to_xca4_vs_ed    (~90 s: the dimer with the phonon coupled to the total density at the orders 1 to 4, Green's functions and default correlators, against the exact diagonalization)
 #   - holstein_dimer::holstein_dimer_realtime_xca3_vs_ed          (~25 min: the dimer with the phonon in real time at the XCA order 3, the chain evaluator with the bosonic lines, against the exact evolution)
 #   - holstein_dimer::two_band_atom_realtime_xca2_density_phonon_vs_ed (~4 min: the two-band atom with the phonon on the total density in real time at the XCA order 2, the two-time kernel next to the chain evaluator and to the exact evolution)
+#   - holstein_dimer::two_band_atom_realtime_native_oca_density_phonon_vs_ed (~3 min: the same atom with the native OCA of the order 2, `Solver::Ppsc`, in equilibrium and in real time, against the exact equilibrium and the exact evolution)
 #   - threeband_dimer::threeband_dimer_realtime_oca_vs_ed         (~90 min)
 #   - threeband_dimer::threeband_kanamori_realtime_bz_quench_oca_vs_ed (~35 min)
 #   - threeband_dimer::threeband_kanamori_realtime_delta_quench_oca_vs_ed (~35 min)

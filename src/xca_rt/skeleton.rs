@@ -412,10 +412,10 @@ pub(crate) struct Green2<'a> {
     /// `Delta(beta - tau)` and `-Delta(tau)`, which enter with the same
     /// physical sign, so the flip follows the channel and not the
     /// particle-number parity of `sd`. A boson line has no pairing
-    /// sign: `+1`. (The reference descriptor of the native OCA
-    /// enumeration keeps the sector sign `xi_sd` of a boson line here
-    /// and `1` in its `rt_flip`; the exact evolution decided against
-    /// that rule, see [`Self::rt_flip`].)
+    /// sign: `+1`. (The native OCA enumeration keeps the sector sign
+    /// `xi_sd` of a boson line here too; its real-time kernels see the
+    /// same factor `prefactor * rt_flip = -sig_sd` since 2026-12-13,
+    /// with the prefactor `xi_sd` and the flip `-1`.)
     #[cfg(test)]
     pub gd_sign: f64,
     /// Real-time statistics factor of the skeleton: the real-time
@@ -425,9 +425,10 @@ pub(crate) struct Green2<'a> {
     /// prefactor of the loops of every order ([`green_k`]): a bosonic
     /// loop closing in an even sector is not the negative of its
     /// odd-sector twin. Until 2026-12-12 a bosonic line had `1` here
-    /// and the prefactor `+1`, the rule of the native OCA enumeration;
-    /// the exact evolution decided the rule on the two-band atom with
-    /// the phonon on the total density (`tests/holstein_dimer`).
+    /// and the prefactor `+1`, the rule the native OCA enumeration
+    /// shared until 2026-12-13; the exact evolution decided the rule
+    /// on the two-band atom with the phonon on the total density
+    /// (`tests/holstein_dimer`).
     pub rt_flip: f64,
 }
 
@@ -1209,13 +1210,17 @@ mod tests {
                     if a.13 {
                         assert_eq!((a.10, a.11, a.12), (b.10, b.11, b.12));
                     } else {
-                        // a bosonic line: the reference descriptor keeps the
-                        // sector sign in `gd_sign` and `1` in `rt_flip`; here
-                        // the sign of the closing sector rides on `rt_flip`
-                        // for a line of either statistics (the exact
-                        // evolution decided so, see `Green2::rt_flip`)
-                        assert_eq!((b.10, b.12), (1.0, 1.0), "the native bosonic descriptor");
-                        assert_eq!((a.10, a.11, a.12), (-1.0, 1.0, b.11));
+                        // a bosonic line: both descriptors give the real-time
+                        // kernels `prefactor * rt_flip = -sig_sd`, the sign of
+                        // the closing sector riding on `rt_flip` here and on
+                        // the prefactor in the native enumeration (which
+                        // factors its Matsubara kernel with the sector sign
+                        // twice, `prefactor = gd_sign = sig_sd`)
+                        let xi = b.11;
+                        assert!((xi * xi - 1.0).abs() < 1e-15, "the sector sign");
+                        assert_eq!((b.10, b.12), (xi, -1.0), "the native bosonic descriptor");
+                        assert_eq!((a.10, a.11, a.12), (-1.0, 1.0, xi));
+                        assert_eq!(a.10 * a.12, b.10 * b.12, "the real-time factor");
                     }
                 }
             }

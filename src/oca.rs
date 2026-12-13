@@ -557,7 +557,8 @@ use crate::nca::GfVertex;
 /// `sa --hyb.op1-> sb --vertex.op1-> sc --hyb.op2-> sd --vertex.op2-> sa`
 /// with `op1 = hyb.op2@sc, op2 = vertex.op1@sb, op3 = hyb.op1@sa,
 /// op4 = vertex.op2@sd` and prefactor `-1` for a fermionic
-/// hybridization line (blueprint `construct_gf_diagram`).
+/// hybridization line (blueprint `construct_gf_diagram`), the
+/// statistics sign of `sd` for a bosonic one.
 pub(crate) struct OcaGfDiagram<'a> {
     pub vertex: usize,
     pub sa: usize,
@@ -569,6 +570,16 @@ pub(crate) struct OcaGfDiagram<'a> {
     pub op3: DenseMat,
     pub op4: DenseMat,
     pub lam: &'a ContourGreen,
+    /// Overall factor of the Matsubara kernel. A fermionic line carries
+    /// `-1`. A bosonic line carries the statistics sign of `sd`: with
+    /// the reflected propagator below (`-gd_sign`, `gd_sign = sig_sd`)
+    /// the loop then carries no statistics sign, whatever sector it
+    /// closes in. The blueprint's `+1` is right for the loops closing
+    /// in an even sector and wrong by one sign for the odd ones: on the
+    /// two-band atom with the phonon on the total density the order-2
+    /// Green's function then misses part of the vertex correction and
+    /// is worse than the order-1 one (gated in `tests/holstein_dimer`,
+    /// `two_band_atom_equilibrium_native_oca_density_phonon_vs_ed`).
     pub prefactor: f64,
     /// Statistics sign of the reflected last-sector propagator,
     /// `gd_flip(tau) = -gd_sign * G^M_sd(beta - tau)`. For a fermion
@@ -586,7 +597,11 @@ pub(crate) struct OcaGfDiagram<'a> {
     /// contact `lmix(0, beta - tau) = -i G^M(tau)` with the corrected
     /// Matsubara kernel needs `gd_sign * sig_sd` per fermionic diagram
     /// (+1 for every single-band diagram, i.e. the single-band
-    /// real-time results are unchanged).
+    /// real-time results are unchanged). For a boson line it is `-1`:
+    /// the real-time kernels see `-sig_sd` per diagram, the factor of a
+    /// forward fermionic line, where the blueprint has `+1` (gated in
+    /// `tests/holstein_dimer`,
+    /// `two_band_atom_realtime_native_oca_density_phonon_vs_ed`).
     pub rt_flip: f64,
 }
 
@@ -618,7 +633,13 @@ pub(crate) fn build_gf_diagrams_oca_channels<'a>(
                 if *sa_ref != sa {
                     continue;
                 }
-                let prefactor = if hyb.fermion { -1.0 } else { 1.0 };
+                // a bosonic line carries the statistics sign of `sd`
+                // in place of the blueprint's `+1` (see `prefactor`)
+                let prefactor = if hyb.fermion {
+                    -1.0
+                } else {
+                    hs.sectors[sd].sig.as_i64() as f64
+                };
                 let gd_sign = if hyb.fermion {
                     if hyb.backward { -1.0 } else { 1.0 }
                 } else {
@@ -627,10 +648,11 @@ pub(crate) fn build_gf_diagrams_oca_channels<'a>(
                 // real-time factor converting the sector-parity sign
                 // the real-time kernels were written against into the
                 // channel-direction sign: `new / old = gd_sign / sig_sd`
+                // (`-1` for a bosonic line, see `rt_flip`)
                 let rt_flip = if hyb.fermion {
                     gd_sign * hs.sectors[sd].sig.as_i64() as f64
                 } else {
-                    1.0
+                    -1.0
                 };
                 diagrams.push(OcaGfDiagram {
                     vertex: vi,

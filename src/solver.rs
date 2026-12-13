@@ -2687,16 +2687,25 @@ mod tests {
         );
     }
 
-    /// Real-time single-particle G closure: at order >= 3 the OCA
-    /// vertex diagrams must still be included. Previously only
-    /// `order == 2` took the branch, so order 3 silently dropped the
-    /// OCA GF that order 2 had.
+    /// Real-time single-particle G at the order 3 of `Solver::Xca` on
+    /// the propagators of the order 2: the order 3 is built on the
+    /// closure of the orders 1 and 2 (the native NCA and OCA kernels,
+    /// which the two-time kernels of the XCA solver reproduce), and its
+    /// own part is a small increment on them. The assertion used to be
+    /// that the orders 2 and 3 give the same Green's function, from the
+    /// time when one real-time kernel served every order and reached
+    /// the order 2. Since the solvers are selected explicitly, the order
+    /// 3 of the XCA solver is the series truncated at that order and
+    /// carries the three-line diagrams as well: measured 2.052e-3 on the
+    /// order-2 part of 3.907e-2. The grid has to resolve the Matsubara
+    /// components for the chain evaluator, which asks for at least 65
+    /// imaginary-time points on this model.
     #[test]
-    #[ignore = "paused: real-time XCA of orders >= 3 is not available yet (the real-time kernels reach order 2); the DLR engine needs ntau >= beta w_max"]
-    fn realtime_gf_closure_same_for_order2_and_order3() {
+    #[ignore = "35 to 70 s in release (measured twice), 6.5 min in a debug build: the Green's functions of the orders 1, 2 and 3 at a real-time step on 128 imaginary-time points"]
+    fn realtime_gf_closure_of_order3_is_built_on_order2() {
         use kadanoffbaym::types::ContourGreen;
 
-        let (nt, ntau, beta, h, kt) = (6usize, 12usize, 5.0f64, 0.05f64, 3usize);
+        let (nt, ntau, beta, h, kt) = (6usize, 128usize, 5.0f64, 0.05f64, 3usize);
         let make = |order: usize| {
             ImpuritySolver::new(
                 nt,
@@ -2847,9 +2856,20 @@ mod tests {
         };
         let oca = max_ret_les(&g1[0], &g2[0]);
         assert!(oca > 1e-8, "order-2 OCA GF closure is inert: {oca:.3e}");
-        assert_eq!(
-            g2, g3,
-            "order >= 3 must take the same closure as order = 2 (all components)"
+        // the part of the order 3: there is one, and it is a small
+        // increment on the closure of the order 2, not a different one
+        let third = max_ret_les(&g2[0], &g3[0]);
+        eprintln!(
+            "order-2 part {oca:.3e}, order-3 part {third:.3e} (ratio {:.3e})",
+            third / oca
+        );
+        assert!(
+            third > 1.0e-5,
+            "the order-3 part of the Green's function is missing: {third:.3e}"
+        );
+        assert!(
+            third < oca / 10.0,
+            "the order 3 is not built on the closure of the order 2: its part {third:.3e} against the order-2 part {oca:.3e}"
         );
     }
 

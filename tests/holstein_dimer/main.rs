@@ -1595,18 +1595,18 @@ fn density_bath(hs: &HilbertSpace, nt: usize, ntau: usize, h: f64, g: f64) -> Bo
     bath
 }
 
-/// The two-band atom of the XCA order `order`, the phonon coupled to
-/// the total density through `g` (`None`: no phonon): the equilibrium
-/// solved to `1e-10`, the propagation up to the last step, with the
-/// Green's function vertices of the two spin-up modes.
-fn two_band_atom_run(
+/// The two-band atom of the solver family `solver` at the order
+/// `order`, the phonon coupled to the total density through `g` (`None`:
+/// no phonon): the equilibrium solved to `1e-10`, with the Green's
+/// function vertices of the two spin-up modes.
+fn two_band_atom_equilibrium(
+    solver: Solver,
     order: usize,
     g: Option<f64>,
     nt_rt: usize,
     ntau: usize,
     h_rt: f64,
 ) -> (ImpuritySolver, [GfVertex; 2]) {
-    let kt = 5usize;
     let hs = build(2, SectorClass::SpinResolved);
     let verts = [
         GfVertex {
@@ -1623,8 +1623,8 @@ fn two_band_atom_run(
         ntau,
         BETA,
         h_rt,
-        kt,
-        Solver::Xca,
+        5,
+        solver,
         order,
         hs.clone(),
         two_band_atom_ham(nt_rt + 2),
@@ -1643,6 +1643,21 @@ fn two_band_atom_run(
         }
         last = cur;
     }
+    (solver, verts)
+}
+
+/// [`two_band_atom_equilibrium`], then the propagation up to the last
+/// step.
+fn two_band_atom_run(
+    solver: Solver,
+    order: usize,
+    g: Option<f64>,
+    nt_rt: usize,
+    ntau: usize,
+    h_rt: f64,
+) -> (ImpuritySolver, [GfVertex; 2]) {
+    let kt = 5usize;
+    let (mut solver, verts) = two_band_atom_equilibrium(solver, order, g, nt_rt, ntau, h_rt);
     solver.set_t0();
     for tstp in 0..=(kt as i64) {
         solver.pp_step(tstp, &[]);
@@ -1707,8 +1722,8 @@ fn two_band_atom_realtime_xca2_density_phonon_vs_ed() {
     for g in [0.15f64, 0.30] {
         let started = std::time::Instant::now();
         let ev = ed(g);
-        let (s1, v1) = two_band_atom_run(1, Some(g), nt_rt, ntau, h_rt);
-        let (s2, v2) = two_band_atom_run(2, Some(g), nt_rt, ntau, h_rt);
+        let (s1, v1) = two_band_atom_run(Solver::Xca, 1, Some(g), nt_rt, ntau, h_rt);
+        let (s2, v2) = two_band_atom_run(Solver::Xca, 2, Some(g), nt_rt, ntau, h_rt);
         // the worst deviations: of the order 1, of the order 2 through
         // the two-time kernel and through the chain evaluator, and
         // between the two routes of the order 2
@@ -1756,6 +1771,225 @@ fn two_band_atom_realtime_xca2_density_phonon_vs_ed() {
             "order 2 {:.3e} does not beat order 1 {:.3e}",
             d[1],
             d[0]
+        );
+    }
+}
+
+/// The native OCA route (`Solver::Ppsc`) in equilibrium on a vertex
+/// with blocks in the even sectors: the two-band atom with the phonon
+/// on the total density, next to the exact equilibrium and to the XCA
+/// solver. Without a fermionic bath the whole order-2 correction of
+/// the Green's function is the vertex diagram with one bosonic line,
+/// and its loops close in the odd and the even sectors alike. Until
+/// 2026-12-13 the native Matsubara kernel carried the blueprint's
+/// constant factor `+1` for that line: right in the even sectors, one
+/// sign off in the odd ones, and the order 2 was worse than the order 1
+/// (against the exact equilibrium at `g = 0.15` and `0.30`: 6.196e-2
+/// and 1.223e-1, the order 1 at 2.803e-2 and 7.587e-2).
+///
+/// At a small coupling the order-1 deviation from the exact
+/// equilibrium grows as `g^2` and the order 2 takes it away. Measured
+/// (2026-12-13, release) at `g = 0.02`, divided by `g^2`: 1.756 at
+/// the order 1, 0.0055 at the order 2 and 0.0041 at the XCA order 2;
+/// the two routes of the order 2 differ by 0.0065, the discretization
+/// of the native kernel on the coarse Matsubara grid of this gate
+/// (at `ntau = 128` the order 2 stands at 0.0041; the heavy gate
+/// compares the two routes at the couplings below). The couplings
+/// 0.15 and 0.30, in equilibrium and in real time, are checked by the
+/// heavy gate `two_band_atom_realtime_native_oca_density_phonon_vs_ed`.
+/// About 1 s in a release build, 13 s in a debug one.
+#[test]
+fn two_band_atom_equilibrium_native_oca_density_phonon_vs_ed() {
+    use nqist::ed::EdReference;
+
+    let (nt_rt, ntau, h_rt) = (24usize, 64usize, 0.025);
+    let g = 0.02f64;
+    let hs = build(2, SectorClass::SpinResolved);
+    let ham = two_band_atom_ham(nt_rt + 2);
+    let ed = EdReference::build_with_phonon(
+        &ham,
+        &hs,
+        &[],
+        &[],
+        BETA,
+        Some(&two_band_density_phonon(&vec![g; nt_rt + 2])),
+    );
+    let solve = |solver: Solver, order: usize| {
+        let (s, v) = two_band_atom_equilibrium(solver, order, Some(g), nt_rt, ntau, h_rt);
+        s.get_spgf_mat(&v, &[])
+    };
+    let (g1, g2, gx) = (
+        solve(Solver::Ppsc, 1),
+        solve(Solver::Ppsc, 2),
+        solve(Solver::Xca, 2),
+    );
+    // the worst deviations over the two spin-up modes and all `tau`,
+    // divided by `g^2`: of the native orders 1 and 2 and of the XCA
+    // order 2 from the exact equilibrium, and between the two routes
+    // of the order 2
+    let mut e = [0.0f64; 4];
+    for o in 0..2 {
+        for m in 1..ntau {
+            let exact = ed.greens_tau(o, BETA * m as f64 / ntau as f64);
+            for (k, val) in [g1[o][m].re, g2[o][m].re, gx[o][m].re]
+                .into_iter()
+                .enumerate()
+            {
+                e[k] = e[k].max((val - exact).abs() / (g * g));
+            }
+            e[3] = e[3].max((g2[o][m].re - gx[o][m].re).abs() / (g * g));
+        }
+    }
+    println!(
+        "native route, equilibrium, phonon on the density g {g:.2}, ntau {ntau}: divided by g^2: |order 1 - ED| {:.4e}, |order 2 - ED| {:.4e}, |XCA order 2 - ED| {:.4e}, |order 2 - XCA order 2| {:.4e}",
+        e[0], e[1], e[2], e[3]
+    );
+    // the order 2 takes the order-`g^2` deviation away, in the odd and
+    // the even sectors alike
+    assert!(
+        e[1] < 0.02 * e[0],
+        "order 2 {:.3e} does not beat order 1 {:.3e}, divided by g^2",
+        e[1],
+        e[0]
+    );
+    // and agrees with the XCA order 2 far below that deviation
+    assert!(
+        e[3] < 0.01 * e[0],
+        "native minus XCA {:.3e}, divided by g^2",
+        e[3]
+    );
+}
+
+/// The native OCA route (`Solver::Ppsc`) on the same atom at the
+/// couplings 0.15 and 0.30, in equilibrium and in real time, next to
+/// the exact equilibrium, the exact evolution and the XCA solver. In
+/// equilibrium the order 2 stands at 3.775e-3 and 3.825e-2 from the
+/// exact equilibrium (the order 1 at 2.803e-2 and 7.587e-2) and at
+/// 1.5e-7 and 7.3e-7 from the XCA order 2. In real time the kernels
+/// carried the blueprint's factor `+1` for a bosonic line instead of
+/// `-sig_sd` until 2026-12-13: the order 2 was worse than the order 1,
+/// 1.457e-1 and 5.420e-1 from the exact evolution; measured since,
+/// 1.055e-2 and 1.267e-1, the values of the XCA order 2 on the same
+/// points (2026-12-13, release; 170 s). About 3 min in release; ignored by
+/// default, `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "about 3 min in release; registered in scripts/heavy_gates.list"]
+fn two_band_atom_realtime_native_oca_density_phonon_vs_ed() {
+    use nqist::ed::{EdEvolution, EdReference, hamiltonian_at_phonon};
+
+    let (h_rt, nt_rt, ntau) = (0.025, 24usize, 128usize);
+    let hs = build(2, SectorClass::SpinResolved);
+    let pts = [
+        (6usize, 0usize),
+        (nt_rt / 2, 0),
+        (nt_rt / 2, nt_rt / 4),
+        (nt_rt, 0),
+        (nt_rt, nt_rt / 2),
+        (nt_rt, nt_rt - 1),
+    ];
+    let ham = two_band_atom_ham(nt_rt + 2);
+    let phonon = |g: f64| two_band_density_phonon(&vec![g; nt_rt + 2]);
+    // the budgets of the order 2: in equilibrium, in real time
+    for (g, share, budgets) in [
+        (0.15f64, 0.2, [1.0e-2, 2.0e-2]),
+        (0.30, 0.8, [1.0e-1, 2.0e-1]),
+    ] {
+        let started = std::time::Instant::now();
+        // in equilibrium: the native orders 1 and 2 and the XCA order 2
+        // against the exact equilibrium
+        let ed = EdReference::build_with_phonon(&ham, &hs, &[], &[], BETA, Some(&phonon(g)));
+        let solve = |solver: Solver, order: usize| {
+            let (s, v) = two_band_atom_equilibrium(solver, order, Some(g), nt_rt, ntau, h_rt);
+            s.get_spgf_mat(&v, &[])
+        };
+        let (g1, g2, gx) = (
+            solve(Solver::Ppsc, 1),
+            solve(Solver::Ppsc, 2),
+            solve(Solver::Xca, 2),
+        );
+        let mut e = [0.0f64; 4];
+        for o in 0..2 {
+            for m in 1..ntau {
+                let exact = ed.greens_tau(o, BETA * m as f64 / ntau as f64);
+                for (k, val) in [g1[o][m].re, g2[o][m].re, gx[o][m].re]
+                    .into_iter()
+                    .enumerate()
+                {
+                    e[k] = e[k].max((val - exact).abs());
+                }
+                e[3] = e[3].max((g2[o][m].re - gx[o][m].re).abs());
+            }
+        }
+        println!(
+            "native route, equilibrium, phonon on the density g {g:.2}: |order 1 - ED| {:.3e}, |order 2 - ED| {:.3e}, |XCA order 2 - ED| {:.3e}, |order 2 - XCA order 2| {:.3e}",
+            e[0], e[1], e[2], e[3]
+        );
+        assert!(
+            e[1] < share * e[0],
+            "equilibrium: order 2 {:.3e} does not beat order 1 {:.3e}",
+            e[1],
+            e[0]
+        );
+        assert!(
+            e[1] < budgets[0],
+            "equilibrium: order 2 {:.3e} against the budget {:.1e}",
+            e[1],
+            budgets[0]
+        );
+        assert!(
+            e[3] < 1.0e-3 * e[2],
+            "equilibrium: native minus XCA {:.3e}",
+            e[3]
+        );
+        // in real time: the native orders 1 and 2 against the exact
+        // evolution
+        let h0 = hamiltonian_at_phonon(&ham, &hs, &[], &[], -1, &phonon(g));
+        let ev = EdEvolution::build_quench_with_layout(&h0, &h0, nt_rt, h_rt, BETA, &[0, 1], 4);
+        let (s1, v1) = two_band_atom_run(Solver::Ppsc, 1, Some(g), nt_rt, ntau, h_rt);
+        let (s2, v2) = two_band_atom_run(Solver::Ppsc, 2, Some(g), nt_rt, ntau, h_rt);
+        // the worst deviations of the orders 1 and 2 over the ret and
+        // the les component
+        let mut d = [0.0f64; 2];
+        for mode in 0..2 {
+            for (n, j) in pts {
+                let q1 = s1.get_spgf(&v1, n as i64, &[]);
+                let q2 = s2.get_spgf(&v2, n as i64, &[]);
+                for (p1, p2, exact) in [
+                    (
+                        q1[mode].ret.raw_block_at(n as i64, j as i64)[0],
+                        q2[mode].ret.raw_block_at(n as i64, j as i64)[0],
+                        ev.greens_ret(mode, n, j),
+                    ),
+                    (
+                        q1[mode].less.raw_block_at(j as i64, n as i64)[0],
+                        q2[mode].less.raw_block_at(j as i64, n as i64)[0],
+                        ev.greens_les(mode, j, n),
+                    ),
+                ] {
+                    d[0] = d[0].max((p1 - exact).abs());
+                    d[1] = d[1].max((p2 - exact).abs());
+                }
+            }
+        }
+        println!(
+            "native route, real time, phonon on the density g {g:.2}: |order 1 - ED| {:.3e}, |order 2 - ED| {:.3e} ({:.1} s)",
+            d[0],
+            d[1],
+            started.elapsed().as_secs_f64()
+        );
+        // the order 2 beats the order 1 against the exact evolution
+        assert!(
+            d[1] < 0.5 * d[0],
+            "real time: order 2 {:.3e} does not beat order 1 {:.3e}",
+            d[1],
+            d[0]
+        );
+        // and lands where the XCA order 2 does
+        assert!(
+            d[1] < budgets[1],
+            "real time: order 2 {:.3e} against the budget {:.1e}",
+            d[1],
+            budgets[1]
         );
     }
 }

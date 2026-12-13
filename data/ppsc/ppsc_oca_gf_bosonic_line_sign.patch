@@ -1,0 +1,105 @@
+# PPSC OCA single-particle Green's function: factor of a BOSONIC line in
+# the one-line vertex diagram
+#
+# Reported from nQIST (Rust port of ppsc + ppsc_programs), 2026-12-13.
+# Applies to the `ppsc/oca` sources of the port at
+# ../KadanoffBaym/.nessi/ppsc-port WITH ppsc_oca_gf_statistics_sign.patch
+# already applied (the port's current state).
+#
+# Status: NOT applied, NOT compiled. Prepared and checked in a copy under
+# /tmp (it applies cleanly with `patch -p1 --dry-run`). The rule itself is
+# verified in nQIST only: tests/holstein_dimer::
+# two_band_atom_equilibrium_native_oca_density_phonon_vs_ed (default
+# layer) and two_band_atom_realtime_native_oca_density_phonon_vs_ed
+# (heavy), the native OCA route against the exact equilibrium and the
+# exact evolution of a two-band atom with the phonon coupled to the total
+# density.
+#
+# The rule, for the one-line vertex diagram of the Green's function:
+#   fermionic line (unchanged):
+#     prefactor -1, gd_sig = line direction, real-time factor
+#     gd_sig * sig(gd)
+#   bosonic line:
+#     prefactor sig(sd)               (pristine: +1)
+#     gd_sig = sig(sd)                (unchanged)
+#     real-time factor -1             (pristine: gd_sig * sig(gd) = +1)
+#
+# Where it bites: a bosonic line whose loop closes in a sector where the
+# bosonic vertex is non-zero, in the even AND the odd sectors. That needs
+# a vertex with blocks in the even sectors and at least two orbitals; on
+# the single-band Hubbard-Holstein decks of this directory (coupling to
+# the double occupancy) the order-2 bosonic loop does not exist, so every
+# reference here is unaffected.
+#
+# Measured in nQIST before the fix (two-band atom, no fermionic bath,
+# phonon on the total density, g = 0.15 and 0.30): the order-2 Green's
+# function worse than the order-1 one, 6.196e-2 and 1.223e-1 from the
+# exact equilibrium (order 1: 2.803e-2 and 7.587e-2) and 1.457e-1 and
+# 5.420e-1 from the exact evolution (order 1: 8.044e-2 and 3.109e-1);
+# after it 3.775e-3 and 3.825e-2, 1.055e-2 and 1.267e-1.
+--- a/ppsc/oca/gf_diag.hpp
++++ b/ppsc/oca/gf_diag.hpp
+@@ -130,7 +130,7 @@
+   {}
+ 
+   gdiagram_configuration(const gdiagram_configuration<-1, -1, -1, -1> & d) :
+-    g(d.g), sig(d.sig), gd_sig(d.gd_sig), op1(d.op1), op2(d.op2), op3(d.op3), op4(d.op4),
++    g(d.g), sig(d.sig), gd_sig(d.gd_sig), rt_sig(d.rt_sig), op1(d.op1), op2(d.op2), op3(d.op3), op4(d.op4),
+     ga(d.ga), gb(d.gb), gc(d.gc), gd(d.gd), lam(d.lam),
+     vertex_idx(d.vertex_idx), prefactor(d.prefactor),
+     adim(ga.nflavour()), bdim(gb.nflavour()), cdim(gc.nflavour()), ddim(gd.nflavour())
+@@ -148,6 +148,11 @@
+   // -- line. It is NOT the particle-number parity of the last sector, which
+   // -- coincides with the direction for a single orbital only.
+   int gd_sig = 1;
++
++  // -- Statistics factor of the real-time kernels: gd_sig * sig(gd) for a
++  // -- fermionic hybridization line, -1 for a bosonic line (set in
++  // -- construct_gf_diagram).
++  int rt_sig = 1;
+   
+   op1_matrix_type op1;
+   op2_matrix_type op2;
+--- a/ppsc/oca/gf.cpp
++++ b/ppsc/oca/gf.cpp
+@@ -83,6 +83,13 @@
+   if(hyb.sig == fermion && hyb.dir == fwd) diagram_sig = -1;
+   if(hyb.sig == fermion && hyb.dir == bwd) diagram_sig = -1;
+   
++  // A bosonic line (a phonon coupled to a diagonal operator) carries the
++  // statistics sign of the last sector instead of +1: with the reflected
++  // segment G_d(beta - tau), read with -gd_sig, the Matsubara kernel then
++  // carries no statistics sign, whatever sector the loop closes in.
++  // Reported from nQIST 2026-12-13: two-band atom with the phonon on the
++  // total density, against the exact equilibrium.
++  if(hyb.sig == boson) diagram_sig = ppGfs[sd].sig();
+   value_type prefactor = diagram_sig;
+ 
+   // -- Statistics sign of the reflected G_d segment (see gf_diag.hpp): the
+@@ -99,6 +106,13 @@
+     ppGfs[sa], ppGfs[sb], ppGfs[sc], ppGfs[sd],
+     hyb.lam, vertex_idx, prefactor);
+   diagram.gd_sig = gd_sig;
++
++  // Statistics factor of the real-time kernels (gf_disp.cpp): the
++  // direction-to-sector-parity ratio of a fermionic line, -1 for a bosonic
++  // line, so that the real-time kernels see -sig(sd) per bosonic diagram,
++  // the factor of a forward fermionic line (the pristine +1 there is the
++  // same nQIST report as above).
++  diagram.rt_sig = (hyb.sig == fermion) ? (gd_sig * ppGfs[sd].sig()) : -1;
+   
+   return diagram;
+ }
+--- a/ppsc/oca/gf_disp.cpp
++++ b/ppsc/oca/gf_disp.cpp
+@@ -48,7 +48,9 @@
+   // -- integrals carry no explicit statistics sign, so the correction is the
+   // -- ratio of the new sign (gd_sig) to the previous one (the last-sector
+   // -- particle parity). No effect for a single orbital.
+-  if(tstp != -1) diagram.g *= value_type(diagram.gd_sig * diagram.gd.sig());
++  // Since 2026-12-13 (nQIST report) the factor is diagram.rt_sig: the
++  // product above for a fermionic line, -1 for a bosonic one.
++  if(tstp != -1) diagram.g *= value_type(diagram.rt_sig);
+ 
+   // -- Post-multiplication by diagram prefactor
+   diagram.g *= diagram.prefactor;

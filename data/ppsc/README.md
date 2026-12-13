@@ -34,6 +34,7 @@ program output that no code reads).
 | prb96_photodoping | photodoping reference trajectory | case.inp, case.toml, tseries.txt, run.log | `ppsc_ref::prb96_photodoping_matches_reference` (ignored) |
 | probe9_spgf.cpp/.txt | single-particle GF component probe | source + dump | `src/oca.rs` unit test |
 | ppsc_oca_gf_statistics_sign.patch | C++ library patch: statistics sign of the OCA one-line vertex diagram (multi-orbital models) | patch + report | applied to the C++ port; see "Build the C++ programs" |
+| ppsc_oca_gf_bosonic_line_sign.patch | C++ library patch: factor of a bosonic line in the OCA one-line vertex diagram (multi-orbital models with a phonon coupled to a diagonal operator) | patch + report | prepared 2026-12-13, NOT applied and NOT compiled; see "Bosonic line in the OCA vertex diagram" |
 
 Per-case details (C++ source file, sha256, exact run command, compared line
 kinds) are in each `<case>/README.txt`.
@@ -236,6 +237,26 @@ channel; for bosons both are the same physical line, so the PPSC coupling is
 each channel), so its `g` is `lambda`: the Holstein decks here use
 `g = sqrt(2) * 0.3 = 0.4242640687119285` to reproduce the PPSC runs with
 `g_ppsc = 0.3`.
+
+## Bosonic line in the OCA vertex diagram of the Green's function
+
+2026-12-13. nQIST found and fixed the factor of a bosonic line in the one-line
+vertex diagram of the Green's function, judged by the exact equilibrium and
+the exact evolution of a two-band atom with the phonon coupled to the total
+density (`tests/holstein_dimer::
+two_band_atom_{equilibrium,realtime}_native_oca_density_phonon_vs_ed`).
+By reading the code the C++ library carries the same rule (`ppsc/oca/gf.cpp`,
+`construct_gf_diagram`, and `gf_disp.cpp`): `prefactor = +1` for a bosonic
+line, and the real-time statistics factor `gd_sig * sig(gd) = +1`. The
+correct factors are `sig(sd)` and `-1`. Before the fix the order-2 Green's
+function of that atom is worse than the order-1 one: 6.196e-2 against the
+exact equilibrium at `g = 0.15` (order 1: 2.803e-2) and 1.457e-1 against
+the exact evolution (order 1: 8.044e-2); after it 3.775e-3 and 1.055e-2.
+`ppsc_oca_gf_bosonic_line_sign.patch` (this directory) carries the change.
+It is not applied and not compiled: the rule was verified in nQIST only.
+The references of this directory are unaffected either way. Their phonon
+couples to the double occupancy of one orbital, and with that vertex the
+order-2 bosonic loop of the Green's function does not exist.
 
 ## Size note
 
