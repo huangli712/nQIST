@@ -34,7 +34,7 @@ program output that no code reads).
 | prb96_photodoping | photodoping reference trajectory | case.inp, case.toml, tseries.txt, run.log | `ppsc_ref::prb96_photodoping_matches_reference` (ignored) |
 | probe9_spgf.cpp/.txt | single-particle GF component probe | source + dump | `src/oca.rs` unit test |
 | ppsc_oca_gf_statistics_sign.patch | C++ library patch: statistics sign of the OCA one-line vertex diagram (multi-orbital models) | patch + report | applied to the C++ port; see "Build the C++ programs" |
-| ppsc_oca_gf_bosonic_line_sign.patch | C++ library patch: factor of a bosonic line in the OCA one-line vertex diagram (multi-orbital models with a phonon coupled to a diagonal operator) | patch + report | prepared 2026-12-13, NOT applied and NOT compiled; see "Bosonic line in the OCA vertex diagram" |
+| ppsc_oca_gf_bosonic_line_sign.patch | C++ library patch: factor of a bosonic line in the OCA one-line vertex diagram (multi-orbital models with a phonon coupled to a diagonal operator) | patch + report | applied to the C++ port on 2026-12-13 (on the user's decision) and rebuilt, the references bit-identical; see "Bosonic line in the OCA vertex diagram" |
 
 Per-case details (C++ source file, sha256, exact run command, compared line
 kinds) are in each `<case>/README.txt`.
@@ -80,8 +80,8 @@ cmake --build "$port/build" -j
 Binaries land in `$port/build/ppsc_programs/<program>.ex` (one per source in
 `ppsc_programs/CMakeLists.txt`).
 
-The port's library carries one local change, applied on 2026-11-26 and
-followed by a full rebuild of `build/`:
+The port's library carries two local changes. The first, applied on
+2026-11-26 and followed by a full rebuild of `build/`:
 `ppsc_oca_gf_statistics_sign.patch` (this directory) fixes the statistics
 sign of the OCA one-line vertex diagram of the Green's function
 (`ppsc/oca/gf_diag.hpp`, `gf.cpp`, `gf_mat.hpp`, `gf_disp.cpp`), which the
@@ -95,6 +95,22 @@ pristine library is kept in `$port/ppsc-port-pristine.tar.gz`. Single-band
 outputs are bit-identical with and without the patch; the `two_band_oca`
 and `three_band_u35_oca` references were regenerated with the patched
 programs (they no longer match the pristine ones).
+
+The second, applied on 2026-12-13 on the user's decision and followed by a
+full rebuild of `build/` (0 errors, 0 warnings):
+`ppsc_oca_gf_bosonic_line_sign.patch` (this directory) gives a bosonic line
+of the OCA one-line vertex diagram of the Green's function the factors
+`sig(sd)` (Matsubara kernel) and `-1` (real-time kernels); the pristine
+values are `+1` and `+1`. Only `liboca.so` differs after the rebuild:
+`libppsc.so`, `libnca.so` and the eight programs come out byte-identical.
+Every OCA reference deck that a stock program runs (`holstein_u46_oca`,
+`holstein_u46_oca_fine`, `two_band_oca`, `two_band_bz_delta_oca`,
+`two_band_hop_quench_oca`, `three_band_u35_oca`,
+`three_band_bz_delta_oca`, `three_band_hop_quench_oca`) gives a `run.log`
+bit-identical to the one of the programs of 2026-11-26, so no reference
+changes; `quench_u35_oca` comes from a probe program and was not rerun.
+The tree before the patch is kept, git-ignored, in the nQIST repository as
+`target/reg-r5b/cpp_ab/ppsc_port_prepatch_20261213.tgz`.
 
 The binaries embed an absolute RPATH; if the checkout moves, set
 
@@ -245,18 +261,21 @@ vertex diagram of the Green's function, judged by the exact equilibrium and
 the exact evolution of a two-band atom with the phonon coupled to the total
 density (`tests/holstein_dimer::
 two_band_atom_{equilibrium,realtime}_native_oca_density_phonon_vs_ed`).
-By reading the code the C++ library carries the same rule (`ppsc/oca/gf.cpp`,
-`construct_gf_diagram`, and `gf_disp.cpp`): `prefactor = +1` for a bosonic
-line, and the real-time statistics factor `gd_sig * sig(gd) = +1`. The
-correct factors are `sig(sd)` and `-1`. Before the fix the order-2 Green's
-function of that atom is worse than the order-1 one: 6.196e-2 against the
-exact equilibrium at `g = 0.15` (order 1: 2.803e-2) and 1.457e-1 against
-the exact evolution (order 1: 8.044e-2); after it 3.775e-3 and 1.055e-2.
-`ppsc_oca_gf_bosonic_line_sign.patch` (this directory) carries the change.
-It is not applied and not compiled: the rule was verified in nQIST only.
-The references of this directory are unaffected either way. Their phonon
-couples to the double occupancy of one orbital, and with that vertex the
-order-2 bosonic loop of the Green's function does not exist.
+By reading the code the pristine C++ library carried the same rule
+(`ppsc/oca/gf.cpp`, `construct_gf_diagram`, and `gf_disp.cpp`):
+`prefactor = +1` for a bosonic line, and the real-time statistics factor
+`gd_sig * sig(gd) = +1`. The correct factors are `sig(sd)` and `-1`.
+Before the fix the order-2 Green's function of that atom is worse than
+the order-1 one: 6.196e-2 against the exact equilibrium at `g = 0.15`
+(order 1: 2.803e-2) and 1.457e-1 against the exact evolution (order 1:
+8.044e-2); after it 3.775e-3 and 1.055e-2.
+The change, `ppsc_oca_gf_bosonic_line_sign.patch` (this directory), was
+applied to the port on 2026-12-13 on the user's decision, and the port was
+rebuilt: see "Build the C++ programs". The rule itself is verified in nQIST
+only. No program of the port reaches the configuration: the Holstein
+programs are single-band, their phonon couples to the double occupancy of
+one orbital, and with that vertex the order-2 bosonic loop of the Green's
+function does not exist. The references are unchanged, bit for bit.
 
 ## Size note
 

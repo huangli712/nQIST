@@ -3310,6 +3310,8 @@ document (done before, `docs/XCA_DLR_INTEGRATION.md`). HEAD was
   `data/ppsc/ppsc_oca_gf_bosonic_line_sign.patch` carries the change (a
   new field `rt_sig` of the diagram); it applies cleanly in a dry run
   and was neither compiled nor applied. The C++ tree was not touched.
+  (Later the same day, on the user's decision, it was applied and
+  rebuilt: see "The C++ patch applied and rebuilt".)
 - The existing references are unaffected by construction: on the
   single-band Holstein decks the phonon couples to the double occupancy
   of one orbital, and the order-2 bosonic loop of the Green's function
@@ -3338,12 +3340,62 @@ binary that wrote the log, run four times more on each of them, reports
 the same worst deviations at different positions and never differs in
 substance (evidence in the git-ignored
 `target/reg-r5b/logs/r3reg/ties/`).
+### The C++ patch applied and rebuilt (2026-12-13)
+
+The user decided to apply
+`data/ppsc/ppsc_oca_gf_bosonic_line_sign.patch` to the port
+(`../KadanoffBaym/.nessi/ppsc-port`, git-ignored in KadanoffBaym) and to
+have it compiled. The nQIST side had been committed by the user before
+(HEAD `1f85d4a`, clean tree); nothing was committed in this step.
+
+- Before touching the port: the whole tree (38M with `build/`) was
+  archived to the git-ignored
+  `target/reg-r5b/cpp_ab/ppsc_port_prepatch_20261213.tgz` (sha256
+  `8bcfa1079ee0`), next to a sha256 manifest of the sources, the
+  libraries and the programs.
+- The eight OCA reference decks of `data/ppsc` that a stock program runs
+  were run with the programs of 2026-11-26, each in a scratch directory
+  of the nQIST repository (`OMP_NUM_THREADS = 4`): `holstein_u46_oca`
+  twice, to begin with (one sha256), then `holstein_u46_oca_fine`,
+  `two_band_oca`, `two_band_bz_delta_oca`, `two_band_hop_quench_oca`,
+  `three_band_u35_oca`, `three_band_bz_delta_oca` and
+  `three_band_hop_quench_oca` (1 to 132 s each). `quench_u35_oca` comes
+  from a probe program and was not rerun.
+- The patch applied cleanly (`patch -p1`, exit 0): exactly
+  `ppsc/oca/gf.cpp`, `gf_diag.hpp` and `gf_disp.cpp` changed,
+  byte-identical to the copy the patch was prepared in, and no `.orig`
+  or `.rej` was left. The patch as applied has the sha256 `f9547d0fb043`
+  (kept as `cpp_ab/patch_as_applied.patch`; the patch file of the
+  repository differs in its leading comment only).
+- The rebuild of the documented recipe (`cmake -S "$port" -B
+  "$port/build"`, `cmake --build "$port/build" -j 8`): 42 s, 0 errors, 0
+  warnings, everything recompiled. `liboca.so` is the only binary whose
+  bytes changed; `libppsc.so`, `libnca.so` and the eight programs come
+  out byte-identical to the builds of 2026-11-13 and 2026-11-26.
+- The same eight decks with the rebuilt programs: every `run.log` has
+  the sha256 of its pre-patch twin and compares equal byte for byte, and
+  every line of the tracked `golden.txt` of each deck occurs verbatim in
+  both logs (135, 139, 69, 71, 68, 167, 166 and 160 lines). No reference
+  of `data/ppsc` changes.
+- What this does not show: no program of the port reaches the fixed
+  configuration (the Holstein programs are single-band and couple the
+  phonon to the double occupancy), so the corrected factors are verified
+  in nQIST only. In C++ the patch is verified to compile and to change
+  nothing else.
+- The leading comment of the patch file and `data/ppsc/README.md`
+  ("Build the C++ programs", the table, the section on the bosonic line)
+  were updated. The diff part of the patch file is byte-identical to
+  what was applied; it applies in a dry run to a copy of the tree as it
+  was before the patch and reverses in a dry run on the port.
+
 
 ### Not verified
 
 - The C++ patch: not compiled, not run. Whether a C++ deck reaches the
   configuration (two or more orbitals with a phonon on a diagonal
   operator) was not looked for.
+  (2026-12-13, later: compiled and run; see "The C++ patch applied and
+  rebuilt" above. No program of the port reaches the configuration.)
 - A two-band model with a fermionic bath and a phonon on the native
   route: not tested (the gates are the two-band atom).
 - The real-time correlators with a boson bath: as in the session before.

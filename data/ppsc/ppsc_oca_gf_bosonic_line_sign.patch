@@ -6,8 +6,13 @@
 # ../KadanoffBaym/.nessi/ppsc-port WITH ppsc_oca_gf_statistics_sign.patch
 # already applied (the port's current state).
 #
-# Status: NOT applied, NOT compiled. Prepared and checked in a copy under
-# /tmp (it applies cleanly with `patch -p1 --dry-run`). The rule itself is
+# Status: APPLIED to the port on 2026-12-13, on the user's decision, and
+# the port was rebuilt (0 errors, 0 warnings; only liboca.so differs after
+# the rebuild). The eight OCA reference decks of data/ppsc that a stock
+# program runs give a run.log bit-identical to the one of the programs of
+# 2026-11-26, so no reference changes. No program of the port reaches the
+# configuration below (the Holstein programs are single-band), so the
+# rule itself is verified in nQIST only: tests/holstein_dimer::
 # verified in nQIST only: tests/holstein_dimer::
 # two_band_atom_equilibrium_native_oca_density_phonon_vs_ed (default
 # layer) and two_band_atom_realtime_native_oca_density_phonon_vs_ed
