@@ -1,0 +1,776 @@
+// The tests of the TCI core. Every expected value comes from the input
+// of the test (an analytic function, a brute-force sum or a product of
+// known factors), never from the code under test.
+
+use super::*;
+use kadanoffbaym::complex::Complex;
+
+/// A smooth complex function of the indices, of modulus below 1.
+fn smooth(indices: &[usize]) -> Complex {
+    let s: f64 = indices.iter().map(|&i| (i + 1) as f64).sum();
+    Complex::new(1.0 / s, 0.5 / (s + 0.3))
+}
+
+/// The product of one factor per index.
+fn separable(parts: &[fn(usize) -> Complex], indices: &[usize]) -> Complex {
+    parts
+        .iter()
+        .zip(indices)
+        .fold(Complex::one(), |acc, (f, &i)| acc.times(f(i)))
+}
+
+fn bump(i: usize) -> Complex {
+    Complex::new(1.0 / (1.0 + i as f64), 0.1 * i as f64 / (1.0 + i as f64))
+}
+
+fn wave(i: usize) -> Complex {
+    Complex::from_polar(1.0 / (2.0 + i as f64), 0.3 * i as f64)
+}
+
+fn decay(i: usize) -> Complex {
+    Complex::new((-0.2 * i as f64).exp(), 0.0)
+}
+
+/// The largest deviation of the tensor train from `f` on `count`
+/// random indices.
+fn held_out_error<T: Value>(tt: &TensorTrain<T>, f: &dyn Fn(&[usize]) -> T, count: usize) -> f64 {
+    let mut rng = Rng::new(0x5EED_0001);
+    let mut worst = 0.0f64;
+    for _ in 0..count {
+        let index: Vec<usize> = tt.dims().iter().map(|&d| rng.below(d)).collect();
+        let deviation = tt.evaluate(&index).minus(f(&index)).magnitude();
+        worst = worst.max(deviation);
+    }
+    worst
+}
+
+fn options(tolerance: f64) -> TciOptions {
+    TciOptions {
+        tolerance,
+        max_rank: 64,
+        max_sweeps: 20,
+        search: PivotSearch::Full,
+        rook_sweeps: 4,
+        seed: 7,
+    }
+}
+
+// ---------------------------------------------------------------- prrLU
+
+#[test]
+fn prr_lu_is_exact_on_a_matrix_of_known_rank() {
+    // Given: a 7 x 5 matrix of rank 3, the product of two random factors.
+    let mut rng = Rng::new(11);
+    let (m, n, r) = (7usize, 5usize, 3usize);
+    let left: Vec<Complex> = (0..m * r)
+        .map(|_| Complex::new(rng.unit() - 0.5, rng.unit() - 0.5))
+        .collect();
+    let right: Vec<Complex> = (0..r * n)
+        .map(|_| Complex::new(rng.unit() - 0.5, rng.unit() - 0.5))
+        .collect();
+    let mut a = vec![Complex::zero(); m * n];
+    for i in 0..m {
+        for j in 0..n {
+            for k in 0..r {
+                a[i * n + j] = a[i * n + j].plus(left[i * r + k].times(right[k * n + j]));
+            }
+        }
+    }
+    // When: it is decomposed far below its rank.
+    let lu = prr_lu(
+        &a,
+        Shape { rows: m, cols: n },
+        Limits {
+            tolerance: 1e-13,
+            max_rank: 10,
+        },
+    );
+    // Then: three pivots reproduce it to round-off.
+    assert_eq!(lu.rows.len(), 3);
+    assert_eq!(lu.cols.len(), 3);
+    assert!(lu.error < 1e-13, "error {}", lu.error);
+    let mut worst = 0.0f64;
+    for i in 0..m {
+        for j in 0..n {
+            let value = (0..3).fold(Complex::zero(), |acc, k| {
+                acc.plus(lu.l[i * 3 + k].times(lu.d[k]).times(lu.u[k * n + j]))
+            });
+            worst = worst.max(value.minus(a[i * n + j]).magnitude());
+        }
+    }
+    assert!(worst < 1e-13, "reconstruction error {worst:e}");
+}
+
+#[test]
+fn prr_lu_stops_at_the_tolerance() {
+    // Given: a diagonal matrix whose entries fall by a factor 1000.
+    let diag = [1.0, 1e-3, 1e-6, 1e-9];
+    let n = diag.len();
+    let mut a = vec![0.0f64; n * n];
+    for (k, &v) in diag.iter().enumerate() {
+        a[k * n + k] = v;
+    }
+    // When: decomposed with the tolerance 1e-5.
+    let lu = prr_lu(
+        &a,
+        Shape { rows: n, cols: n },
+        Limits {
+            tolerance: 1e-5,
+            max_rank: n,
+        },
+    );
+    // Then: the two entries above it are kept and the next one is the error.
+    assert_eq!(lu.rows.len(), 2);
+    assert!((lu.error - 1e-6).abs() < 1e-18, "error {}", lu.error);
+}
+
+#[test]
+fn prr_lu_honours_the_rank_limit() {
+    // Given: the identity 4 x 4, which has no small entries.
+    let n = 4;
+    let mut a = vec![0.0f64; n * n];
+    for k in 0..n {
+        a[k * n + k] = 1.0;
+    }
+    // When: at most two pivots are allowed.
+    let lu = prr_lu(
+        &a,
+        Shape { rows: n, cols: n },
+        Limits {
+            tolerance: 1e-12,
+            max_rank: 2,
+        },
+    );
+    // Then: the error is the largest entry left out.
+    assert_eq!(lu.rows.len(), 2);
+    assert_eq!(lu.error, 1.0);
+}
+
+#[test]
+fn a_zero_matrix_has_no_pivot() {
+    // Given: the zero matrix.
+    let a = vec![Complex::zero(); 6];
+    // When: decomposed.
+    let lu = prr_lu(
+        &a,
+        Shape { rows: 2, cols: 3 },
+        Limits {
+            tolerance: 0.0,
+            max_rank: 3,
+        },
+    );
+    // Then: nothing is kept.
+    assert!(lu.rows.is_empty() && lu.cols.is_empty() && lu.error == 0.0);
+}
+
+// ---------------------------------------------------------------- block rook
+
+#[test]
+fn block_rook_reaches_the_full_search_with_fewer_samples() {
+    // Given: a 1000 x 1000 matrix of rank 3, a sum of three separable
+    // terms, and the tolerance 1e-10.
+    let (m, n) = (1000usize, 1000usize);
+    let f = |i: usize, j: usize| {
+        let (x, y) = (i as f64, j as f64);
+        let mut v = Complex::zero();
+        for k in 0..3 {
+            let (alpha, beta) = ([0.002, 0.004, 0.007][k], [0.0, 0.01, 0.02][k]);
+            v = v.plus(
+                Complex::from_polar((-(x + y) * alpha).exp(), beta * (x - y))
+                    .scaled(1.0 / (k as f64 + 1.0)),
+            );
+        }
+        v
+    };
+    let mut full = vec![Complex::zero(); m * n];
+    for i in 0..m {
+        for j in 0..n {
+            full[i * n + j] = f(i, j);
+        }
+    }
+    let shape = Shape { rows: m, cols: n };
+    let limits = Limits {
+        tolerance: 1e-10,
+        max_rank: 64,
+    };
+    let reference = prr_lu(&full, shape, limits);
+    let mut samples = 0usize;
+    // When: the block rook search starts from the corner (0, 0).
+    let found = block_rook(
+        Slice {
+            shape,
+            limits,
+            sweeps: 8,
+        },
+        &mut |i, j| {
+            samples += 1;
+            f(i, j)
+        },
+        (&[0], &[0]),
+        &mut Rng::new(3),
+    );
+    // Then: the error estimate is below the tolerance, the true residual is
+    // at round-off like the full search's, the rank is the same, and a
+    // small fraction of the matrix was read.
+    let residual = cross_residual(&full, shape, &found.rows, &found.cols)
+        .unwrap_or_else(|| panic!("the rook pivots are singular"));
+    let reference_residual = cross_residual(&full, shape, &reference.rows, &reference.cols)
+        .unwrap_or_else(|| panic!("the full-search pivots are singular"));
+    println!(
+        "rook: rank {}, error estimate {:e}, residual {residual:e}, {samples} samples of {}; full: rank {}, residual {reference_residual:e}",
+        found.rows.len(),
+        found.error,
+        m * n,
+        reference.rows.len()
+    );
+    assert_eq!(reference.rows.len(), 3);
+    assert_eq!(found.rows.len(), 3);
+    assert!(found.error < 1e-10, "rook error estimate {}", found.error);
+    assert!(residual < 1e-12, "rook residual {residual:e}");
+    assert!(samples * 20 < m * n, "{samples} samples of {}", m * n);
+}
+
+// ---------------------------------------------------------------- the fit
+
+#[test]
+fn a_separable_tensor_has_rank_one_and_is_exact() {
+    // Given: a product of four factors of one index each.
+    let parts: &[fn(usize) -> Complex] = &[bump, wave, decay, bump];
+    let f = |index: &[usize]| separable(parts, index);
+    // When: interpolated on 8^4.
+    let mut fit = Fit::new(&f, &[8, 8, 8, 8]).unwrap_or_else(|e| panic!("{e}"));
+    let (termination, stats) = fit
+        .run(&[0, 0, 0, 0], &options(1e-12))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: every bond has rank one and the held-out error is at round-off.
+    assert_eq!(tt.ranks(), &[1, 1, 1, 1, 1]);
+    assert_eq!(termination, Termination::Converged);
+    assert_eq!(stats.max_rank, 1);
+    assert!(
+        held_out_error(&tt, &f, 200) < 1e-12,
+        "held-out {}",
+        held_out_error(&tt, &f, 200)
+    );
+}
+
+#[test]
+fn a_sum_of_separable_tensors_has_their_number_as_its_rank() {
+    // Given: the sum of three separable tensors.
+    let first: &[fn(usize) -> Complex] = &[bump, bump, decay];
+    let second: &[fn(usize) -> Complex] = &[wave, decay, bump];
+    let third: &[fn(usize) -> Complex] = &[decay, wave, wave];
+    let f = |index: &[usize]| {
+        separable(first, index)
+            .plus(separable(second, index))
+            .plus(separable(third, index))
+    };
+    // When: interpolated on 12^3.
+    let mut fit = Fit::new(&f, &[12, 12, 12]).unwrap_or_else(|e| panic!("{e}"));
+    let (termination, stats) = fit
+        .run(&[1, 1, 1], &options(1e-12))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: the rank is 3 and the held-out error is at round-off.
+    assert_eq!(tt.ranks(), &[1, 3, 3, 1]);
+    assert_eq!(termination, Termination::Converged);
+    assert_eq!(stats.max_rank, 3);
+    assert!(
+        held_out_error(&tt, &f, 200) < 1e-11,
+        "held-out {}",
+        held_out_error(&tt, &f, 200)
+    );
+}
+
+#[test]
+fn the_error_falls_with_the_tolerance() {
+    // Given: the smooth function on 16^5.
+    let dims = [16usize; 5];
+    let mut previous = f64::INFINITY;
+    for tolerance in [1e-3, 1e-6, 1e-9] {
+        // When: interpolated at each tolerance.
+        let mut fit = Fit::new(&smooth, &dims).unwrap_or_else(|e| panic!("{e}"));
+        let (termination, stats) = fit
+            .run(&[0, 0, 0, 0, 0], &options(tolerance))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+        // Then: it converges, the held-out error is of the order of the
+        // tolerance and smaller than at the looser tolerance.
+        let error = held_out_error(&tt, &smooth, 400);
+        assert_eq!(termination, Termination::Converged);
+        assert!(
+            error < 20.0 * tolerance,
+            "tolerance {tolerance:e}: held-out {error:e}"
+        );
+        assert!(
+            error < previous,
+            "tolerance {tolerance:e}: held-out {error:e} vs {previous:e}"
+        );
+        println!(
+            "tolerance {tolerance:e}: ranks {:?}, evaluations {}",
+            tt.ranks(),
+            stats.evaluations
+        );
+        previous = error;
+    }
+}
+
+#[test]
+fn the_block_rook_search_matches_the_full_search() {
+    // Given: the smooth function on 48^4 and the tolerance 1e-6.
+    let dims = [48usize; 4];
+    let mut full = options(1e-6);
+    full.search = PivotSearch::Full;
+    let mut rook = options(1e-6);
+    rook.search = PivotSearch::BlockRook;
+    // When: interpolated by both searches.
+    let mut a = Fit::new(&smooth, &dims).unwrap_or_else(|e| panic!("{e}"));
+    let (ta, sa) = a
+        .run(&[0, 0, 0, 0], &full)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tta = a.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    let mut b = Fit::new(&smooth, &dims).unwrap_or_else(|e| panic!("{e}"));
+    let (tb, sb) = b
+        .run(&[0, 0, 0, 0], &rook)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ttb = b.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: both converge, to held-out errors within a factor 20 of the
+    // tolerance, and the rook search evaluates fewer entries.
+    let (ea, eb) = (
+        held_out_error(&tta, &smooth, 300),
+        held_out_error(&ttb, &smooth, 300),
+    );
+    println!(
+        "full: ranks {:?}, held-out {ea:e}, {} evaluations; rook: ranks {:?}, held-out {eb:e}, {} evaluations",
+        tta.ranks(),
+        sa.evaluations,
+        ttb.ranks(),
+        sb.evaluations
+    );
+    assert_eq!((ta, tb), (Termination::Converged, Termination::Converged));
+    assert!(ea < 2e-5, "full held-out {ea:e}");
+    assert!(eb < 2e-5, "rook held-out {eb:e}");
+    assert!(
+        sb.evaluations < sa.evaluations,
+        "rook {} vs full {}",
+        sb.evaluations,
+        sa.evaluations
+    );
+}
+
+#[test]
+fn the_pivots_are_nested_after_the_run_whether_or_not_it_converged() {
+    // Given: one run stopped by the sweep limit before it converges, on
+    // 32^6, and one converged run on 12^4.
+    let cases: [(Vec<usize>, usize, Termination); 2] = [
+        (vec![32; 6], 1, Termination::MaxSweeps),
+        (vec![12; 4], 20, Termination::Converged),
+    ];
+    for (dims, max_sweeps, expected) in cases {
+        let mut opt = options(1e-8);
+        opt.max_sweeps = max_sweeps;
+        let mut fit = Fit::new(&smooth, &dims).unwrap_or_else(|e| panic!("{e}"));
+        let (termination, _) = fit
+            .run(&vec![0; dims.len()], &opt)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+        // Then: the run ended as expected, every pivot row extends one of
+        // the bond to its left, every pivot column one of the bond to its
+        // right, and the interpolation is exact on the one-dimensional
+        // slice of every site.
+        assert_eq!(termination, expected, "dimensions {dims:?}");
+        let nsites = dims.len();
+        for l in 2..nsites {
+            let left = &fit.left[l - 1];
+            assert!(
+                fit.left[l]
+                    .iter()
+                    .all(|i| left.iter().any(|p| p == &i[..l - 1])),
+                "{dims:?}: bond {l}, rows not nested"
+            );
+            let right = &fit.right[l + 1];
+            assert!(
+                fit.right[l]
+                    .iter()
+                    .all(|j| right.iter().any(|c| c == &j[1..])),
+                "{dims:?}: bond {l}, columns not nested"
+            );
+        }
+        let mut worst = 0.0f64;
+        for (site, &dim) in dims.iter().enumerate() {
+            let rows: Vec<Vec<usize>> = if site == 0 {
+                vec![Vec::new()]
+            } else {
+                fit.left[site].clone()
+            };
+            for row in &rows {
+                for sigma in 0..dim {
+                    for col in &fit.right[site + 1] {
+                        let mut index = row.clone();
+                        index.push(sigma);
+                        index.extend_from_slice(col);
+                        worst = worst.max(tt.evaluate(&index).minus(smooth(&index)).magnitude());
+                    }
+                }
+            }
+        }
+        assert!(worst < 1e-12, "{dims:?}: slice error {worst:e}");
+    }
+}
+
+#[test]
+fn global_pivots_capture_a_sparse_tensor() {
+    // Given: a tensor with two nonzero entries, 1/2 at (1,0,1,0) and at
+    // (0,1,0,1) on {0,1}^4.
+    let first = [1usize, 0, 1, 0];
+    let second = [0usize, 1, 0, 1];
+    let f = |index: &[usize]| match index {
+        [1, 0, 1, 0] | [0, 1, 0, 1] => Complex::new(0.5, 0.0),
+        _ => Complex::zero(),
+    };
+    // When: both entries are proposed as global pivots.
+    let mut fit = Fit::new(&f, &[2, 2, 2, 2]).unwrap_or_else(|e| panic!("{e}"));
+    fit.start(&first).unwrap_or_else(|e| panic!("{e}"));
+    fit.add_global_pivots(&[first.to_vec(), second.to_vec()])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (termination, _) = fit
+        .iterate(&options(1e-12))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: both entries are exact and every other entry is zero.
+    assert_eq!(termination, Termination::Converged);
+    for index in 0..16usize {
+        let index = [
+            (index >> 3) & 1,
+            (index >> 2) & 1,
+            (index >> 1) & 1,
+            index & 1,
+        ];
+        let deviation = tt.evaluate(&index).minus(f(&index)).magnitude();
+        assert!(deviation < 1e-12, "{index:?}: deviation {deviation:e}");
+    }
+}
+
+#[test]
+fn a_zero_initial_index_is_an_error() {
+    // Given: a function that vanishes at the origin.
+    let f = |index: &[usize]| Complex::new(index[0] as f64, 0.0);
+    // When: the fit starts there.
+    let outcome = Fit::new(&f, &[4, 4]).and_then(|mut fit| fit.run(&[0, 0], &options(1e-8)));
+    // Then: the error names the index.
+    assert_eq!(outcome.unwrap_err(), TciError::ZeroInitialIndex);
+}
+
+#[test]
+fn an_index_out_of_range_is_an_error() {
+    // Given: a function on 4 x 4.
+    let f = |_: &[usize]| Complex::one();
+    // When: an initial index lies outside.
+    let outcome = Fit::new(&f, &[4, 4]).and_then(|mut fit| fit.run(&[4, 0], &options(1e-8)));
+    // Then: it is rejected before any evaluation.
+    assert_eq!(outcome.unwrap_err(), TciError::BadIndex);
+}
+
+#[test]
+fn the_rank_limit_is_reported() {
+    // Given: the sum of three separable tensors, with one pivot allowed per bond.
+    let first: &[fn(usize) -> Complex] = &[bump, bump, decay];
+    let second: &[fn(usize) -> Complex] = &[wave, decay, bump];
+    let third: &[fn(usize) -> Complex] = &[decay, wave, wave];
+    let f = |index: &[usize]| {
+        separable(first, index)
+            .plus(separable(second, index))
+            .plus(separable(third, index))
+    };
+    let mut limited = options(1e-12);
+    limited.max_rank = 1;
+    // When: interpolated.
+    let mut fit = Fit::new(&f, &[8, 8, 8]).unwrap_or_else(|e| panic!("{e}"));
+    let (termination, stats) = fit
+        .run(&[1, 1, 1], &limited)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Then: the run stops at the rank limit.
+    assert_eq!(termination, Termination::RankLimit);
+    assert_eq!(stats.max_rank, 1);
+}
+
+#[test]
+fn a_single_site_needs_no_pivot() {
+    // Given: a function of one index.
+    let f = |index: &[usize]| bump(index[0]);
+    // When: interpolated.
+    let mut fit = Fit::new(&f, &[6]).unwrap_or_else(|e| panic!("{e}"));
+    let (termination, _) = fit
+        .run(&[2], &options(1e-12))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: the tensor train is the table of its values.
+    assert_eq!(termination, Termination::Converged);
+    assert_eq!(fit.evaluations(), 6);
+    assert_eq!(tt.ranks(), &[1, 1]);
+    for i in 0..6 {
+        assert_eq!(tt.evaluate(&[i]), bump(i));
+    }
+}
+
+// ---------------------------------------------------------------- the tensor train
+
+#[test]
+fn the_weighted_sum_matches_the_brute_force_sum() {
+    // Given: the tensor train of the smooth function on 10^4 and a
+    // weight per site.
+    let dims = [10usize; 4];
+    let mut fit = Fit::new(&smooth, &dims).unwrap_or_else(|e| panic!("{e}"));
+    fit.run(&[0, 0, 0, 0], &options(1e-10))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    let weights: Vec<Vec<Complex>> = (0..4)
+        .map(|k| {
+            (0..10)
+                .map(|i| Complex::new((i + k + 1) as f64 / 10.0, 0.0))
+                .collect()
+        })
+        .collect();
+    // When: summed with the weights.
+    let sum = tt.weighted_sum(&weights);
+    // Then: it equals the brute-force sum of the function.
+    let mut brute = Complex::zero();
+    for a in 0..10 {
+        for b in 0..10 {
+            for c in 0..10 {
+                for d in 0..10 {
+                    let index = [a, b, c, d];
+                    let w = weights
+                        .iter()
+                        .zip(index)
+                        .fold(Complex::one(), |acc, (w, i)| acc.times(w[i]));
+                    brute = brute.plus(w.times(smooth(&index)));
+                }
+            }
+        }
+    }
+    // The sum adds ten thousand entries that each carry an error of a few
+    // tolerances: a deviation of 1e-7 is 1e-9 of the sum.
+    assert!(sum.minus(brute).magnitude() < 1e-7, "sum {sum} vs {brute}");
+}
+
+#[test]
+fn a_real_function_is_interpolated_too() {
+    // Given: a real function on 16^3.
+    let f = |index: &[usize]| (1.0 + index.iter().sum::<usize>() as f64).recip();
+    // When: interpolated.
+    let mut fit = Fit::new(&f, &[16, 16, 16]).unwrap_or_else(|e| panic!("{e}"));
+    fit.run(&[0, 0, 0], &options(1e-10))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+    // Then: the held-out error is at the tolerance.
+    assert!(held_out_error(&tt, &f, 300) < 1e-9);
+}
+
+// ---------------------------------------------------------------- quantics
+
+#[test]
+fn the_quantics_grid_round_trips_indices_and_pads() {
+    // Given: two physical indices of 5 and 3 values on 3 and 2 bits.
+    let grid =
+        QuanticsGrid::new(&[5, 3], &[3, 2], Unfolding::Grouped).unwrap_or_else(|e| panic!("{e}"));
+    // When: every physical index is encoded and decoded.
+    // Then: it comes back, and the padded region decodes to none.
+    assert_eq!(grid.mode_dims(), &[2, 2, 2, 2, 2]);
+    for a in 0..5usize {
+        for b in 0..3usize {
+            assert_eq!(grid.decode(&grid.encode(&[a, b])), Some(vec![a, b]));
+        }
+    }
+    assert_eq!(
+        grid.decode(&[1, 1, 1, 0, 0]),
+        None,
+        "7 is beyond the extent 5"
+    );
+    assert_eq!(
+        grid.decode(&[0, 0, 0, 1, 1]),
+        None,
+        "3 is beyond the extent 3"
+    );
+}
+
+#[test]
+fn the_unfoldings_order_the_bits_as_named() {
+    // Given: three physical indices on two bits each.
+    // When: the modes are laid out.
+    // Then: grouped keeps a variable together, interleaved a scale, and
+    // fused has one mode per scale.
+    let grouped = QuanticsGrid::new(&[4, 4, 4], &[2, 2, 2], Unfolding::Grouped)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let interleaved = QuanticsGrid::new(&[4, 4, 4], &[2, 2, 2], Unfolding::Interleaved)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let fused = QuanticsGrid::new(&[4, 4, 4], &[2, 2, 2], Unfolding::Fused)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(grouped.mode_dims(), &[2; 6]);
+    assert_eq!(interleaved.mode_dims(), &[2; 6]);
+    assert_eq!(fused.mode_dims(), &[8, 8]);
+    // x = 2 is the bits 1,0: in the grouped layout the first variable's
+    // bits are the modes 0 and 1, in the interleaved layout 0 and 3.
+    assert_eq!(grouped.encode(&[2, 1, 3]), vec![1, 0, 0, 1, 1, 1]);
+    assert_eq!(interleaved.encode(&[2, 1, 3]), vec![1, 0, 1, 0, 1, 1]);
+    assert_eq!(fused.encode(&[2, 1, 3]), vec![0b101, 0b110]);
+}
+
+#[test]
+fn the_quantics_fit_reproduces_the_function_on_the_physical_grid() {
+    // Given: an exponential of two variables on 32 x 32.
+    let f =
+        |index: &[usize]| Complex::new((-0.1 * index[0] as f64 - 0.2 * index[1] as f64).exp(), 0.0);
+    for unfolding in [Unfolding::Grouped, Unfolding::Interleaved, Unfolding::Fused] {
+        // When: the quantics tensor of 5 bits per variable is fitted.
+        let grid =
+            QuanticsGrid::new(&[32, 32], &[5, 5], unfolding).unwrap_or_else(|e| panic!("{e}"));
+        let mut opt = options(1e-11);
+        opt.max_rank = 32;
+        let quantics = |modes: &[usize]| match grid.decode(modes) {
+            Some(physical) => f(&physical),
+            None => Complex::zero(),
+        };
+        let mut fit = Fit::new(&quantics, &grid.mode_dims()).unwrap_or_else(|e| panic!("{e}"));
+        let (termination, stats) = fit
+            .run(&grid.encode(&[0, 0]), &opt)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+        // Then: the tensor train is exact on the physical grid and of
+        // small rank, and reads zero in the padded region.
+        assert_eq!(termination, Termination::Converged, "{unfolding:?}");
+        assert!(tt.max_rank() <= 4, "{unfolding:?}: ranks {:?}", tt.ranks());
+        let mut worst = 0.0f64;
+        for a in 0..32usize {
+            for b in 0..32usize {
+                let deviation = tt
+                    .evaluate(&grid.encode(&[a, b]))
+                    .minus(f(&[a, b]))
+                    .magnitude();
+                worst = worst.max(deviation);
+            }
+        }
+        assert!(worst < 1e-10, "{unfolding:?}: worst {worst:e}");
+        println!(
+            "{unfolding:?}: ranks {:?}, {} evaluations",
+            tt.ranks(),
+            stats.evaluations
+        );
+    }
+}
+
+// ---------------------------------------------- block rook from one pivot
+
+#[test]
+fn block_rook_settles_from_a_single_pivot_within_the_default_rounds() {
+    // Given: a function of rank about 20 on 128^3, whose bond updates in
+    // the reset mode all start from a single pivot, and the default
+    // rounds of the block rook search.
+    let dims = [128usize, 128, 128];
+    let f = |index: &[usize]| {
+        let (sigma, [i, j, k]) = (16.0, [index[0], index[1], index[2]]);
+        let square = |a: usize, b: usize| (a as f64 - b as f64).powi(2);
+        (-((square(i, j) + square(j, k)) / (2.0 * sigma * sigma))).exp()
+    };
+    let options = TciOptions {
+        tolerance: 1e-8,
+        max_rank: 64,
+        search: PivotSearch::BlockRook,
+        seed: 7,
+        ..Default::default()
+    };
+    // When: the block rook search interpolates it, and so does the full
+    // search.
+    let mut fit = Fit::new(&f, &dims).unwrap();
+    let (termination, stats) = fit
+        .run(&[0, 0, 0], &options)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tt = fit.to_tensor_train().unwrap();
+    let mut full = Fit::new(&f, &dims).unwrap();
+    let (full_termination, full_stats) = full
+        .run(
+            &[0, 0, 0],
+            &TciOptions {
+                search: PivotSearch::Full,
+                ..options
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Then: it converges, to the tolerance on points it never read, and
+    // with fewer function calls than the full search.
+    let held_out = held_out_error(&tt, &f, 400);
+    println!(
+        "block rook: {:?}, rank {}, {} calls, held out {held_out:e}; full search: {:?}, rank {}, {} calls",
+        termination,
+        stats.max_rank,
+        stats.evaluations,
+        full_termination,
+        full_stats.max_rank,
+        full_stats.evaluations
+    );
+    assert_eq!(termination, Termination::Converged);
+    assert_eq!(full_termination, Termination::Converged);
+    assert!(held_out < 20.0 * options.tolerance, "held out {held_out:e}");
+    assert!(
+        stats.evaluations < full_stats.evaluations,
+        "{} calls against {} of the full search",
+        stats.evaluations,
+        full_stats.evaluations
+    );
+}
+
+#[test]
+fn a_block_rook_search_out_of_rounds_reports_an_unbounded_error() {
+    // Given: a 32 x 32 matrix of rank about 10 at the tolerance 1e-6, and
+    // a search that starts without pivots.
+    let (m, n) = (32usize, 32usize);
+    let mut f = |i: usize, j: usize| 1.0 / (i + j + 1) as f64;
+    let mut full = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            full[i * n + j] = f(i, j);
+        }
+    }
+    let shape = Shape { rows: m, cols: n };
+    let limits = Limits {
+        tolerance: 1e-6,
+        max_rank: 32,
+    };
+    // When: the search has three rounds, one too few to confirm its
+    // rank, then twelve.
+    let short = block_rook(
+        Slice {
+            shape,
+            limits,
+            sweeps: 3,
+        },
+        &mut f,
+        (&[], &[]),
+        &mut Rng::new(5),
+    );
+    let long = block_rook(
+        Slice {
+            shape,
+            limits,
+            sweeps: 12,
+        },
+        &mut f,
+        (&[], &[]),
+        &mut Rng::new(5),
+    );
+    // Then: the search out of rounds found pivots of the full rank with a
+    // small residual on its candidates, yet could not bound its error;
+    // the other settles with a residual at the tolerance.
+    println!(
+        "three rounds: rank {}, error {:e}; twelve rounds: rank {}, error {:e}",
+        short.rows.len(),
+        short.error,
+        long.rows.len(),
+        long.error
+    );
+    assert_eq!(short.rows.len(), long.rows.len());
+    assert_eq!(short.error, f64::INFINITY);
+    assert!(long.error <= limits.tolerance, "{:e}", long.error);
+    let residual = cross_residual(&full, shape, &long.rows, &long.cols).unwrap();
+    assert!(residual < 20.0 * limits.tolerance, "{residual:e}");
+}

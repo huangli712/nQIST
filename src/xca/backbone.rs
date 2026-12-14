@@ -14,7 +14,7 @@
 //! reference into vertex kernels `K^+/-` and a prefactor of inverse
 //! powers of `K^+/-_l(0)`.
 
-use super::topology::Topology;
+use crate::topology::Topology;
 
 /// One SOE-decomposed skeleton diagram.
 #[derive(Clone, Debug)]
@@ -231,7 +231,7 @@ impl Backbone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::xca::topology::connected_topologies;
+    use crate::topology::connected_topologies;
 
     #[test]
     fn flat_indices_decode_into_the_reference_rules() {

@@ -197,11 +197,11 @@ impl ImpuritySolver {
     /// adjoint mirror; a boson line is decomposed like a forward one.
     pub(crate) fn rt_two_time_lines<'a>(
         &self,
-        sk: &[xca::skeleton::Line<'a>],
+        sk: &[crate::skeleton::Line<'a>],
         n: usize,
     ) -> Vec<(&'a kadanoffbaym::types::ContourGreen, TwoTimeLine<'a>)> {
-        let flavor = |v: &xca::skeleton::Vertex| match v {
-            xca::skeleton::Vertex::Flavor(f) => Some(*f),
+        let flavor = |v: &crate::skeleton::Vertex| match v {
+            crate::skeleton::Vertex::Flavor(f) => Some(*f),
             _ => None,
         };
         let mut lines: Vec<(&kadanoffbaym::types::ContourGreen, TwoTimeLine)> = Vec::new();
@@ -352,7 +352,7 @@ impl ImpuritySolver {
             }
         }
         let n = tstp.max(self.kt as i64) as usize;
-        let sk = xca::skeleton::lines(pp_ints, self.boson.as_ref());
+        let sk = crate::skeleton::lines(pp_ints, self.boson.as_ref());
         let lines = self.rt_two_time_lines(&sk, n);
         let line_of = |delta: &kadanoffbaym::types::ContourGreen| {
             &lines
@@ -363,7 +363,7 @@ impl ImpuritySolver {
         };
         let pp_g = &self.pp_g;
         let h = self.h;
-        for d in &xca::skeleton::sigma1(&self.hs, &sk) {
+        for d in &crate::skeleton::sigma1(&self.hs, &sk) {
             xca::eval1::add_sigma_tstp_xca1_twotime_line(
                 tstp,
                 d,
@@ -376,7 +376,7 @@ impl ImpuritySolver {
             let integ = Integrator::new(self.kt as i64);
             let beta = self.beta;
             let kt = self.kt as i64;
-            for d in &xca::skeleton::sigma2(&self.hs, &sk) {
+            for d in &crate::skeleton::sigma2(&self.hs, &sk) {
                 xca::eval2::add_sigma_tstp_xca2_twotime_line(
                     tstp,
                     d,
@@ -398,7 +398,7 @@ impl ImpuritySolver {
             let mut cache = xca::arc::WeightCache::new(self.h, self.beta / self.ntau as f64);
             let mut sks = Vec::new();
             for m in 3..=self.order {
-                for d in &xca::skeleton::sigma_m(&self.hs, &sk, m) {
+                for d in &crate::skeleton::sigma_m(&self.hs, &sk, m) {
                     sks.push(xca::chain::SigmaSkeleton::from_sigma_m(d, &self.pp_g));
                 }
             }
@@ -443,10 +443,10 @@ impl ImpuritySolver {
     /// [`Self::chain_grid_report`]: the sectors of the propagators and
     /// the channels of the lines, read along the chain.
     pub(crate) fn sigma_chain_functions(&self, pp_ints: &[Hybridization]) -> ChainFunctions {
-        let sk = xca::skeleton::lines(pp_ints, self.boson.as_ref());
+        let sk = crate::skeleton::lines(pp_ints, self.boson.as_ref());
         let mut out: ChainFunctions = Default::default();
         for m in 3..=self.order {
-            for d in &xca::skeleton::sigma_m(&self.hs, &sk, m) {
+            for d in &crate::skeleton::sigma_m(&self.hs, &sk, m) {
                 out.0.extend(d.gs.iter().copied());
                 for (_, _, delta) in &d.lines {
                     out.1.insert((self.chain_channel(pp_ints, *delta), false));
@@ -855,7 +855,7 @@ impl ImpuritySolver {
 
     /// Real-time single-particle Green's functions per GF vertex of
     /// `Solver::Xca` at `tstp >= 0`: the bare chains and the vertex
-    /// corrections of `xca::skeleton::green2`, each read through a
+    /// corrections of `crate::skeleton::green2`, each read through a
     /// two-time separable line of its bath component on `0..=max(tstp, kt)`
     /// (fermion and boson lines alike), the lines kept across the
     /// steps ([`LineCache`]), shared with the self-energy of the step;
@@ -870,7 +870,7 @@ impl ImpuritySolver {
         tstp: i64,
         pp_ints: &[Hybridization],
     ) -> Vec<GreenTimeStep> {
-        let sk = xca::skeleton::lines(pp_ints, self.boson.as_ref());
+        let sk = crate::skeleton::lines(pp_ints, self.boson.as_ref());
         let n = tstp.max(self.kt as i64) as usize;
         let lines = self.rt_two_time_lines(&sk, n);
         let integ = Integrator::new(self.kt as i64);
@@ -894,7 +894,7 @@ impl ImpuritySolver {
             let mut cache = xca::arc::WeightCache::new(self.h, self.beta / self.ntau as f64);
             let mut loops = Vec::new();
             for k in 3..=self.order {
-                let skeletons = xca::skeleton::green_k(&self.hs, verts, &sk, k)
+                let skeletons = crate::skeleton::green_k(&self.hs, verts, &sk, k)
                     .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
                 for g in &skeletons {
                     loops.push(xca::chain::GreenLoop::from_green_k(g, &self.pp_g));
@@ -939,7 +939,7 @@ impl ImpuritySolver {
             .zip(ops_0)
             .map(|(op_tau, op_0)| xca::skeleton::correlator_vertex(&self.hs, op_0, op_tau))
             .collect::<Result<_, String>>()?;
-        let sk = xca::skeleton::lines(pp_ints, self.boson.as_ref());
+        let sk = crate::skeleton::lines(pp_ints, self.boson.as_ref());
         let mut out: Vec<GreenTimeStep> = (0..verts.len())
             .map(|_| GreenTimeStep::new(contour, tstp, Sign::Fermi, Complex::ZERO))
             .collect();

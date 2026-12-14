@@ -27,7 +27,7 @@ use super::boson::{BosonBath, vertex_block};
 use super::hyb::{COUPLING_TOL, Hybridization, flavour_classes};
 use super::imtime::ImTimeOps;
 use super::sectors::{BlockOp, FockSpace, OpBlock, Ppgf};
-use super::topology::{Topology, connected_topologies};
+use crate::topology::{Topology, connected_topologies};
 
 /// Marker of a missing block in a block path.
 const NONE: usize = usize::MAX;
@@ -331,8 +331,8 @@ impl<'a> Evaluator<'a> {
             .copied()
             .filter(|&(lo, hi)| fermionic[lo] && fermionic[hi])
             .collect();
-        let kept_parity = super::topology::pairing_sign(&kept);
-        (kept_parity * super::topology::pairing_sign(&bb.topology)) as f64
+        let kept_parity = crate::topology::pairing_sign(&kept);
+        (kept_parity * crate::topology::pairing_sign(&bb.topology)) as f64
     }
 
     /// Whether the operators of a correlator are fermionic, i.e. of odd

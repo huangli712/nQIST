@@ -403,9 +403,9 @@ fn realtime_sigma_order3_is_the_chain_evaluator() {
 
     // the order-3 part alone: the chain evaluator on the same
     // propagators, into fresh buffers
-    let lines = crate::xca::skeleton::lines(&pp_ints, None);
+    let lines = crate::skeleton::lines(&pp_ints, None);
     let sks: Vec<crate::xca::chain::SigmaSkeleton<'_>> =
-        crate::xca::skeleton::sigma_m(&s3.hs, &lines, 3)
+        crate::skeleton::sigma_m(&s3.hs, &lines, 3)
             .iter()
             .map(|d| crate::xca::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
             .collect();
@@ -635,9 +635,9 @@ fn realtime_green_order3_is_the_chain_evaluator() {
 
     // the order-3 part alone: the chain evaluator on the same
     // propagators, into fresh time steps
-    let lines = crate::xca::skeleton::lines(&pp_ints, None);
+    let lines = crate::skeleton::lines(&pp_ints, None);
     let loops: Vec<crate::xca::chain::GreenLoop<'_>> =
-        crate::xca::skeleton::green_k(&s3.hs, &verts, &lines, 3)
+        crate::skeleton::green_k(&s3.hs, &verts, &lines, 3)
             .expect("fermionic lines only")
             .iter()
             .map(|g| crate::xca::chain::GreenLoop::from_green_k(g, &s3.pp_g))

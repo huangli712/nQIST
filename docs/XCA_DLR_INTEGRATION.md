@@ -15,6 +15,15 @@
 > `scripts/xca_heavy_gates.sh`。指路引用已更新；标题、第 1 节和带日期的段落保留当时的名
 > 字（第 1 节的 `src/xca` 指 2026-12-02 删除的旧模块）。新增内容见第 9 节。
 
+> 2026-12-14 路径更新：弦图枚举提到了顶层，供 XCA 与新的 TCI 求解器共用：
+> `src/xca/topology.rs` → `src/topology.rs`（公开模块，`xca::topology::X` →
+> `topology::X`）；`src/xca/skeleton.rs` 的枚举部分 → `src/skeleton.rs`
+> （库内可见：`Vertex`、`Line`、`lines`、`sigma1`、`sigma2`、`sigma_m`、`green1`、
+> `green2`、`green_k`、`External`、`loops`，`xca::skeleton::X` → `skeleton::X`），
+> 它的测试 → `tests/units/skeleton/tests.rs`；`src/xca/skeleton.rs` 只留 XCA 专属的
+> 部分（`GreenK::chain`、`CorrelatorVertex`、`correlator_vertex`、`correlator_k`）。
+> 带日期的段落里的旧路径保留当时的名字。
+
 ## 1. 结论
 
 - `Solver::Xca` 的平衡态现在全部走 `xca_dlr`（1 阶是 NCA 等价、2 阶是 OCA 等价、3 阶

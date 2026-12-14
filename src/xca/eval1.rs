@@ -9,9 +9,9 @@
 //           combinations keep raw point reads (separation is
 //           irrelevant at a point).
 
-use super::skeleton::Sigma1;
 use super::twotime::{RtLine, TwoTimeLine};
 use super::{gtr, gtr_blk, les_blk, les_c, les_pp, tv_blk, tv_pp};
+use crate::skeleton::Sigma1;
 use kadanoffbaym::types::PseudoGreen;
 
 /// Order-1 self-energy through a two-time separable line built per

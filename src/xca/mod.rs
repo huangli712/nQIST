@@ -19,7 +19,8 @@
 //! * [`grid`] selects the DLR frequencies and imaginary-time nodes.
 //! * [`imtime`] is the imaginary-time basis: node values, coefficients,
 //!   evaluation and time-ordered convolution.
-//! * [`topology`] enumerates the connected chord diagrams and their signs.
+//! * the connected chord diagrams and their signs are enumerated by the
+//!   shared [`crate::topology`], the skeleton chains by [`crate::skeleton`].
 //! * [`sectors`] holds the Fock-space block structure, the block-sparse
 //!   operators (the fundamental ones and composed ones) and the atomic
 //!   propagator of a Hermitian `H_loc`.
@@ -51,8 +52,9 @@
 //!
 //! * `quad`      - the quadrature helpers (conv2b / Gregory / poly
 //!                 sub-interval / Matsubara lowside),
-//! * `skeleton`  - the channel lines and the order-1 / order-2
-//!                 self-energy and Green's function skeletons,
+//! * `skeleton`  - the XCA side of the skeletons: the arc chain of a
+//!                 Green's function loop and the two-time correlator pairs
+//!                 (the enumeration is the shared [`crate::skeleton`]),
 //! * `twotime`   - the two-time separable line of a channel,
 //! * `eval1`     - the order-1 (= NCA) self-energy kernel,
 //! * `eval2`     - the order-2 (= OCA) self-energy kernel, scalar blocks,
@@ -106,7 +108,6 @@ pub(crate) mod testdata;
 #[cfg(test)]
 #[path = "../../tests/units/xca/tests.rs"]
 mod tests;
-pub mod topology;
 
 pub use impurity::XcaSettings;
 pub(crate) mod twotime;

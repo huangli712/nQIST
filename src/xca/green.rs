@@ -10,7 +10,6 @@
 use super::quad::{
     gf_mat_core, gf_mat_core_blk, highside_op_blk, lowside_op_blk, poly_integral_blk,
 };
-use super::skeleton::{self, Green2};
 use super::twotime::{RtLine, TwoTimeLine};
 use super::{gtr, gtr_blk, les_blk, les_pp, tv_blk, tv_pp, vt_pp};
 use crate::hilbert::HilbertSpace;
@@ -20,6 +19,7 @@ use crate::quad::{
     gregory_blk, gregory_scalar, highside_op_scalar, lowside_op_scalar, pls_blk_into,
     poly_integral_scalar, psc_blk_into, ptv_blk_into, ptv_dir_blk,
 };
+use crate::skeleton::{self, Green2};
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
 use kadanoffbaym::types::{Contour, ContourGreen, GreenTimeStep, PseudoGreen, Sign};

@@ -34,7 +34,7 @@ use kadanoffbaym::complex::Complex;
 
 use super::backbone::Backbone;
 use super::sectors::{AtomicLimit, FockSpace};
-use super::topology::Topology;
+use crate::topology::Topology;
 
 /// A fermionic operator in the eigenbasis of `H_loc`: the column `j`
 /// lists the images `(i, <i| O |j>)`.
@@ -758,12 +758,12 @@ impl<'a> Analytic<'a> {
 
 mod tests {
     use super::*;
+    use crate::topology::connected_topologies;
     use crate::xca::evaluator::Evaluator;
     use crate::xca::hyb::{COUPLING_TOL, flavour_classes};
     use crate::xca::imtime::ImTimeOps;
     use crate::xca::sectors::atomic_ppgf;
     use crate::xca::testdata;
-    use crate::xca::topology::connected_topologies;
 
     struct Setup {
         fock: FockSpace,

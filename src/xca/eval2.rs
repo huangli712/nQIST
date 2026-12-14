@@ -12,10 +12,10 @@
 //           Scalar (1 x 1) blocks; multi-band sectors take the
 //           matrix path (`eval2m`).
 
-use super::skeleton::Sigma2;
 use super::twotime::TwoTimeLine;
 use super::{gtr, les_pp, tv_c, tv_pp, vt_pp};
 use crate::quad::{conv2b_scalar, gregory_scalar, lowside_scalar};
+use crate::skeleton::Sigma2;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;

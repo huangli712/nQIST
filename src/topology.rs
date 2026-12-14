@@ -1,5 +1,5 @@
 // Project : nQIST
-// File    : src/xca/topology.rs
+// File    : src/topology.rs
 // Purpose : connected chord diagrams of the skeleton hybridization expansion
 
 //! Connected chord diagrams ("topologies") of the order-`m` skeleton

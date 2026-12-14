@@ -611,8 +611,8 @@ fn twotime_m1_matches_nca_holstein() {
         &mut sig_ref,
     );
     crate::ppsc::nca::add_boson_sigma_tstp(n, &bath, &fx.pp_g, &mut sig_ref);
-    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
-    for d in &super::skeleton::sigma1(&fx.hs, &lines) {
+    let lines = crate::skeleton::lines(&pp_ints, Some(&bath));
+    for d in &crate::skeleton::sigma1(&fx.hs, &lines) {
         add_sigma_tstp_xca1_twotime(n, d, &fx.pp_g, 1e-12, 48, &mut sig_x);
     }
     let worst = worst_deviation(&sig_ref, &sig_x, n, NTAU as i64);
@@ -635,8 +635,8 @@ fn twotime_m2_matches_oca_holstein() {
     let integ = Integrator::new(KT);
     let channels = crate::ppsc::oca::channels_with_bath(&pp_ints, Some(&bath));
     let diagrams = crate::ppsc::oca::build_sigma_diagrams_oca_channels(&fx.hs, &channels);
-    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
-    let skel = super::skeleton::sigma2(&fx.hs, &lines);
+    let lines = crate::skeleton::lines(&pp_ints, Some(&bath));
+    let skel = crate::skeleton::sigma2(&fx.hs, &lines);
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -672,8 +672,8 @@ fn twotime_m1_matches_nca_holstein_twoband() {
         &mut sig_ref,
     );
     crate::ppsc::nca::add_boson_sigma_tstp(n, &bath, &fx.pp_g, &mut sig_ref);
-    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
-    for d in &super::skeleton::sigma1(&fx.hs, &lines) {
+    let lines = crate::skeleton::lines(&pp_ints, Some(&bath));
+    for d in &crate::skeleton::sigma1(&fx.hs, &lines) {
         add_sigma_tstp_xca1_twotime(n, d, &fx.pp_g, 1e-12, NT2, &mut sig_x);
     }
     let worst = worst_deviation(&sig_ref, &sig_x, n, fx.ntau as i64);
@@ -697,8 +697,8 @@ fn twotime_m2_matches_oca_holstein_twoband() {
     let integ = Integrator::new(KT2);
     let channels = crate::ppsc::oca::channels_with_bath(&pp_ints, Some(&bath));
     let diagrams = crate::ppsc::oca::build_sigma_diagrams_oca_channels(&fx.hs, &channels);
-    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
-    let skel = super::skeleton::sigma2(&fx.hs, &lines);
+    let lines = crate::skeleton::lines(&pp_ints, Some(&bath));
+    let skel = crate::skeleton::sigma2(&fx.hs, &lines);
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -804,8 +804,8 @@ fn green_m2_deviation(
     let integ = Integrator::new(kt);
     let channels = crate::ppsc::oca::channels_with_bath(pp_ints, bath);
     let diagrams = crate::ppsc::oca::build_gf_diagrams_oca_channels(hs, verts, &channels);
-    let lines = super::skeleton::lines(pp_ints, bath);
-    let skel = super::skeleton::green2(hs, verts, &lines);
+    let lines = crate::skeleton::lines(pp_ints, bath);
+    let skel = crate::skeleton::green2(hs, verts, &lines);
     assert_eq!(diagrams.len(), skel.len(), "skeleton count");
     let (mut want, mut got) = (empty_green_step(c, n), empty_green_step(c, n));
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -952,7 +952,7 @@ fn twotime_m1_matches_nca_realtime() {
     let pp_ints = fx.pp_ints();
     let n = 40i64;
     let diagrams = crate::ppsc::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
-    let skel = super::skeleton::sigma1(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma1(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     crate::ppsc::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
@@ -972,7 +972,7 @@ fn twotime_m1_matches_nca_on_a_non_translation_invariant_bath() {
     let d = modulated_bath(&fx.d1, fx.nt, NTAU, fx.h, BETA);
     let pp_ints = ints_on(&d, &fx.hs);
     let diagrams = crate::ppsc::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
-    let skel = super::skeleton::sigma1(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma1(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     crate::ppsc::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
@@ -1005,7 +1005,7 @@ fn twotime_m2_matches_oca_realtime() {
     let n = 40i64;
     let integ = Integrator::new(KT);
     let diagrams = crate::ppsc::oca::build_sigma_diagrams_oca(&fx.hs, &pp_ints);
-    let skel = super::skeleton::sigma2(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma2(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -1028,7 +1028,7 @@ fn twotime_m2_matches_oca_on_a_non_translation_invariant_bath() {
     let pp_ints = ints_on(&d, &fx.hs);
     let integ = Integrator::new(KT);
     let diagrams = crate::ppsc::oca::build_sigma_diagrams_oca(&fx.hs, &pp_ints);
-    let skel = super::skeleton::sigma2(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma2(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -1051,7 +1051,7 @@ fn twotime_m1_matches_nca_realtime_twoband() {
     let pp_ints = fx.pp_ints();
     let n = 20i64;
     let diagrams = crate::ppsc::nca::build_sigma_diagrams(&fx.hs, &pp_ints);
-    let skel = super::skeleton::sigma1(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma1(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     crate::ppsc::nca::accumulate_sigma_tstp(n, &diagrams, &fx.pp_g, &mut sig_ref);
@@ -1074,7 +1074,7 @@ fn twotime_m2_matches_oca_realtime_twoband() {
     let integ = Integrator::new(KT2);
     let channels = crate::ppsc::oca::channels_with_bath(&pp_ints, None);
     let diagrams = crate::ppsc::oca::build_sigma_diagrams_oca_channels(&fx.hs, &channels);
-    let skel = super::skeleton::sigma2(&fx.hs, &super::skeleton::lines(&pp_ints, None));
+    let skel = crate::skeleton::sigma2(&fx.hs, &crate::skeleton::lines(&pp_ints, None));
     let mut sig_ref = fx.sigma_buffers();
     let mut sig_x = fx.sigma_buffers();
     for (d, s) in diagrams.iter().zip(&skel) {
@@ -1711,8 +1711,8 @@ fn recursion_m2_reproduces_the_order2_families() {
         let integ = Integrator::new(KT);
         let ntau = ntau as i64;
         let dtau = BETA / ntau as f64;
-        let lines = super::skeleton::lines(&fx.pp_ints(), None);
-        let sks = super::skeleton::sigma2(&fx.hs, &lines);
+        let lines = crate::skeleton::lines(&fx.pp_ints(), None);
+        let sks = crate::skeleton::sigma2(&fx.hs, &lines);
         assert!(!sks.is_empty());
         for d in &sks {
             let r = RefSkeleton {
@@ -1886,8 +1886,8 @@ fn chain_m2_check(all: bool) {
         let integ = Integrator::new(KT);
         let ntau = ntau as i64;
         let dtau = BETA / ntau as f64;
-        let lines = super::skeleton::lines(&fx.pp_ints(), None);
-        let sks = super::skeleton::sigma2(&fx.hs, &lines);
+        let lines = crate::skeleton::lines(&fx.pp_ints(), None);
+        let sks = crate::skeleton::sigma2(&fx.hs, &lines);
         // the kernels are fitted once per resolution on the full blocks
         let full = super::arc::Arc::les(nt as i64, nt as i64, ntau);
         for d in sks.iter().take(if all { usize::MAX } else { 1 }) {
@@ -2329,7 +2329,7 @@ fn atom_deviation(order: usize, ntau: usize) -> Vec<f64> {
 /// the lines of the skeletons on both sides.
 fn atom_deviation_on(order: usize, ntau: usize, phonon: Option<(usize, PhononVertex)>) -> Vec<f64> {
     use super::recursion::{RefSkeleton, entry_cut};
-    use super::skeleton::{lines as skel_lines, sigma_m};
+    use crate::skeleton::{lines as skel_lines, sigma_m};
     let integ = Integrator::new(KT);
     let nint = 2 * order - 2;
     let atom = Atom::new(ntau);
@@ -2496,7 +2496,7 @@ enum Pick {
     Ends,
 }
 
-fn gate_skeletons(all: &[super::skeleton::SigmaM], pick: Pick) -> Vec<usize> {
+fn gate_skeletons(all: &[crate::skeleton::SigmaM], pick: Pick) -> Vec<usize> {
     let mut first = std::collections::BTreeMap::new();
     if let Pick::All = pick {
         return (0..all.len()).collect();
@@ -2527,7 +2527,7 @@ fn chain_sigma_m_dev(order: usize, grids: &[(usize, usize)], pick: Pick) -> Vec<
     use super::arc::WeightCache;
     use super::chain::{SigmaSkeleton, Tables, add_skeletons};
     use super::recursion::entry_cuts;
-    use super::skeleton::{lines as skel_lines, sigma_m};
+    use crate::skeleton::{lines as skel_lines, sigma_m};
     const EXACT: f64 = 1.0e-12;
     // the chain evaluator reports its progress every so many skeletons
     const CHUNK: usize = 16;
@@ -2870,7 +2870,7 @@ fn chain_matches_a_midpoint_rule() {
     use super::arc::{Arc, WeightCache};
     use super::chain::{Kernels, SigmaSkeleton, entry_cuts as chain_entry_cuts};
     use super::recursion::entry_cuts;
-    use super::skeleton::{lines as skel_lines, sigma_m};
+    use crate::skeleton::{lines as skel_lines, sigma_m};
     let (nt, ntau) = (16usize, 32usize);
     let h = 0.6 / nt as f64;
     let fx = setup_at_tau(h, nt, ntau);
@@ -2946,7 +2946,7 @@ fn chain_matches_a_midpoint_rule() {
 #[test]
 fn imaginary_kernels_flag_an_under_resolved_grid() {
     use super::chain::{SigmaSkeleton, Tables};
-    use super::skeleton::{lines as skel_lines, sigma_m};
+    use crate::skeleton::{lines as skel_lines, sigma_m};
     let mut coarse = Vec::new();
     for &(nt, ntau) in &[(24usize, 16usize), (24, 128)] {
         let h = 0.6 / nt as f64;
@@ -3018,7 +3018,7 @@ fn same_block(a: &kadanoffbaym::linalg::DenseMat, b: &kadanoffbaym::linalg::Dens
 
 /// Whether the skeleton of `green_k` at the order 2 is the chain of
 /// the `green2` skeleton `d`: the same sectors, line and operators.
-fn same_green_chain(r: &super::skeleton::GreenK, d: &super::skeleton::Green2) -> bool {
+fn same_green_chain(r: &crate::skeleton::GreenK, d: &crate::skeleton::Green2) -> bool {
     r.vertex == d.vertex
         && r.gs == [d.sa, d.sb, d.sc, d.sd]
         && r.lines.len() == 1
@@ -3040,11 +3040,11 @@ fn green_k_reproduces_green1_and_green2() {
     let fx = setup_at_tau(0.1, 6, 16);
     let verts = verts_up(&fx.hs, 1);
     let pp_ints = fx.pp_ints();
-    let lines = super::skeleton::lines(&pp_ints, None);
-    let one = super::skeleton::green1(&fx.hs, &verts);
-    let two = super::skeleton::green2(&fx.hs, &verts, &lines);
-    let k1 = super::skeleton::green_k(&fx.hs, &verts, &[], 1).unwrap();
-    let k2 = super::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
+    let lines = crate::skeleton::lines(&pp_ints, None);
+    let one = crate::skeleton::green1(&fx.hs, &verts);
+    let two = crate::skeleton::green2(&fx.hs, &verts, &lines);
+    let k1 = crate::skeleton::green_k(&fx.hs, &verts, &[], 1).unwrap();
+    let k2 = crate::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
     assert!(one.len() > 0 && two.len() > 0);
     assert_eq!((k1.len(), k2.len()), (one.len(), two.len()));
     for d in &one {
@@ -3100,9 +3100,9 @@ fn green_k_reproduces_green2_with_a_bosonic_line() {
             )
         })
         .collect();
-    let lines = super::skeleton::lines(&pp_ints, Some(&bath));
-    let two = super::skeleton::green2(&fx.hs, &verts, &lines);
-    let k2 = super::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
+    let lines = crate::skeleton::lines(&pp_ints, Some(&bath));
+    let two = crate::skeleton::green2(&fx.hs, &verts, &lines);
+    let k2 = crate::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
     assert_eq!(two.len(), k2.len(), "the same skeletons");
     let mut bosonic = 0usize;
     let mut even = 0usize;
@@ -3146,14 +3146,14 @@ fn loop_green_step(
 ) -> Vec<kadanoffbaym::types::GreenTimeStep> {
     let verts = verts_up(&fx.hs, 1);
     let pp_ints = fx.pp_ints();
-    let lines = super::skeleton::lines(&pp_ints, None);
+    let lines = crate::skeleton::lines(&pp_ints, None);
     let (h, dtau) = (fx.h, BETA / ntau as f64);
     let integ = Integrator::new(KT);
     let mut out: Vec<_> = (0..verts.len())
         .map(|_| empty_green_step(&fx.contour, n))
         .collect();
     for order in 1..=k {
-        for sk in &super::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap() {
+        for sk in &crate::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap() {
             let r = sk.chain(&fx.pp_g);
             let step = &mut out[sk.vertex];
             let entry = |which: &str, j: i64| {
@@ -3180,9 +3180,9 @@ fn kernel_green_step(fx: &Fixture, k: usize, n: i64) -> Vec<kadanoffbaym::types:
     let mut out = super::green::bare_green_tstp(&fx.contour, n, &fx.hs, &fx.pp_g, &verts);
     if k >= 2 {
         let pp_ints = fx.pp_ints();
-        let lines = super::skeleton::lines(&pp_ints, None);
+        let lines = crate::skeleton::lines(&pp_ints, None);
         let integ = Integrator::new(KT);
-        for d in &super::skeleton::green2(&fx.hs, &verts, &lines) {
+        for d in &crate::skeleton::green2(&fx.hs, &verts, &lines) {
             let line = PointLine {
                 g: d.lam,
                 width: (n.max(KT) + 1) as usize,
@@ -3281,9 +3281,9 @@ fn fitted_matsubara_cut_constants(
 ) -> Vec<(Vec<usize>, Vec<Complex>)> {
     let verts = verts_up(&fx.hs, 1);
     let pp_ints = fx.pp_ints();
-    let lines = super::skeleton::lines(&pp_ints, None);
-    let two = super::skeleton::green2(&fx.hs, &verts, &lines);
-    let k2 = super::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
+    let lines = crate::skeleton::lines(&pp_ints, None);
+    let two = crate::skeleton::green2(&fx.hs, &verts, &lines);
+    let k2 = crate::skeleton::green_k(&fx.hs, &verts, &lines, 2).unwrap();
     let (h, dtau) = (fx.h, BETA / ntau as f64);
     let integ = Integrator::new(KT);
     let cuts: [[usize; 4]; 4] = [[1, 0, 0, 1], [0, 1, 0, 1], [1, 0, 1, 0], [0, 1, 1, 0]];
@@ -3438,7 +3438,7 @@ fn atom_green_pair_on(
     phonon: Option<(usize, PhononVertex)>,
 ) -> (Vec<Complex>, Vec<Complex>) {
     use super::recursion::green_entry;
-    use super::skeleton::{green_k, lines as skel_lines};
+    use crate::skeleton::{green_k, lines as skel_lines};
     let integ = Integrator::new(KT);
     let atom = Atom::new(ntau);
     let pp_ints = atom.pp_ints();
@@ -3692,7 +3692,7 @@ fn two_pole_deviation(order: usize, nt: usize, ntau: usize) -> [f64; 3] {
     use super::arc::{Arc, WeightCache};
     use super::chain::{Kernels, SigmaSkeleton, entry_cuts as chain_entry};
     use super::recursion::entry_cuts as ref_entry;
-    use super::skeleton::{lines as skel_lines, sigma_m};
+    use crate::skeleton::{lines as skel_lines, sigma_m};
     let h = 0.6 / nt as f64;
     let dtau = BETA / ntau as f64;
     let fx = setup_two_pole(h, nt, ntau);
@@ -3788,7 +3788,7 @@ fn chain_loop_deviation_on(
     two_pole: bool,
     phonon: Option<PhononVertex>,
 ) -> [f64; 3] {
-    use super::skeleton::{green_k, lines as skel_lines};
+    use crate::skeleton::{green_k, lines as skel_lines};
     let h = 0.6 / nt as f64;
     let fx = if two_pole {
         setup_two_pole(h, nt, ntau)
@@ -3816,7 +3816,7 @@ fn chain_loop_deviation_on(
 /// from both ends of the arc.
 fn chain_skeletons_deviation(
     fx: &Fixture,
-    loops: &[super::skeleton::GreenK],
+    loops: &[crate::skeleton::GreenK],
     order: usize,
     nt: usize,
     ntau: usize,
@@ -4355,9 +4355,9 @@ fn chain_sigma_order2_matches_the_kernels_on_every_entry() {
                     sol.update_sigma(tstp, ints);
                 }
             }
-            let lines = super::skeleton::lines(ints, None);
+            let lines = crate::skeleton::lines(ints, None);
             let sks: Vec<super::chain::SigmaSkeleton<'_>> =
-                super::skeleton::sigma_m(&s2.hs, &lines, 2)
+                crate::skeleton::sigma_m(&s2.hs, &lines, 2)
                     .iter()
                     .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s2.pp_g))
                     .collect();
@@ -4608,10 +4608,10 @@ fn chain_green_order2_matches_the_kernels_on_every_entry() {
     let integ = Integrator::new(KT);
     let n = nt as i64;
     let verts = verts_up(&fx.hs, 1);
-    let lines = super::skeleton::lines(&fx.pp_ints(), None);
+    let lines = crate::skeleton::lines(&fx.pp_ints(), None);
     let want = kernel_green_step(&fx, 2, n);
     let skeletons: Vec<_> = (1..=2)
-        .flat_map(|order| super::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap())
+        .flat_map(|order| crate::skeleton::green_k(&fx.hs, &verts, &lines, order).unwrap())
         .collect();
     let loops: Vec<super::chain::GreenLoop> = skeletons
         .iter()
@@ -4687,9 +4687,9 @@ fn check_sigma_order2_at_every_step(
             for sol in [&mut *s1, &mut *s2] {
                 sol.update_sigma(tstp, ints);
             }
-            let lines = super::skeleton::lines(ints, None);
+            let lines = crate::skeleton::lines(ints, None);
             let sks: Vec<super::chain::SigmaSkeleton<'_>> =
-                super::skeleton::sigma_m(&s2.hs, &lines, 2)
+                crate::skeleton::sigma_m(&s2.hs, &lines, 2)
                     .iter()
                     .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s2.pp_g))
                     .collect();
@@ -4869,9 +4869,9 @@ fn check_green_order2_at_every_step(
     on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [s1, s2, ..] = sols;
         let verts = verts_up(&s2.hs, if twoband { 2 } else { 1 });
-        let lines = super::skeleton::lines(ints, None);
+        let lines = crate::skeleton::lines(ints, None);
         let skeletons: Vec<_> = (1..=2)
-            .flat_map(|order| super::skeleton::green_k(&s2.hs, &verts, &lines, order).unwrap())
+            .flat_map(|order| crate::skeleton::green_k(&s2.hs, &verts, &lines, order).unwrap())
             .collect();
         let loops: Vec<super::chain::GreenLoop> = skeletons
             .iter()
@@ -5354,8 +5354,8 @@ fn twoband_matsubara_deviation_on(
                 }
             }
             // the chain evaluator on the left-mixing row of the step 0
-            let lines = super::skeleton::lines(ints, None);
-            let sks: Vec<SigmaSkeleton<'_>> = super::skeleton::sigma_m(hs, &lines, order)
+            let lines = crate::skeleton::lines(ints, None);
+            let sks: Vec<SigmaSkeleton<'_>> = crate::skeleton::sigma_m(hs, &lines, order)
                 .iter()
                 .map(|d| SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
                 .collect();
@@ -5510,13 +5510,13 @@ fn check_columns_of_entries(
         let [_, _, s3, ..] = sols;
         let integ = Integrator::new(kt as i64);
         let mut cache = super::arc::WeightCache::new(h, beta / ntau as f64);
-        let lines = super::skeleton::lines(ints, None);
+        let lines = crate::skeleton::lines(ints, None);
         let name = if twoband { "two-band" } else { "single-band" };
         // the entries compared block by block, and the left-mixing
         // entries before the columns
         let (mut compared, mut left_out) = (0usize, 0usize);
         for order in 1..=3usize {
-            let diagrams = super::skeleton::sigma_m(&s3.hs, &lines, order);
+            let diagrams = crate::skeleton::sigma_m(&s3.hs, &lines, order);
             for (i, d) in diagrams
                 .iter()
                 .enumerate()
@@ -5653,9 +5653,9 @@ fn twoband_realtime_sigma_order3_is_the_chain_evaluator() {
 
             // the order-3 part alone: the chain evaluator on the same
             // propagators, into fresh buffers
-            let lines = super::skeleton::lines(ints, None);
+            let lines = crate::skeleton::lines(ints, None);
             let sks: Vec<super::chain::SigmaSkeleton<'_>> =
-                super::skeleton::sigma_m(&s3.hs, &lines, 3)
+                crate::skeleton::sigma_m(&s3.hs, &lines, 3)
                     .iter()
                     .map(|d| super::chain::SigmaSkeleton::from_sigma_m(d, &s3.pp_g))
                     .collect();
@@ -5798,9 +5798,9 @@ fn twoband_realtime_green_order3_is_the_chain_evaluator() {
 
             // the order-3 part alone: the chain evaluator on the same
             // propagators, into fresh time steps
-            let lines = super::skeleton::lines(ints, None);
+            let lines = crate::skeleton::lines(ints, None);
             let loops: Vec<super::chain::GreenLoop> =
-                super::skeleton::green_k(&s3.hs, &verts, &lines, 3)
+                crate::skeleton::green_k(&s3.hs, &verts, &lines, 3)
                     .expect("fermionic lines only")
                     .iter()
                     .map(|g| super::chain::GreenLoop::from_green_k(g, &s3.pp_g))
@@ -5914,10 +5914,10 @@ fn check_threads_leave_the_self_energy_unchanged(
     on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [_, _, s3, ..] = sols;
         let integ = Integrator::new(kt as i64);
-        let lines = super::skeleton::lines(ints, None);
+        let lines = crate::skeleton::lines(ints, None);
         let mut sks = Vec::new();
         for order in 1..=3usize {
-            for (_, d) in super::skeleton::sigma_m(&s3.hs, &lines, order)
+            for (_, d) in crate::skeleton::sigma_m(&s3.hs, &lines, order)
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| i % strides[order - 1] == 0)
@@ -6036,9 +6036,9 @@ fn check_threads_leave_the_loops_unchanged(
     on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [_, _, s3, ..] = sols;
         let verts = verts_up(&s3.hs, if twoband { 2 } else { 1 });
-        let lines = super::skeleton::lines(ints, None);
+        let lines = crate::skeleton::lines(ints, None);
         let skeletons: Vec<_> = (1..=3)
-            .flat_map(|order| super::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
+            .flat_map(|order| crate::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
             .collect();
         let mut loops = Vec::new();
         // the skeletons counted per order for the strides
@@ -6183,9 +6183,9 @@ fn check_loop_columns_are_the_entries(
     on_stationary_state(twoband, grid, |sols, ints, (nt, ntau, kt, beta, h)| {
         let [_, _, s3, ..] = sols;
         let verts = verts_up(&s3.hs, if twoband { 2 } else { 1 });
-        let lines = super::skeleton::lines(ints, None);
+        let lines = crate::skeleton::lines(ints, None);
         let skeletons: Vec<_> = (1..=3)
-            .flat_map(|order| super::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
+            .flat_map(|order| crate::skeleton::green_k(&s3.hs, &verts, &lines, order).unwrap())
             .collect();
         let mut loops = Vec::new();
         // the skeletons counted per order for the strides
@@ -6394,7 +6394,8 @@ fn atom_correlator_pair_on(
     op_tau: &crate::xca::bridge::Operator,
 ) -> (Vec<Complex>, Vec<Complex>, usize) {
     use super::recursion::green_entry;
-    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    use super::skeleton::{correlator_k, correlator_vertex};
+    use crate::skeleton::lines as skel_lines;
     let integ = Integrator::new(KT);
     let atom = Atom::new(ntau);
     let pp_ints = atom.pp_ints();
@@ -6662,7 +6663,8 @@ fn chain_correlator_deviation_on(
     op_0: &crate::xca::bridge::Operator,
     op_tau: &crate::xca::bridge::Operator,
 ) -> [f64; 3] {
-    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    use super::skeleton::{correlator_k, correlator_vertex};
+    use crate::skeleton::lines as skel_lines;
     let h = 0.6 / nt as f64;
     let fx = setup_at_tau(h, nt, ntau);
     let bath = phonon.map(|vertex| phonon_bath_on(fx.nt, ntau, BETA, h, &fx.hs, vertex));
@@ -6774,7 +6776,8 @@ fn chain_correlator_steps_accumulate_per_pair() {
     use super::arc::WeightCache;
     use super::chain::{GreenLoop, add_green_tstp_chain_on};
     use super::recursion::green_entry;
-    use super::skeleton::{correlator_k, correlator_vertex, lines as skel_lines};
+    use super::skeleton::{correlator_k, correlator_vertex};
+    use crate::skeleton::lines as skel_lines;
     let (nt, ntau) = (12usize, 32usize);
     let (h, dtau) = (0.6 / nt as f64, BETA / ntau as f64);
     let fx = setup_at_tau(h, nt, ntau);

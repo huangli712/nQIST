@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::hilbert::{SectorClass, build};
+use crate::xca::skeleton::{correlator_k, correlator_vertex};
 use kadanoffbaym::types::{Contour, Sign};
 
 fn bath(ntau: i64, beta: f64) -> (ContourGreen, ContourGreen) {

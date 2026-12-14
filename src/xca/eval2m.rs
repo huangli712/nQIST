@@ -19,10 +19,10 @@ use super::eval2::{
     FAM_VT3, LineRead,
 };
 use super::quad::lowside_blk;
-use super::skeleton::Sigma2;
 use super::tv_c;
 use crate::linalg::sandwich;
 use crate::quad::{conv2b_blk, gregory_blk, pls_blk_into, psc_blk_into, ptv_blk_into, ptv_dir_blk};
+use crate::skeleton::Sigma2;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::PseudoGreen;
 use kadanoffbaym::weights::Integrator;

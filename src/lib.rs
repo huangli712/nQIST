@@ -25,8 +25,11 @@ pub mod observable;
 pub mod ppsc;
 pub mod progress;
 pub(crate) mod quad;
+pub(crate) mod skeleton;
 pub mod solver;
 pub mod spectral;
+pub mod tci;
+pub mod topology;
 pub mod xca;
 
 /// Crate version as reported by `Cargo.toml`.

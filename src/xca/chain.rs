@@ -3163,7 +3163,7 @@ impl<'a> SigmaSkeleton<'a> {
     /// The chain of a self-energy skeleton of the general order
     /// (`skeleton::SigmaM`, its propagators taken from `pp_g`).
     pub(crate) fn from_sigma_m(
-        d: &super::skeleton::SigmaM<'a>,
+        d: &crate::skeleton::SigmaM<'a>,
         pp_g: &'a [PseudoGreen],
     ) -> SigmaSkeleton<'a> {
         // the operators join their sectors: the columns of the one at
@@ -3566,7 +3566,7 @@ impl<'a> GreenLoop<'a> {
     /// The loop of a Green's function skeleton of the general order
     /// (`skeleton::GreenK`, its propagators taken from `pp_g`).
     pub(crate) fn from_green_k(
-        g: &super::skeleton::GreenK<'a>,
+        g: &crate::skeleton::GreenK<'a>,
         pp_g: &'a [PseudoGreen],
     ) -> GreenLoop<'a> {
         GreenLoop {
@@ -3791,13 +3791,13 @@ mod tests {
     #[test]
     fn matrix_kernels_reproduce_the_reads() {
         let fx = setup_2b();
-        let lines = super::super::skeleton::lines(&fx.pp_ints(), None);
+        let lines = crate::skeleton::lines(&fx.pp_ints(), None);
         let full = Arc::les(NT2 as i64, NT2 as i64, NTAU2 as i64);
         let start = std::time::Instant::now();
         let mut worst = 0.0f64;
         let mut pairs = 0usize;
         for m in [2usize, 3] {
-            let sks = super::super::skeleton::sigma_m(&fx.hs, &lines, m);
+            let sks = crate::skeleton::sigma_m(&fx.hs, &lines, m);
             for d in sks.iter().take(4) {
                 let sc = SigmaSkeleton::from_sigma_m(d, &fx.pp_g);
                 let ks = Kernels::fit(&sc.chain, &full, BETA2, 1.0e-12, 64);

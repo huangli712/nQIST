@@ -58,6 +58,7 @@
 #   - ppsc_ref::three_band_xca_refined_grid_matches_native       (~1 min)
 #   - xca_dmft::xca_order3_equilibrium_dmft_converges             (~1 min: the XCA series at the order 3 in a Bethe DMFT loop)
 #   - ipt_quench::ipt_quench_gates                                (~1 min: the IPT quench gates against the literature benchmark)
+#   - tci_dimer::the_xca_series_through_order3_stands_against_the_exact_references (~10 s: the frozen states of Solver::Xca at the orders 1 to 3 on the small grid of the TCI dimer bench, the chain evaluator at the order 3, against the exact diagonalization)
 #
 # The six *_oca_matches_reference gates compare the native multi-band OCA
 # solver with the C++ PPSC programs built with the statistics-sign patch

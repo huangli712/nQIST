@@ -5,9 +5,9 @@
 //           its private items); the large tests live under tests/.
 
 use super::*;
+use crate::topology::connected_topologies;
 use crate::xca::grid;
 use crate::xca::testdata::{self};
-use crate::xca::topology::connected_topologies;
 use std::path::{Path, PathBuf};
 
 struct Inputs {
