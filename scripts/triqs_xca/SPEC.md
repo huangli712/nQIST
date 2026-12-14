@@ -132,7 +132,7 @@ Read on 2026-11-28 from `deps/adapol/src/adapol/{triqs,sop_compr,_pipeline,aaa,b
   it `w` - is determined only to about 1e-6 there. Forming `A A^T` and diagonalizing it is NOT enough (errors of O(1));
   an SVD is needed. A different SVD than LAPACK's therefore reproduces the reference weights to about 1e-6 at the last
   steps (exactly at the first ones); poles, residues and errors inherit that level.
-* nQIST (`src/xca_dlr/compress.rs`, `grid::dlr_if`, linear algebra in `src/xca_dlr/spectral.rs`) runs the same pipeline:
+* nQIST (`src/xca/compress.rs`, `grid::dlr_if`, linear algebra in `src/xca/spectral.rs`) runs the same pipeline:
   weights by a one-sided Jacobi SVD of `A^T`, poles by the standard problem `H` (balanced, complex Hessenberg QR),
   residues of `r` by the 4-point rule. The nonlinear variants of adapol are not ported, TRIQS/xca does not use
   them. In `BetheDmft` the compression is switched on with `hyb_compression = Some((tol, max_upwind_steps))`;

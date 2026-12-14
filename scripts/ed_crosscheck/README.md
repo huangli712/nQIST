@@ -1,6 +1,6 @@
 # ED cross-check: nQIST's built-in ED against open-source ED packages
 
-`nqist::ed` (`src/ed.rs`: `EdReference`, the equilibrium Lehmann
+`nqist::ed` (`src/ed/mod.rs`: `EdReference`, the equilibrium Lehmann
 reference, and `EdEvolution`, the quenched unitary-evolution reference)
 is the arbiter of every solver-vs-ED gate. This directory checks it
 against two independent open-source exact-diagonalization packages:

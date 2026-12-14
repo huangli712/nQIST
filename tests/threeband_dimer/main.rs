@@ -22,7 +22,7 @@ use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::ThreeBand;
 use nqist::hamilton::LocalHamiltonian::ThreeBandKanamori;
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{GfVertex, Hybridization};
+use nqist::ppsc::nca::{GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
 const BETA: f64 = 5.0;
@@ -1199,7 +1199,7 @@ fn threeband_dimer_realtime_xca_nca_vs_ed() {
 /// - ignored for the default suite; run with
 /// `cargo test --release --test threeband_dimer -- --ignored`.
 #[test]
-#[ignore = "heavy: three-band OCA real-time dimer (~1 h); run manually"]
+#[ignore = "heavy: three-band OCA real-time dimer (~1 h); run via scripts/heavy_gates.sh"]
 fn threeband_dimer_realtime_oca_vs_ed() {
     check_threeband_dimer_realtime_full(Solver::Ppsc, 2, 24, 64, true, false, RtQuench::J, true);
 }
@@ -1207,7 +1207,7 @@ fn threeband_dimer_realtime_oca_vs_ed() {
 /// Solver-selection parity: XCA order 2 on the same gates as
 /// `threeband_dimer_realtime_oca_vs_ed`. HEAVY.
 #[test]
-#[ignore = "heavy: three-band XCA(2) real-time dimer (~1 h); run manually"]
+#[ignore = "heavy: three-band XCA(2) real-time dimer (~1 h); run via scripts/heavy_gates.sh"]
 fn threeband_dimer_realtime_xca_oca_vs_ed() {
     check_threeband_dimer_realtime_sel(Solver::Xca, 2, 24, 64, true, false, RtQuench::J);
 }
@@ -1283,7 +1283,7 @@ fn threeband_kanamori_realtime_delta_quench_xca_nca_vs_ed() {
 /// 1.190e-3 at V and 7.224e-5 at V/2, ratio 0.061). HEAVY - ignored
 /// for the default suite; run with `-- --ignored`.
 #[test]
-#[ignore = "heavy: three-band full-Kanamori OCA real-time dimer (~80 min); run manually"]
+#[ignore = "heavy: three-band full-Kanamori OCA real-time dimer (~80 min); run via scripts/heavy_gates.sh"]
 fn threeband_kanamori_realtime_oca_vs_ed() {
     check_threeband_dimer_realtime_full(Solver::Ppsc, 2, 24, 64, true, true, RtQuench::J, true);
 }
@@ -1313,7 +1313,7 @@ fn threeband_kanamori_realtime_delta_quench_oca_vs_ed() {
 /// Solver-selection parity: XCA order 2 on the same gates as
 /// `threeband_kanamori_realtime_oca_vs_ed`. HEAVY.
 #[test]
-#[ignore = "heavy: three-band full-Kanamori XCA(2) real-time dimer (~80 min); run manually"]
+#[ignore = "heavy: three-band full-Kanamori XCA(2) real-time dimer (~80 min); run via scripts/heavy_gates.sh"]
 fn threeband_kanamori_realtime_xca_oca_vs_ed() {
     check_threeband_dimer_realtime_sel(Solver::Xca, 2, 24, 64, true, true, RtQuench::J);
 }

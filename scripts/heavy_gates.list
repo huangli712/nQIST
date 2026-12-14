@@ -3,6 +3,7 @@ gates=(
     "xca_twoband_dimer|kanamori_dimer_realtime_bz_quench_oca_vs_ed|7 min"
     "xca_twoband_dimer|kanamori_dimer_realtime_delta_quench_oca_vs_ed|7 min"
     "xca_twoband_dimer|kanamori_dimer_realtime_xca_oca_vs_ed|64 s (twin)"
+    "xca_twoband_dimer|kanamori_dimer_realtime_oca_stationarity_converges_with_ntau|35 s (the stationarity drift against the imaginary-time grid)"
     "singleband_dimer|singleband_dimer_realtime_xca3_vs_ed|20 s (Xca(3) vs ED)"
     "singleband_dimer|singleband_dimer_realtime_xca4_vs_ed|17 min (Xca(4) vs ED)"
     "singleband_dimer|singleband_dimer_realtime_xca3_correlators_vs_ed|19 s (correlators of Xca(3) vs ED)"
@@ -27,6 +28,7 @@ gates=(
     "ppsc_ref|xca_oca_realtime_matches_reference|30-60 min (twin)"
     "ppsc_ref|two_band_oca_matches_reference|13 min"
     "ppsc_ref|two_band_xca_oca_matches_reference|20 min (twin)"
+    "ppsc_ref|two_band_xca_is_the_grid_converged_native_oca_limit|5 min (Xca(2) against native OCA on grid-converged imaginary-time points)"
     "ppsc_ref|three_band_oca_matches_reference|85 min"
     "ppsc_ref|three_band_xca_oca_matches_reference|342 min (twin)"
     "ppsc_ref|two_band_bz_delta_oca_matches_reference|13 min"
@@ -34,4 +36,6 @@ gates=(
     "ppsc_ref|three_band_bz_delta_oca_matches_reference|85 min"
     "ppsc_ref|three_band_hop_quench_oca_matches_reference|85 min"
     "ppsc_ref|three_band_xca_refined_grid_matches_native|1 min (Xca(1) vs native)"
+    "xca_dmft|xca_order3_equilibrium_dmft_converges|1 min (the XCA series at the order 3 in a Bethe DMFT loop)"
+    "ipt_quench|ipt_quench_gates|1 min (the IPT quench gates against the literature benchmark)"
 )

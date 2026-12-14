@@ -18,8 +18,8 @@ use nqist::ed::{BathCoupling, EdEvolution, EdReference, hamiltonian_at};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{GfVertex, Hybridization};
 use nqist::observable;
+use nqist::ppsc::nca::{GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
 const BETA: f64 = 5.0;
@@ -642,7 +642,7 @@ fn singleband_dimer_xca_nca_oca_vs_ed() {
 }
 
 /// Solver-selection parity: XCA order 1 through the real-time XCA
-/// route (`xca_rt::eval1`, tolerance-driven hybridization fit), the
+/// route (`xca::eval1`, tolerance-driven hybridization fit), the
 /// same stationarity + U-quench gates as the native NCA gate.
 #[test]
 fn singleband_dimer_realtime_xca_nca_vs_ed() {
@@ -650,7 +650,7 @@ fn singleband_dimer_realtime_xca_nca_vs_ed() {
 }
 
 /// Solver-selection parity: XCA order 2 through the real-time XCA
-/// route (`xca_rt::eval1` + `eval2`), the same gates as the native OCA
+/// route (`xca::eval1` + `eval2`), the same gates as the native OCA
 /// gate.
 #[test]
 fn singleband_dimer_realtime_xca_oca_vs_ed() {
@@ -658,7 +658,7 @@ fn singleband_dimer_realtime_xca_oca_vs_ed() {
 }
 
 /// Solver-selection parity: XCA order 3 through the real-time XCA
-/// route (`xca_rt::chain`: the self-energy skeletons and the Green's
+/// route (`xca::chain`: the self-energy skeletons and the Green's
 /// function loops of the order), the same stationarity + U-quench gates
 /// as the native OCA gate.
 #[test]
@@ -668,7 +668,7 @@ fn singleband_dimer_realtime_xca3_vs_ed() {
 }
 
 /// Solver-selection parity: XCA order 4 through the real-time XCA
-/// route (`xca_rt::chain`: 320 self-energy skeletons), the same
+/// route (`xca::chain`: 320 self-energy skeletons), the same
 /// stationarity + U-quench gates as the order-3 gate. Measured on the
 /// grid of the order-3 gate (24 real-time and 64 imaginary-time
 /// points): the atomic-limit drift 1.8e-12, the stationarity drift
@@ -717,7 +717,7 @@ fn singleband_dimer_realtime_xca4_vs_ed() {
 ///    an arc of the length zero).
 fn check_singleband_correlators_realtime(order: usize, nt_rt: usize, ntau: usize) -> [f64; 12] {
     use kadanoffbaym::types::GreenTimeStep;
-    use nqist::xca_bridge::Operator;
+    use nqist::xca::bridge::Operator;
 
     let (h_rt, kt) = (0.025, 5usize);
     let hs = build(1, SectorClass::SpinResolved);

@@ -32,7 +32,7 @@ program output that no code reads).
 | holstein_u46_oca | same, OCA | case.inp, case.toml, useries.txt, golden.txt | `ppsc_ref::holstein_oca_matches_reference` |
 | holstein_u46_oca_fine | same, OCA, fine grid (ntau = 250) | case.inp, case.toml, useries.txt, golden.txt | `ppsc_ref::holstein_oca_fine_matches_reference`, `ppsc_ref::holstein_xca_oca_fine_matches_reference` |
 | prb96_photodoping | photodoping reference trajectory | case.inp, case.toml, tseries.txt, run.log | `ppsc_ref::prb96_photodoping_matches_reference` (ignored) |
-| probe9_spgf.cpp/.txt | single-particle GF component probe | source + dump | `src/oca.rs` unit test |
+| probe9_spgf.cpp/.txt | single-particle GF component probe | source + dump | `src/ppsc/oca.rs` unit test |
 | ppsc_oca_gf_statistics_sign.patch | C++ library patch: statistics sign of the OCA one-line vertex diagram (multi-orbital models) | patch + report | applied to the C++ port; see "Build the C++ programs" |
 | ppsc_oca_gf_bosonic_line_sign.patch | C++ library patch: factor of a bosonic line in the OCA one-line vertex diagram (multi-orbital models with a phonon coupled to a diagonal operator) | patch + report | applied to the C++ port on 2026-12-13 (on the user's decision) and rebuilt, the references bit-identical; see "Bosonic line in the OCA vertex diagram" |
 
@@ -209,12 +209,12 @@ Kanamori dimer and 8.6e-4 on the three-band dimer (1.9e-2 and 2.1e-2
 before the fix). Single-band references are unaffected by the fix.
 
 Real time: `Solver::Xca` takes the two-time separable-line kernels of
-`src/xca_rt` at orders 1 and 2 (every bath component is read as stored
+`src/xca` at orders 1 and 2 (every bath component is read as stored
 on the window of the step, one line shared by all of its diagrams; no
 time-translation invariance is assumed, so self-consistent
 non-equilibrium DMFT is covered - `rt_bethe_quench_u35_twotime_vs_native`
 runs the full `quench_u35` case through both routes) and the chain
-evaluator of `src/xca_rt::chain` at the orders >= 3 (the self-energy and
+evaluator of `src/xca::chain` at the orders >= 3 (the self-energy and
 the Green's function loops of the crossing orders; pure fermion baths,
 single-band and multi-band; its skeletons and loops are evaluated on up
 to six worker threads, `NQIST_THREADS`, 0 or 1 for sequential, with the

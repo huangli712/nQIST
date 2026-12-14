@@ -21,8 +21,9 @@ use nqist::dmft::{
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6, parse_toml};
-use nqist::nca::BosonBath;
-use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
+use nqist::ppsc::nca::BosonBath;
+use nqist::solver::{ImpuritySolver, Solver};
+use nqist::xca::XcaSettings;
 
 struct HolsteinConfig {
     nt: usize,

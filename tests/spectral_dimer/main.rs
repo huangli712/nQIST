@@ -11,7 +11,7 @@ use nqist::ed::{BathCoupling, EdEvolution, EdReference, hamiltonian_at};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{GfVertex, Hybridization};
+use nqist::ppsc::nca::{GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 use nqist::spectral::{
     Window, integrate_spectrum, omega_grid, spectral_from_gf, spectral_from_gf_windowed,

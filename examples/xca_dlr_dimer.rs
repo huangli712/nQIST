@@ -5,7 +5,7 @@
 //! `cargo run --release --example xca_dlr_dimer`
 //!
 //! Solves the fermion dimer of Sec. V.1 of the XCA paper with the
-//! equilibrium XCA on the DLR grid (`nqist::xca_dlr`) at the orders
+//! equilibrium XCA on the DLR grid (`nqist::xca`) at the orders
 //! 1..=3 and prints the pseudo-particle chemical potential, the densities
 //! and the error of the local Green's function against the exact
 //! diagonalization. The input and the exact solution come from
@@ -13,9 +13,9 @@
 //! TRIQS/xca and pyed.
 
 use kadanoffbaym::complex::Complex;
-use nqist::xca_dlr::imtime::ImTimeOps;
-use nqist::xca_dlr::sectors::FockSpace;
-use nqist::xca_dlr::solver::{Solver, expectation};
+use nqist::xca::imtime::ImTimeOps;
+use nqist::xca::sectors::FockSpace;
+use nqist::xca::solver::{Solver, expectation};
 
 /// A real array of the reference data: one row per line, `#` comments.
 fn rows(text: &str) -> Vec<Vec<f64>> {

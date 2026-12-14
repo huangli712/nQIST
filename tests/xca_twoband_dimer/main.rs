@@ -18,7 +18,7 @@ use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 use nqist::dmft::set_bwd_from_fwd_mat;
 use nqist::hamilton::LocalHamiltonian::TwoBand;
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{GfVertex, Hybridization};
+use nqist::ppsc::nca::{GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
 const BETA: f64 = 5.0;
@@ -278,7 +278,7 @@ fn kanamori_dimer_realtime_xca_nca_vs_ed() {
 /// NTAU = 96. HEAVY - ignored for the default suite; run with
 /// `cargo test --release --test xca_twoband_dimer -- --ignored`.
 #[test]
-#[ignore = "heavy: two-band OCA real-time dimer; run manually"]
+#[ignore = "heavy: two-band OCA real-time dimer; run via scripts/heavy_gates.sh"]
 fn kanamori_dimer_realtime_oca_vs_ed() {
     check_kanamori_dimer_realtime(2, 40, NTAU, RealtimeChecks::StationarityQuenchScaling);
 }
@@ -287,7 +287,7 @@ fn kanamori_dimer_realtime_oca_vs_ed() {
 /// `kanamori_dimer_realtime_oca_vs_ed`. HEAVY - run with
 /// `cargo test --release --test xca_twoband_dimer -- --ignored`.
 #[test]
-#[ignore = "heavy: two-band XCA(2) real-time dimer; run manually"]
+#[ignore = "heavy: two-band XCA(2) real-time dimer; run via scripts/heavy_gates.sh"]
 fn kanamori_dimer_realtime_xca_oca_vs_ed() {
     check_kanamori_dimer_realtime_sel(
         Solver::Xca,
@@ -311,6 +311,7 @@ fn kanamori_dimer_realtime_bz_quench_nca_vs_ed() {
         NTAU,
         RealtimeChecks::Quench,
         RtQuench::Bz,
+        1.0e-6,
     );
 }
 
@@ -325,6 +326,7 @@ fn kanamori_dimer_realtime_bz_quench_oca_vs_ed() {
         NTAU,
         RealtimeChecks::Quench,
         RtQuench::Bz,
+        1.0e-6,
     );
 }
 
@@ -339,6 +341,7 @@ fn kanamori_dimer_realtime_delta_quench_nca_vs_ed() {
         NTAU,
         RealtimeChecks::Quench,
         RtQuench::Delta,
+        1.0e-6,
     );
 }
 
@@ -353,6 +356,7 @@ fn kanamori_dimer_realtime_delta_quench_oca_vs_ed() {
         NTAU,
         RealtimeChecks::Quench,
         RtQuench::Delta,
+        1.0e-6,
     );
 }
 
@@ -369,7 +373,7 @@ fn kanamori_dimer_realtime_delta_quench_oca_vs_ed() {
 /// machine. HEAVY - ignored for the default suite; run with
 /// `cargo test --release --test xca_twoband_dimer -- --ignored`.
 #[test]
-#[ignore = "heavy: ~35 min (nt=6, ntau=96) two-band XCA(3) real-time ED gate; run manually"]
+#[ignore = "heavy: ~35 min (nt=6, ntau=96) two-band XCA(3) real-time ED gate; run via scripts/heavy_gates.sh"]
 fn kanamori_dimer_realtime_xca3_vs_ed() {
     check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::StationarityAndQuench);
 }
@@ -388,16 +392,44 @@ fn kanamori_dimer_realtime_xca3_kanamori_stationarity() {
     check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::KanamoriStationarity);
 }
 
+/// The no-quench stationarity of the real-time OCA(2) dimer is a
+/// property of the imaginary-time grid, not a defect. At `ntau = 24`
+/// (`nt = 6`) the drift grows step by step (1.671e-7 to 5.151e-6 on
+/// the density variant) and lies above the production gate of `1e-6`:
+/// 5.151e-6 / 6.040e-6 (density / Kanamori). On the grid of 48 points
+/// it drops to 1.280e-7 / 1.926e-7 (31 to 40 times less) and grows
+/// much more slowly in time; the production grid of 96 points gives
+/// 5.694e-8 / 6.644e-8, the drift of the time step `h = 0.05` (that
+/// grid is the gate `kanamori_dimer_realtime_oca_vs_ed`). Measured
+/// 2026-12-13 in release. The coarse grid is accepted up to `1e-4`
+/// and must stay above ten times the drift of the finer grid, which
+/// takes the production gate.
 #[test]
-#[ignore = "Short-grid stationarity diagnostic; currently exceeds the production-grid tolerance"]
-fn kanamori_dimer_realtime_oca_short_grid_vs_ed() {
-    check_kanamori_dimer_realtime(2, 6, 24, RealtimeChecks::Stationarity);
-}
-
-#[test]
-#[ignore = "Finer-grid control for the short-grid stationarity diagnostic"]
-fn kanamori_dimer_realtime_oca_stationarity_fine_grid() {
-    check_kanamori_dimer_realtime(2, 6, 48, RealtimeChecks::Stationarity);
+#[ignore = "about 35 s in release; registered in scripts/heavy_gates.list"]
+fn kanamori_dimer_realtime_oca_stationarity_converges_with_ntau() {
+    let coarse = check_kanamori_dimer_realtime_quench(
+        Solver::Ppsc,
+        2,
+        6,
+        24,
+        RealtimeChecks::Stationarity,
+        RtQuench::J,
+        1.0e-4,
+    );
+    let fine = check_kanamori_dimer_realtime_quench(
+        Solver::Ppsc,
+        2,
+        6,
+        48,
+        RealtimeChecks::Stationarity,
+        RtQuench::J,
+        1.0e-6,
+    );
+    eprintln!("TTI drift by imaginary-time grid: ntau 24 {coarse:.3e}, ntau 48 {fine:.3e}");
+    assert!(
+        coarse > 10.0 * fine,
+        "the stationarity drift must fall with the imaginary-time grid: ntau 24 {coarse:.3e}, ntau 48 {fine:.3e}"
+    );
 }
 
 enum RealtimeChecks {
@@ -433,7 +465,12 @@ fn quench_series(value_eq: f64, value_q: f64, len: usize) -> Vec<f64> {
     v
 }
 
-fn check_kanamori_dimer_realtime(order: usize, nt_rt: usize, ntau: usize, checks: RealtimeChecks) {
+fn check_kanamori_dimer_realtime(
+    order: usize,
+    nt_rt: usize,
+    ntau: usize,
+    checks: RealtimeChecks,
+) -> f64 {
     // `ImpuritySolver::new` semantics: the PPSC-like kernels at orders
     // 1 and 2, the XCA series from order 3
     let sel = if order >= 3 {
@@ -441,22 +478,25 @@ fn check_kanamori_dimer_realtime(order: usize, nt_rt: usize, ntau: usize, checks
     } else {
         Solver::Ppsc
     };
-    check_kanamori_dimer_realtime_sel(sel, order, nt_rt, ntau, checks);
+    check_kanamori_dimer_realtime_sel(sel, order, nt_rt, ntau, checks)
 }
 
-/// The real-time dimer gates for a solver selection (J quench).
+/// The real-time dimer gates for a solver selection (J quench), with
+/// the production stationarity gate; returns the largest drift.
 fn check_kanamori_dimer_realtime_sel(
     sel: Solver,
     order: usize,
     nt_rt: usize,
     ntau: usize,
     checks: RealtimeChecks,
-) {
-    check_kanamori_dimer_realtime_quench(sel, order, nt_rt, ntau, checks, RtQuench::J);
+) -> f64 {
+    check_kanamori_dimer_realtime_quench(sel, order, nt_rt, ntau, checks, RtQuench::J, 1.0e-6)
 }
 
 /// The real-time dimer gates for a solver selection and a choice of
-/// the quenched parameter.
+/// the quenched parameter. Returns the largest no-quench stationarity
+/// drift of the variants run (0 without the stationarity leg);
+/// `tti_gate` is its bound.
 fn check_kanamori_dimer_realtime_quench(
     sel: Solver,
     order: usize,
@@ -464,7 +504,8 @@ fn check_kanamori_dimer_realtime_quench(
     ntau: usize,
     checks: RealtimeChecks,
     quench: RtQuench,
-) {
+    tti_gate: f64,
+) -> f64 {
     use std::time::Instant;
 
     use nqist::ed::{BathCoupling, EdEvolution, hamiltonian_at};
@@ -741,6 +782,8 @@ fn check_kanamori_dimer_realtime_quench(
         solver
     };
 
+    // the largest stationarity drift of leg 1, the return value
+    let mut tti = 0.0f64;
     // -- leg 1: no-quench stationarity (TTI) pre-gate, both variants
     if !matches!(checks, RealtimeChecks::Quench) {
         // v = 0 bisect: the atomic leg must be exactly stationary
@@ -777,23 +820,25 @@ fn check_kanamori_dimer_realtime_quench(
                 );
             }
             println!("realtime TTI drift [{tag}] (n1, n2, e_int): {drift:.3e}");
-            // Every order takes the tight 1e-6 gate. The third-order
-            // leg kept a 1e-4 gate while it ran on the retired pole-sum
-            // route (whose resonance-driven TTI drift was 4.4e-5); on
-            // the chain evaluator its drift is 5.747e-8 / 6.690e-8
-            // (density / Kanamori, nt = 6, ntau = 96, measured
-            // 2026-12-09), the level of the second-order leg.
-            let tti_gate = 1e-6;
+            // The production gates take the tight 1e-6 gate. The
+            // third-order leg kept a 1e-4 gate while it ran on the
+            // retired pole-sum route (whose resonance-driven TTI drift
+            // was 4.4e-5); on the chain evaluator its drift is
+            // 5.747e-8 / 6.690e-8 (density / Kanamori, nt = 6, ntau =
+            // 96, measured 2026-12-09), the level of the second-order
+            // leg. The drift is a property of the imaginary-time grid
+            // (`kanamori_dimer_realtime_oca_stationarity_converges_with_ntau`).
             assert!(
                 drift < tti_gate,
                 "TTI stationarity broken [{tag}]: {drift:.3e} (gate {tti_gate:.0e})"
             );
+            tti = tti.max(drift);
         }
         if !matches!(
             checks,
             RealtimeChecks::StationarityAndQuench | RealtimeChecks::StationarityQuenchScaling
         ) {
-            return;
+            return tti;
         }
     }
 
@@ -935,6 +980,7 @@ fn check_kanamori_dimer_realtime_quench(
             );
         }
     }
+    tti
 }
 
 /// Tier 1 gate: the same up-only two-bath dimer with the FULL
@@ -1004,7 +1050,7 @@ fn kanamori_dimer_nca_oca_vs_ed() {
 /// the same ED budgets. Order 2 measures 4.78e-4 / 6.72e-4 against
 /// ED for both routes, |Ppsc - Xca| = 1.6e-9 (the statistics-sign
 /// fix of the OCA one-line Green's-function diagram, see
-/// `oca::OcaGfDiagram::gd_sign`; before it the PPSC-like route sat
+/// `ppsc::oca::OcaGfDiagram::gd_sign`; before it the PPSC-like route sat
 /// at 1.9e-2).
 #[test]
 #[allow(clippy::needless_range_loop)]
@@ -1076,7 +1122,7 @@ fn ppsc_vs_xca_twoband_selection_matches() {
 /// |Ppsc2 - Xca2| <= 1.6e-9, OCA-ED 6.72e-4 -> 4.28e-5 -> 2.67e-6,
 /// NCA-ED 1.10e-2 -> 2.57e-3 -> 6.29e-4 at V, V/2, V/4. Before the
 /// channel-direction statistics sign of the one-line vertex diagram
-/// (`oca::OcaGfDiagram::gd_sign`) the PPSC-like route followed the
+/// (`ppsc::oca::OcaGfDiagram::gd_sign`) the PPSC-like route followed the
 /// NCA-like V^2 error (1.97e-2 -> 4.72e-3 -> 1.17e-3).
 #[test]
 fn kanamori_dimer_order2_gf_spread_scaling() {

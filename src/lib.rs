@@ -6,10 +6,10 @@
 //!
 //! nQIST
 //!
-//! Non-equilibrium DMFT impurity solvers (PPSC NCA/OCA, IPT) and the
-//! DMFT self-consistency driver, built on the `KadanoffBaym` contour
-//! Green's function crate and mirroring the PPSC programs of NESSi
-//! 2.0.0.
+//! Non-equilibrium DMFT impurity solvers (PPSC NCA/OCA, the arbitrary
+//! crossing approximation XCA, IPT) and the DMFT self-consistency
+//! driver, built on the `KadanoffBaym` contour Green's function crate;
+//! the NCA/OCA solvers mirror the PPSC programs of NESSi 2.0.0.
 
 #![forbid(unsafe_code)]
 
@@ -20,15 +20,14 @@ pub mod hamilton;
 pub mod hilbert;
 pub mod io;
 pub mod ipt;
-pub mod nca;
+pub mod linalg;
 pub mod observable;
-pub mod oca;
+pub mod ppsc;
 pub mod progress;
+pub(crate) mod quad;
 pub mod solver;
 pub mod spectral;
-pub mod xca_bridge;
-pub mod xca_dlr;
-pub mod xca_rt;
+pub mod xca;
 
 /// Crate version as reported by `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

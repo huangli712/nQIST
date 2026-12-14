@@ -7,7 +7,8 @@ use kadanoffbaym::complex::Complex;
 use nqist::dmft::run_equilibrium_probe;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
-use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
+use nqist::solver::{ImpuritySolver, Solver};
+use nqist::xca::XcaSettings;
 
 /// Benchmark case parameters (PLAN.md 3.1, = archived case.inp).
 const CASE: &str = include_str!("../../data/ppsc/quench_u35/run.log");
@@ -28,8 +29,8 @@ fn benchmark_solver() -> ImpuritySolver {
 }
 
 /// Same continuous-Bethe benchmark case, routed through the XCA
-/// engine (`xca_dlr`; the cutoff and tolerance are the `xca_*`
-/// settings, see `nqist::solver::XcaSettings`).
+/// engine (`nqist::xca`; the cutoff and tolerance are the `xca_*`
+/// settings, see `nqist::xca::XcaSettings`).
 fn benchmark_solver_xca(order: usize) -> ImpuritySolver {
     let (nt, ntau, kt) = (300, 250, 5);
     let hs = build(1, SectorClass::SpinResolved);
@@ -131,7 +132,7 @@ impl Tol {
         abs: None,
         rel: false,
     };
-    /// DLR-XCA (`Solver::Xca` through `nqist::xca_bridge`): the impurity
+    /// DLR-XCA (`Solver::Xca` through `nqist::xca::bridge`): the impurity
     /// is solved to self-consistency at every DMFT iteration where the
     /// reference advances it by one pseudo-particle iteration, so the
     /// early DMFT iterations differ and the trajectory (iteration counts,
@@ -1451,7 +1452,7 @@ fn check_two_band_nca(sel: Sel, tol: Tol) {
 /// C++ port built WITH the one-line vertex statistics-sign patch
 /// (data/ppsc/ppsc_oca_gf_statistics_sign.patch: the pristine C++
 /// multi-band OCA Green's function carries the defect that nQIST
-/// fixes through `oca::OcaGfDiagram::gd_sign`, and this case then
+/// fixes through `ppsc::oca::OcaGfDiagram::gd_sign`, and this case then
 /// converged in 28 instead of 34 iterations). Part of
 /// `scripts/heavy_gates.sh`.
 #[test]
@@ -1903,9 +1904,9 @@ fn check_three_band_reference(sel: Sel, tol: Tol, case: &ThreeBandCase) {
         },
     );
     if let (Sel::Xca, Some(w_max)) = (sel, case.xca_w_max) {
-        solver.set_xca_settings(nqist::solver::XcaSettings {
+        solver.set_xca_settings(nqist::xca::XcaSettings {
             w_max,
-            ..nqist::solver::XcaSettings::DEFAULT
+            ..nqist::xca::XcaSettings::DEFAULT
         });
     }
     // hopping t(t): the equilibrium value in row 0, the quenched value after
@@ -2490,7 +2491,7 @@ fn check_holstein_reference(
     use nqist::dmft::{
         get_gf_verts, get_pp_ints, set_bwd_from_fwd_mat, set_bwd_from_fwd_tstp, set_gloc_row,
     };
-    use nqist::nca::BosonBath;
+    use nqist::ppsc::nca::BosonBath;
 
     let (beta, h, kt, itermax, errmax, iter_rtime) = (5.0, 0.02, 5usize, 100usize, 1e-8, 4usize);
     // PPSC counts the phonon line twice; the library counts it once,
@@ -2832,9 +2833,9 @@ fn check_prb96_photodoping(sel: Sel, tol: Tol) {
     );
     if matches!(sel, Sel::Xca) {
         // U = 15 at beta = 1: the propagator needs poles up to ~25
-        solver.set_xca_settings(nqist::solver::XcaSettings {
+        solver.set_xca_settings(nqist::xca::XcaSettings {
             w_max: 30.0,
-            ..nqist::solver::XcaSettings::DEFAULT
+            ..nqist::xca::XcaSettings::DEFAULT
         });
     }
 

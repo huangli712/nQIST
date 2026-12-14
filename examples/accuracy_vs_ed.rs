@@ -35,7 +35,7 @@ use nqist::hamilton::LocalHamiltonian::{
     SingleBand, ThreeBand, ThreeBandKanamori, TwoBand, TwoBandKanamori,
 };
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{BosonBath, GfVertex, Hybridization};
+use nqist::ppsc::nca::{BosonBath, GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
 const BETA: f64 = 5.0;

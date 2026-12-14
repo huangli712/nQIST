@@ -1,0 +1,287 @@
+// Project : nQIST
+// File    : tests/units/xca/impurity_tests.rs
+// Purpose : the `tests` module of `src/xca/impurity.rs`, included there
+//           through `#[path]` (a child of the module it tests, so that
+//           it reads its private items); the large tests live under
+//           tests/.
+
+use super::*;
+use crate::dmft::{get_gf_verts, get_pp_ints};
+use crate::ed::{BathCoupling, EdReference};
+use crate::hamilton::LocalHamiltonian::SingleBand;
+use crate::hilbert::{SectorClass, build};
+use crate::xca::grid::kernel;
+use kadanoffbaym::types::{Contour, ContourGreen};
+
+/// The single-band dimer: the impurity level `eps_d = -1` (up) and `0`
+/// (down) with the interaction `u`, one bath site of energy `eps_b =
+/// 0.5` coupled by `v = 0.4` to each spin. The solver sits after its
+/// Matsubara step at the XCA `order`.
+struct Dimer {
+    solver: ImpuritySolver,
+    delta: ContourGreen,
+    delta_cc: ContourGreen,
+    ed: EdReference,
+    /// The first 40 positive Matsubara frequencies.
+    nu: Vec<f64>,
+}
+
+impl Dimer {
+    fn new(u: f64, order: usize) -> Dimer {
+        let (nt, ntau, beta, h, kt) = (4usize, 128usize, 5.0, 0.02, 5);
+        let (eps_d, eps_b, v) = (-1.0, 0.5, 0.4);
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = SingleBand {
+            mu: 0.0,
+            u: vec![u; nt + 2],
+            eps_up: vec![eps_d; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        };
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+        let fwd: Vec<f64> = (0..=ntau)
+            .map(|m| v * v * kernel(m as f64 / ntau as f64, eps_b * beta))
+            .collect();
+        let bwd: Vec<f64> = (0..=ntau)
+            .map(|m| {
+                let t = (ntau - m) as f64 / ntau as f64;
+                -v * v * kernel(t, eps_b * beta)
+            })
+            .collect();
+        let (delta, delta_cc) = (green(&contour, &fwd), green(&contour, &bwd));
+        let mut solver = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            Solver::Xca,
+            order,
+            hs.clone(),
+            ham.clone(),
+        );
+        solver.solve_atomic();
+        let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
+        solver
+            .pp_step(MATSUBARA, &pp_ints)
+            .expect("the Matsubara step of the dimer");
+        let bath = [
+            BathCoupling {
+                imp_mode: 0,
+                eps: eps_b,
+                v,
+            },
+            BathCoupling {
+                imp_mode: 1,
+                eps: eps_b,
+                v,
+            },
+        ];
+        let ed = EdReference::build(&ham, &hs, &bath, &[], beta);
+        Dimer {
+            solver,
+            delta,
+            delta_cc,
+            ed,
+            nu: ImpuritySolver::matsubara_frequencies(beta, 40),
+        }
+    }
+
+    /// `G(tau_m)` of the solver on its imaginary-time grid, one row per
+    /// vertex.
+    fn green_on_grid(&self) -> Vec<Vec<Complex>> {
+        let pp_ints = get_pp_ints(&self.delta, &self.delta_cc, &self.solver);
+        let verts = get_gf_verts(&self.solver);
+        self.solver.get_spgf_mat(&verts, &pp_ints)
+    }
+}
+
+fn green(contour: &Contour, values: &[f64]) -> ContourGreen {
+    let mut g = ContourGreen::new(contour, Sign::Fermi, Complex::ZERO);
+    for (m, &v) in values.iter().enumerate() {
+        g.mat.block_mut(m)[0] = Complex::new(v, 0.0);
+    }
+    g
+}
+
+/// The pole form is the Green's function of the solver: its
+/// imaginary-time representation on the imaginary-time grid of the
+/// solver is the Green's function `get_spgf_mat` returns there.
+#[test]
+fn pole_form_reproduces_the_green_function_on_the_grid() {
+    let d = Dimer::new(1.0, 2);
+    let on_grid = d.green_on_grid();
+    let verts = get_gf_verts(&d.solver);
+    let poles = d.solver.get_gf_poles().unwrap();
+    let (beta, ntau, n) = (d.solver.beta, d.solver.ntau, poles.n);
+    let taus: Vec<f64> = (0..=ntau).map(|m| beta * m as f64 / ntau as f64).collect();
+    let imtime = poles.imtime(beta, &taus);
+    let mut worst = 0.0f64;
+    for (v, vert) in verts.iter().enumerate() {
+        // the engine's creator of flavour `a` is the operator `n + a`
+        let col = vert.op_cre_fl - n;
+        for m in 0..=ntau {
+            worst = worst.max((on_grid[v][m] - imtime[m][vert.op_ann_fl * n + col]).abs());
+        }
+    }
+    eprintln!("pole form against the grid: max |difference| = {worst:e}");
+    assert!(worst <= 1e-9, "pole form against the grid: {worst:e}");
+}
+
+/// In the atomic limit the XCA is exact at every order, and the
+/// self-energy has a closed form. For the up spin, with the level
+/// `h = eps_d - U / 2` (the form of the local Hamiltonian the engine is
+/// built with) and the down occupancy `n_d = P_down + P_updown` of the
+/// four-level atom:
+/// `Sigma(i nu) = n_d U (i nu - h) / (i nu - h - (1 - n_d) U)`, which
+/// tends to the Hartree term `U n_d`; the Green's function is the
+/// two-pole Lehmann sum.
+#[test]
+fn sigma_iw_of_the_atom_is_the_closed_form_at_every_order() {
+    let (nt, ntau, beta, h, kt, u, eps_d) = (4usize, 128usize, 5.0, 0.02, 5, 1.0, -1.0);
+    for order in [1, 2, 3] {
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = SingleBand {
+            mu: 0.0,
+            u: vec![u; nt + 2],
+            eps_up: vec![eps_d; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        };
+        let mut solver =
+            ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Xca, order, hs, ham);
+        solver.solve_atomic();
+        solver
+            .pp_step(MATSUBARA, &[])
+            .expect("the Matsubara step of the atom");
+        let nu = ImpuritySolver::matsubara_frequencies(beta, 40);
+        let (g, sigma) = (
+            solver.get_gf_iw(&nu).unwrap(),
+            solver.get_sigma_iw(&nu).unwrap(),
+        );
+        // the populations of the four-level atom, levels `0`,
+        // `eps_d - U / 2`, `-U / 2` (the down level `eps_do = 0`) and `eps_d`
+        let weights = [0.0, eps_d - u / 2.0, -u / 2.0, eps_d].map(|e| (-beta * e).exp());
+        let z: f64 = weights.iter().sum();
+        let n_d = (weights[2] + weights[3]) / z;
+        let level = Complex::new(eps_d - u / 2.0, 0.0);
+        let (mut worst_g, mut worst_s) = (0.0f64, 0.0f64);
+        for (k, &x) in nu.iter().enumerate() {
+            let z = Complex::new(0.0, x);
+            let want_s = n_d * u * (z - level) / (z - level - (1.0 - n_d) * u);
+            let want_g = Complex::new(1.0 - n_d, 0.0) / (z - level)
+                + Complex::new(n_d, 0.0) / (z - level - u);
+            worst_s = worst_s.max((sigma[k][0] - want_s).abs());
+            worst_g = worst_g.max((g[k][0] - want_g).abs());
+        }
+        let (g_hi, s_hi) = (g[39][0], sigma[39][0]);
+        let moment = Complex::new(nu[39], 0.0) * g_hi;
+        eprintln!(
+            "atomic limit, order {order}: max |G - Lehmann| = {worst_g:e}, max |Sigma - closed form| = {worst_s:e}; i nu G at nu = {:.3}: {}, Sigma there: {} (Hartree {})",
+            nu[39],
+            moment,
+            s_hi,
+            u * n_d
+        );
+        assert!(worst_g <= 1e-8, "order {order}: G of the atom {worst_g:e}");
+        assert!(
+            worst_s <= 1e-7,
+            "order {order}: Sigma of the atom {worst_s:e}"
+        );
+    }
+}
+
+/// On the dimer, `G(i nu)` and `Sigma(i nu)` approach the exact Lehmann
+/// sums of the exact diagonalization order by order (measured: `G` 8.1e-2,
+/// 4.2e-3, 8.4e-4 and `Sigma` 1.6e-1, 1.8e-2, 2.4e-3 at the orders 1, 2, 3). The exact
+/// self-energy is formed with the same Dyson equation: the one-particle
+/// block of the engine and the hybridization `Delta(i nu) = v^2 / (i nu
+/// - eps_b)` of the bath sites.
+#[test]
+fn gf_iw_and_sigma_iw_approach_the_lehmann_reference_with_the_order() {
+    let (eps_b, v) = (0.5, 0.4);
+    let mut worst = Vec::new();
+    for order in [1, 2, 3] {
+        let d = Dimer::new(1.0, order);
+        let (g, sigma) = (
+            d.solver.get_gf_iw(&d.nu).unwrap(),
+            d.solver.get_sigma_iw(&d.nu).unwrap(),
+        );
+        let levels = d.solver.xca.as_ref().unwrap().one_body_levels();
+        let (mut worst_g, mut worst_s) = (0.0f64, 0.0f64);
+        for mode in [0usize, 1] {
+            let g_ed = d.ed.greens_iw(mode, &d.nu);
+            let i = mode * 2 + mode;
+            for (k, &x) in d.nu.iter().enumerate() {
+                let z = Complex::new(0.0, x);
+                worst_g = worst_g.max((g[k][i] - g_ed[k]).abs());
+                let delta = Complex::new(v * v, 0.0) / (z - Complex::new(eps_b, 0.0));
+                let s_ed = z - levels[i] - delta - Complex::ONE / g_ed[k];
+                worst_s = worst_s.max((sigma[k][i] - s_ed).abs());
+            }
+        }
+        eprintln!(
+            "dimer, order {order}: max |G(i nu) - G_ed| = {worst_g:e}, max |Sigma(i nu) - Sigma_ed| = {worst_s:e}"
+        );
+        worst.push((worst_g, worst_s));
+    }
+    for k in 1..worst.len() {
+        assert!(
+            worst[k].0 < worst[k - 1].0 / 3.0,
+            "G(i nu) must improve by more than 3 per order: {worst:?}"
+        );
+        assert!(
+            worst[k].1 < worst[k - 1].1 / 3.0,
+            "Sigma(i nu) must improve by more than 3 per order: {worst:?}"
+        );
+    }
+    assert!(worst[2].0 <= 2e-3, "G(i nu) at the order 3: {worst:?}");
+    assert!(worst[2].1 <= 6e-3, "Sigma(i nu) at the order 3: {worst:?}");
+}
+
+/// The Matsubara frequencies are the fermionic ones, ascending; the
+/// frequency-axis entries need `Solver::Xca` and say so otherwise (the
+/// native solver at both of its orders).
+#[test]
+fn frequency_axis_entries_need_the_xca_solver() {
+    let (nt, ntau, beta, h, kt) = (4usize, 32usize, 5.0, 0.02, 5);
+    let nu = ImpuritySolver::matsubara_frequencies(beta, 3);
+    let want: Vec<f64> = (0..3)
+        .map(|n| (2 * n + 1) as f64 * std::f64::consts::PI / beta)
+        .collect();
+    assert_eq!(nu.len(), 3);
+    for (a, b) in nu.iter().zip(&want) {
+        assert!((a - b).abs() <= 1e-14, "{nu:?} against {want:?}");
+    }
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = SingleBand {
+        mu: 0.0,
+        u: vec![1.0; nt + 2],
+        eps_up: vec![-1.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    for order in [1usize, 2] {
+        let solver = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            Solver::Ppsc,
+            order,
+            hs.clone(),
+            ham.clone(),
+        );
+        let needs_xca = |e: String| e.contains("needs Solver::Xca");
+        assert!(
+            needs_xca(solver.get_gf_poles().err().expect("no pole form")),
+            "order {order}"
+        );
+        assert!(
+            needs_xca(solver.get_gf_iw(&nu).err().expect("no G(i nu)")),
+            "order {order}"
+        );
+        assert!(
+            needs_xca(solver.get_sigma_iw(&nu).err().expect("no Sigma(i nu)")),
+            "order {order}"
+        );
+    }
+}

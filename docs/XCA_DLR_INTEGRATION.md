@@ -5,6 +5,16 @@
 还没做的部分；M1 是平衡态费米浴的接入，之后加了玻色线（WP6）与关联函数（WP7）。
 实时 XCA 的讨论见 `docs/REALTIME_XCA_BATH.md`。
 
+> 2026-12-13 路径更新：本文说的 `xca_dlr` 是平衡态 DLR 引擎，现在在 `src/xca/` 里
+> （`src/xca_dlr/X` → `src/xca/X`，`xca_dlr::X` → `xca::X`；`linalg.rs` 提到了顶层的
+> `src/linalg.rs`，参照数据的读取器与测试一起在 `tests/units/xca/`）；
+> 桥接层 `src/xca_bridge.rs` → `src/xca/bridge.rs`；`src/solver.rs` 里的 XCA 接线
+> （`XcaSettings`、`xca_matsubara`、G 与关联函数的入口）搬到了 `src/xca/impurity.rs`，
+> `src/dmft.rs` 的 `run_equilibrium_xca_native` 搬到了 `src/xca/dmft.rs`；
+> 实时部分 `src/xca_rt` 并入了同一个目录；库内重型门脚本改名为
+> `scripts/xca_heavy_gates.sh`。指路引用已更新；标题、第 1 节和带日期的段落保留当时的名
+> 字（第 1 节的 `src/xca` 指 2026-12-02 删除的旧模块）。新增内容见第 9 节。
+
 ## 1. 结论
 
 - `Solver::Xca` 的平衡态现在全部走 `xca_dlr`（1 阶是 NCA 等价、2 阶是 OCA 等价、3 阶
@@ -34,7 +44,7 @@
   9.7e-5 → 6.1e-7 → 3.1e-9）与 `holstein_dimer_xca3_xca4_vs_ed`（重型门，约 11 秒：
   二聚体上 G 的 3、4 阶对含声子 ED，最大偏差 3.832509e-4、8.070901e-5；连同 1、2 阶是
   4.020649e-2 → 4.573012e-3 → 3.832509e-4 → 8.070901e-5）。实时路径的 3 阶及以上自 2026-12-11
-  起也接受玻色浴（链式求值器；此前拒绝）：门是 `src/xca_rt/tests.rs` 里参照递归与链式求值器
+  起也接受玻色浴（链式求值器；此前拒绝）：门是 `tests/units/xca/tests.rs` 里参照递归与链式求值器
   对本引擎的 `recursion_holstein_matches_xca_dlr_on_the_matsubara_axis`、
   `green_loop_holstein_matches_xca_dlr_on_the_matsubara_axis`、
   `chain_loops_with_phonons_match_the_reference`，以及对含声子 ED 的实时孪生
@@ -43,11 +53,15 @@
   2026-12-12 补：实时 2 阶两时核对玻色 G 闭环的符号规则已修正（在偶数扇区闭合的闭环此前
   反号，由含声子 ED 判定），门是 `two_band_atom_realtime_xca2_density_phonon_vs_ed`
   （重型门，约 4 分钟），见第 6 节与 `docs/REALTIME_XCA_BATH.md` 13.4 节的更新。
-  2026-12-13 补：原生 OCA 路径（`Solver::Ppsc`，`src/oca.rs`）的 G 单线顶点图在
+  2026-12-13 补：原生 OCA 路径（`Solver::Ppsc`，`src/ppsc/oca.rs`）的 G 单线顶点图在
   玻色线上的两处因子已按含声子 ED 修正。门：
   `two_band_atom_equilibrium_native_oca_density_phonon_vs_ed`（默认层）与
   `two_band_atom_realtime_native_oca_density_phonon_vs_ed`（重型门，约 3 分钟）。
   见第 6 节与 `docs/REALTIME_XCA_BATH.md` 13.4 节的更新。
+  2026-12-13 补：`Solver::Xca` 平衡态解的 Matsubara 轴接口（`get_gf_iw`、
+  `get_sigma_iw`、极点形式 `get_gf_poles`）由 `tests/units/xca/impurity_tests.rs` 的四
+  条默认层测试验证：原子极限 1–3 阶对闭式，二聚体上对 ED 的 Lehmann 和逐阶收敛。
+  极点形式不能当谱函数用，谱函数入口没有加（第 9.2 节）。
 - 一般算符的单时间关联函数 ⟨T A(τ)B(0)⟩：算符用算符串给出（与 `LocalHamiltonian::Terms`
   同一种表示），缺省集合 S_z–S_z、S_+–S_−、n–n（多带加 n_a–n_b）；对 TRIQS/xca 的
   Hubbard 原子参考 1.3e-10 / 6.5e-10（1、2 阶），对 ED 的误差 9.08e-2 → 3.98e-2（与
@@ -74,14 +88,14 @@
 1. **选择器与驱动**（`src/solver.rs`、`src/dmft.rs`、`src/io.rs`）：`ImpuritySolver::with_solver`
    选家族；`pp_step(MATSUBARA)`、`run_equilibrium*`、`run_start_window*`、`run_realtime*`
    的用法不变。
-2. **桥接层** `src/xca_bridge.rs`（新）：
+2. **桥接层** `src/xca/bridge.rs`（新）：
    - `Model`：把 `HilbertSpace` 与 `LocalHamiltonian` 散布成 `xca_dlr` 要的整块
      `H_loc` 与基本算符矩阵（`H_loc` 复用 `ed::hamiltonian_at`，`c_a` 由 `hs.ops`
      按态位掩码拼装）；
    - `evaluate`：`xca_dlr` 的函数在任意时刻求值；
    - `hybridization_on_grid` / `hybridization_on_basis`：nQIST 的杂化通道
      （每条一个标量 Δ）拼成 n×n 的 Δ(τ)，再用最小二乘拟合到 DLR 基
-     （`ImTimeOps::fit_coefs`，`src/xca_dlr/imtime.rs` 新增）；
+     （`ImTimeOps::fit_coefs`，`src/xca/imtime.rs` 新增）；
    - `Engine`：构造时就是原子态；`solve` 走"通道 → 基 → 可选压缩 → `xca_dlr` 自洽
       求解"；`write_back` 把 𝒢、Σ 求值回 ntau 网格；`pp_mu = e₀ + η₀ − η`；
    - `boson_on_basis`：nQIST 的 `BosonBath`（`d0`、`d0_cc`、顶点块）到 `xca_dlr` 的
@@ -92,7 +106,7 @@
       `xca_dlr` 的约定（−⟨T A B⟩，与 G 同号）翻成物理的 ⟨T A(τ)B(0)⟩。
 3. **`xca_dlr`** 只加了通用能力：任意采样点拟合 DLR 系数；带横线算符在不杂化的
    flavor 上是零算符时按算符自身的块结构跳过路径（原来报错）；自洽不收敛时的报错
-   带最后五步的差值；玻色线（`src/xca_dlr/boson.rs`）：每条线是一个额外的"flavor"
+   带最后五步的差值；玻色线（`src/xca/boson.rs`）：每条线是一个额外的"flavor"
    `n + j`、自成一类、只走前向（nQIST 的 `d0` 与 `d0_cc` 是两条通道，各带 ½），核函数
    表没有费米函数（`K_B(τ, ω) = e^{−ωτ}`，`K_B(0) = 1`），所以 TRIQS/xca 的分离规则
    原样适用；符号：1 阶与费米线相同，2 阶的交叉因子 (−1)^m 只在两条线都是费米线时
@@ -269,7 +283,7 @@ DMFT 循环因赝粒子自洽 200 次迭代不收敛而失败，`tests/ppsc_ref`
 | 参考算例 Hubbard 原子 β=50（1、2 阶）对 `xca_dlr` 直接解 | G 9.2e-12 / 2.1e-11，pp_mu ≤ 1.0e-11 |
 | 参考算例 e_g 金属涡 β=8（4 flavor，轨道间非对角杂化，flavor 置换）1 阶 | G 2.2e-11，pp_mu 1.2e-11 |
 | 原生 DMFT 驱动对适配器（半满 U=5，β=5；1、2 阶；AFM 交叉映射） | Gloc/Δ ≤ 2.4e-10，ρ ≤ 4.7e-11，pp_mu ≤ 1.2e-10；AFM 磁化 −0.387 |
-| 原生 DMFT 驱动对 `xca_dlr::dmft::BetheDmft`（参考算例 U=6，β=10，Λ=200） | G 1.2e-10（release 0.6 秒，重型门） |
+| 原生 DMFT 驱动对 `xca::dmft::BetheDmft`（参考算例 U=6，β=10，Λ=200） | G 1.2e-10（release 0.6 秒，重型门） |
 | `xca_dlr` 默认组 | 54 通过 / 0 失败 / 10 忽略（原 49 个全不变；拟合 5 个、玻色线 1 个） |
 | lib 套件（分派后的代码） | 288 通过 / 0 失败 / 29 忽略；M1 回归 291 通过 / 0 失败 / 31 忽略 |
 | Holstein：引擎对原生 NCA / OCA + Holstein（单带，ω₀ = 0.7，g = 0.5，ntau 256） | G 5.7e-9 / 6.2e-9，Σ 2.1e-9 / 2.4e-9，ρ 2.0e-9 / 3.0e-9，pp_mu 1.4e-9 / 1.9e-9 |
@@ -377,23 +391,26 @@ U = 3、J = 0.4。时间取 5 次重复里最好的一次（单次超过 3 秒�
 | `tests/threeband_dimer::threeband_dimer_realtime_xca3_vs_ed`（默认忽略，登记在 `scripts/heavy_gates.list`，release 约 170 分钟） | 实时 3 阶：密度型三带二聚体、J 淬火、链式求值器能接受的最小网格 (nt, ntau) = (6, 64)，不带定常性腿；同一道门里先跑 2 阶再跑 3 阶，要求 3 阶的淬火误差至少比 2 阶小 10 倍（实测 3.529e-4 → 1.455e-5，24 倍），3 阶自身的预算 1e-4。耗时构成：2 阶 11 分钟，3 阶的平衡态 31 分钟、实时传播 101 分钟、与 ED 的比较 29 分钟。 |
 | `ppsc_ref` 两个 Holstein Xca 门 | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数与轨迹只报告 |
 | `solver.rs` 的 `realtime_gf_closure_of_order3_is_built_on_order2`（原名 `realtime_gf_closure_same_for_order2_and_order3`） | `#[ignore]`：release 35–68 秒（两次实测），debug 约 6.5 分钟（在 128 个虚时点上算一个实时步的 1、2、3 阶 G）。2026-12-12 修订：原断言“3 阶与 2 阶的 G 逐位相等”来自一套实时核通用于各阶的时期，求解器显式分流后不再成立——3 阶是截至 3 阶的 XCA 级数，比 2 阶多出三线图。现断言 3 阶建在 2 阶的闭包之上：3 阶自己的部分存在，且不到 2 阶部分的十分之一（实测 2.052e-3 对 3.907e-2，比值 5.25e-2）。夹具的虚时网格由 12 点提到 128 点：链式求值器的预检要求至少 65 点。同一组传播子上，原生 NCA 与 XCA 1 阶的 G 逐位相同，原生 OCA 与 XCA 2 阶只差 1.1e-16。 |
-| `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：夹具只有 8 个虚时点，早于 DLR 引擎（要求 `ntau >= beta xca_w_max`，这里至少 50 个）；忽略理由已于 2026-12-10 更正 |
+| `solver.rs` 的 `equilibrium_xca_m3_holstein_gf_smoke` | `#[ignore]`：夹具只有 8 个虚时点，早于 DLR 引擎（要求 `ntau >= beta xca_w_max`，这里至少 50 个）；忽略理由已于 2026-12-10 更正；2026-12-13 删除，同样的内容由 `holstein_dimer_xca3_xca4_vs_ed` 对含声子 ED 覆盖 |
 | `tests/ppsc_ref` 的 XCA 门（除 prb96 与三带） | `Tol::DLR`：收敛量 1e-6 内一致，迭代次数、err 序列、前两次迭代的分量只报告 |
 | `tests/ppsc_ref::three_band_xca_matches_reference` | `Tol::REF_GRID.scaled(2000.0)`：对参考在 2e-3 内断言（绝对带；实测最大 1.16e-3），轨迹只报告；另断言 DLR 值是原生核的网格收敛极限——原生核从 ntau 64 加密到 128 后离 DLR 值至少近 20 倍且在 5e-6 内（实测 3.46e-5 → 1.03e-6）。把杂质自洽容差放宽到 1e-3 时该断言失败 |
 | `tests/ppsc_ref::two_band_xca_oca_matches_reference`（新重型门，`scripts/heavy_gates.sh`；参考在 ntau 64） | 自校准：原生 OCA 的平衡态 E_int 从 ntau 64 到 128 离 DLR 值至少近 16 倍且 128 上 ≤ 2e-5（实测 2.01e-4 → 6.5e-6）；全轨迹对参考在 5e-4 内断言（`Tol::REF_GRID.scaled(500.0)`，绝对带，实测最大 2.3e-4），轨迹只报告。按 DLR 容差断言时在 E_int 处失败；自校准拿 1 阶的 DLR 值时失败（release 21 分钟，有负载） |
 | `tests/ppsc_ref::three_band_xca_oca_matches_reference`（重型门，登记在 `scripts/heavy_gates.list`；参考在 ntau 40，门在 ntau 64） | 轨迹对参考在 5e-3 内、平衡态行在 3e-4 内断言（`Tol::REF_GRID.scaled(5000.0)` 与 `eq_scale = Some(300.0)`；实测实时 n 3.08e-3、平衡态 d 1.70e-4），轨迹只报告；无自校准（原生 OCA 在更细的三带网格上要一天）。带由默认层的 `three_band_xca_oca_bands_cover_the_measured_rows` 对着实测行核对（三处扰动各失败一次）。必须 `xca_w_max = 12`：默认截止下 2 阶自洽停在 3e-10。release 5.7 小时（20460 秒，有负载）；实测是只报告模式下的运行，断言形式下尚未整跑 |
 | `tests/ppsc_ref::three_band_xca_refined_grid_matches_native`（新重型门，`scripts/heavy_gates.sh`） | Xca 与原生核同在 ntau 256：平衡态 d ≤ 2e-7，START n ≤ 5e-6、Q ≤ 3e-6，实时行在打印分辨率内（release 53 秒） |
 | `tests/ppsc_ref::prb96_xca_photodoping_matches_reference` | 保持机器精度（`w_max = 30`），通过 |
+| `tests/units/xca/impurity_tests.rs` 的四条 Matsubara 轴测试（默认层，release 合计约 1.5 秒，debug 最慢 16.7 秒） | 极点形式在虚时网格上逐位复现 G；原子极限（U = 1、`eps_d = -1`、β = 5，无浴）1–3 阶的 `G(i nu)` 对闭式 Lehmann 和 2.5e-10、`Sigma(i nu)` 对闭式 1.2e-8，高频极限是 Hartree 项 `U n_d`；单带二聚体（U = 1，浴能级 0.5，V = 0.4，`ntau = 128`）上对 ED 的 Lehmann 和：`G(i nu)` 8.1e-2 → 4.1e-3 → 8.4e-4，`Sigma(i nu)` 1.6e-1 → 1.8e-2 → 2.4e-3（1、2、3 阶），逐阶至少好 3 倍，3 阶的预算 2e-3 与 6e-3；非 Xca 求解器返回错误（第 9.2 节） |
+| `tests/xca_dmft::xca_order3_equilibrium_dmft_converges`（重型门，登记在 `scripts/heavy_gates.list`，release 约 1 分钟） | 自 `65c3384`（2026-12-01）起它在第一步 `pp_step` 就 panic：夹具的虚时点数是 48，而引擎要求 `ntau >= beta xca_w_max`（默认截止下至少 50）。夹具改成 50 后，DMFT 循环 19 步收敛到 3.72e-3（预算 5e-3）。此前它既被忽略又没有登记，所以没有被发现（第 9.3 节） |
+| `tests/xca_twoband_dimer::kanamori_dimer_realtime_oca_stationarity_converges_with_ntau`（重型门，登记在 `scripts/heavy_gates.list`，release 约 35 秒） | 定常态漂移随虚时网格收敛，取代两条写着"超出容差"的诊断（`kanamori_dimer_realtime_oca_short_grid_vs_ed`、`kanamori_dimer_realtime_oca_stationarity_fine_grid`）：24 点上 < 1e-4 且大于 48 点漂移的 10 倍，48 点上 < 1e-6。实测（OCA 2 阶，`nt = 6`，6 步内的最大漂移，密度型 / Kanamori）24 点 5.15e-6 / 6.04e-6，48 点 1.28e-7 / 1.93e-7，96 点 5.69e-8 / 6.64e-8：网格翻倍漂移降到约 1/31–1/40，是离散误差（第 9.3 节） |
 
 重型门的跑法：`scripts/heavy_gates_par.sh` 用 4 个并行进程跑
 `scripts/heavy_gates.list` 里的重型门（清单与 `heavy_gates.sh` 共用；2026-12-13 起为
-35 道。下面的耗时是清单为 22 道时的实测：并行约 4–6 小时，顺序约 15 小时）。
+39 道。下面的耗时是清单为 22 道时的实测：并行约 4–6 小时，顺序约 15 小时）。
 `--dry-run` 看队列与测试二进制的
 sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 脱离运行，`--jobs N` 限进程数，
 位置参数是 `target::test` 的子串（逗号分隔多个，例如 `xca_oca,three_band_xca_refined` 选出 5 道 Xca 门）；
 机器上已有测试进程、总数会超过 4 时拒绝启动（`--allow-busy` 覆盖）。运行目录
 `<target>/heavy_gates_par/<时间戳>/`（`results.tsv`、`events.log`、`binaries.txt`、每门一个日志）。
-`scripts/xca_dlr_heavy_gates.sh` 仍是顺序脚本（13 道，约 5 小时）。
+`scripts/xca_heavy_gates.sh` 仍是顺序脚本（13 道，约 5 小时）。
 2026-12-12 更正：该脚本现在列出 31 道库内重型门（`src/xca_dlr` 的 10 道，加上
 `xca_bridge` 2 道、`dmft` 1 道、`xca_rt` 18 道）；“13 道、约 5 小时”已过时，
 全部跑完的耗时没有重测。
@@ -402,7 +419,7 @@ sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 
 
 - 实时 3 阶及以上：`Solver::Xca` 默认报错，`rt_xca_m3` 路线保留但不再由构造函数启用。
   2026-12-12 更正：已不成立。实时路径的 3 阶及以上走链式求值器
-  （`src/xca_rt/chain.rs`），`Solver::Xca` 不再报错；源码里已无 `rt_xca_m3`。
+  （`src/xca/chain.rs`），`Solver::Xca` 不再报错；源码里已无 `rt_xca_m3`。
   对 ED 的门：单带 `singleband_dimer_realtime_xca3_vs_ed` 与
   `singleband_dimer_realtime_xca4_vs_ed`、两带 `kanamori_dimer_realtime_xca3_vs_ed`、
   含声子的 `holstein_dimer_realtime_xca3_vs_ed`；三带 3 阶的实时算例见
@@ -411,7 +428,7 @@ sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 
   `Solver::Xca` 的实时 1、2 阶默认调用原生 NCA/OCA 的实时核（`update_sigma` 的实时分支，
   开关全关时），待做实时时再处理。
   2026-12-12 更正：已不成立。实时工作已续做；`Solver::Xca` 的实时自能走
-  `set_sigma_tstp_xca`，G 走 `get_spgf_xca`：1、2 阶用 `src/xca_rt` 自己的两时间线核，
+  `set_sigma_tstp_xca`，G 走 `get_spgf_xca`：1、2 阶用 `src/xca` 自己的两时间线核，
   3 阶及以上用链式求值器；原生 NCA/OCA 的实时核只在 `Solver::Ppsc` 下使用。
 - 玻色线的未做项：非 Einstein 的玻色浴、DLR 原生驱动（`run_equilibrium_xca_native`）
   带玻色浴都没有做；偶算符关联函数里“费米线越过外部线并同时带玻色线”的符号没有单独
@@ -430,8 +447,8 @@ sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 
 
 ## 8. 位置
 
-- 代码：`src/xca_bridge.rs`、`src/solver.rs`（`XcaSettings`、`xca_matsubara`、`get_correlator`）、
-  `src/dmft.rs`（`run_equilibrium_xca_native`）、`src/io.rs`、`src/xca_dlr/{boson,imtime,evaluator,solver}.rs`；
+- 代码：`src/xca/bridge.rs`、`src/xca/impurity.rs`（`XcaSettings`、`xca_matsubara`、`get_correlator`）、
+  `src/xca/dmft.rs`（`run_equilibrium_xca_native`）、`src/io.rs`、`src/xca/{boson,imtime,evaluator,solver}.rs`；
   示例 `examples/xca_equilibrium_correlators.rs`。
 - 回退点（命名快照）：`pre-xca-dlr-integration`、`pre-hamiltonian-*`、`pre-observable-terms`、
   `pre-xca-bridge-scatter`、`pre-xca-bridge-hyb`、`pre-xca-engine`、`pre-solver-xca-engine`、
@@ -441,3 +458,106 @@ sha256，`--status [目录]` 看结果、在跑与排队的门，`--background` 
   `pre-xca-examples-docs`、`pre-ppsc-ref-three-band-grid`、`pre-xca-normalization-setting`、`xca-normalization-green`、`pre-heavy-gates-par`、`pre-xca-wmax-check`、`xca-wmax-check-green`（快照栈上限 20，更早的被挤掉）。
 - 本轮后台日志：`/tmp/opencode/nqist_ckpt/xca_int/`（`m1_regression/`、`m2_regression/`、`heavy_C/`）；
   三带网格误差的诊断程序在 `scratch_diag/`（不改仓库，对仓库做路径依赖）。
+
+## 9. 2026-12-13：目录重组、Matsubara 轴接口与补充的门
+
+### 9.1 目录重组
+
+XCA 的三个部分合并为平铺的 `src/xca/`（只有一层）：`src/xca_rt` 的实时核
+（`twotime.rs`、`eval1.rs`、`eval2.rs`、`eval2m.rs`、`arc.rs`、`chain.rs`、
+`skeleton.rs`、`green.rs`、`recursion.rs`、`quad.rs`）、`src/xca_dlr` 的平衡态引擎（各
+文件同名）和桥接层（`src/xca_bridge.rs` → `src/xca/bridge.rs`）。
+`solver.rs` 里的 XCA 接线（`XcaSettings`、引擎的建立与截止、平衡态步、实时自能步、网格
+预检、G 与关联函数的入口）搬到了 `src/xca/impurity.rs`，`run_equilibrium_xca_native` 搬
+到了 `src/xca/dmft.rs`。原生 NCA/OCA 进了 `src/ppsc/`（`nca.rs`、`oca.rs`），
+`src/ipt.rs`、`src/ed.rs` 各自成目录（`src/ipt/mod.rs`、`src/ed/mod.rs`）。
+两家共用的代码提到了顶层：参照族的求积原语与块读取共 16 个函数在 `src/quad.rs`（库内可
+见），矩阵运算、`lu_solve` 与矩阵求逆 `invert` 在 `src/linalg.rs`（`lu_solve` 公
+开）。26 个大型测试文件搬到了 `tests/units/`，仍作为所测模块的单元测试编译，测试名不
+变。库内重型门脚本改名为 `scripts/xca_heavy_gates.sh`。
+
+公开路径的变化：`nqist::nca` → `nqist::ppsc::nca`，`nqist::oca` → `nqist::ppsc::oca`，
+`nqist::xca_dlr::*` → `nqist::xca::*`（`lu_solve` 例外，现在是
+`nqist::linalg::lu_solve`），`nqist::xca_bridge` → `nqist::xca::bridge`，
+`nqist::solver::XcaSettings` → `nqist::xca::XcaSettings`；`nqist::ed`、`nqist::ipt` 不
+变。旧的公开路径不再保留再导出。
+
+### 9.2 Matsubara 轴接口
+
+`Solver::Xca` 的平衡态解现在有四个入口（`src/xca/impurity.rs`），都只对 `Solver::Xca`
+成立，其余求解器返回错误：
+
+- `ImpuritySolver::matsubara_frequencies(beta, count)`：
+  `nu_n = (2n + 1) pi / beta`，升序。
+- `get_gf_poles()`：G 的极点形式 `G(i nu) = sum_k c_k / (i nu - om_k)`，每个极点一个
+  `n x n` 的留数矩阵（行湮灭、列产生，模式 `spin * norb + orb`）。
+  留数是 G 在 DLR 节点上的值经 `vals2coefs` 得到的系数，极点是 DLR 频率
+  （`Engine::green_poles`）；`SumOfPoles::value(z)`
+  是解析延拓，`imtime` 回到 `G(tau)`。
+- `get_gf_iw(&nu)`：给定的 Matsubara 频率上的 `G(i nu)`，每个模式一行。
+- `get_sigma_iw(&nu)`：`Sigma(i nu) = i nu - h - Delta(i nu) - G(i nu)^(-1)`，其中 `h`
+  是 `H_loc` 在单粒子态上的块（含 `-mu` 和固定模型自带的 Hartree 平移，例如单带的
+  `eps_d - U / 2`），`Delta` 是引擎拟合好的杂化极点形式
+  （`Engine::hybridization_poles`）。它是按 Dyson 方程
+  定义的自能，原子极限的高频极限是 Hartree 项 `U n_d`。
+参照一侧 `EdReference::greens_iw(mode, &nu)` 给出精确解的 Lehmann 和，与
+`spectral_function`、`greens_tau` 共用同一组权重。
+验证在 `tests/units/xca/impurity_tests.rs`（默认层，四条测试，release 合计 1.5 秒，
+debug 最慢的一条 16.7 秒）：
+
+- `pole_form_reproduces_the_green_function_on_the_grid`：
+  极点形式在虚时网格上复现 G，最大差 0。
+- `sigma_iw_of_the_atom_is_the_closed_form_at_every_order`：原子极限（U = 1、
+  `eps_d = -1`、β = 5，无浴）在 1、2、3 阶完全相同；`G(i nu)` 对闭式的 Lehmann
+  和 2.5e-10，`Sigma(i nu)` 对闭式 `n U (i nu - h) / (i nu - h - (1 - n) U)` 1.2e-8；
+  `nu = 49.6` 处 `Sigma` 是 0.08155 − 0.0015i，Hartree 项 `U n_d` 是 0.08154。
+- `gf_iw_and_sigma_iw_approach_the_lehmann_reference_with_the_order`：
+  单带二聚体（U = 1，`eps_d = -1`，浴能级 0.5，V = 0.4，只耦合自旋向上，
+  `ntau = 128`，40 个 Matsubara 频率）上对 ED 的 Lehmann 和：`G(i nu)` 的最大偏
+  差 8.1e-2 → 4.1e-3 → 8.4e-4，`Sigma(i nu)` 1.6e-1 → 1.8e-2 → 2.4e-3（1、2、3 阶），逐
+  阶至少好 3 倍；3 阶的预算是 2e-3 与 6e-3。
+- `frequency_axis_entries_need_the_xca_solver`：Matsubara 频率本身；
+  原生求解器的 1、2 阶在三个入口上都返回"needs Solver::Xca"。
+
+**极点形式不是谱函数**（实测；谱函数入口没有加）。把极点形式直接延拓到实轴、取
+`-Im G(omega + i eta) / pi`，总权重是对的（二聚体上 0.996798，精确解 0.996802），但有负
+权重：在 `eta = 0.1` 处与精确谱的 L1 距离是 0.97 / 1.00 / 0.98（1、2、3 阶），
+`eta = 0.5` 处 0.18 / 0.11 / 0.09，要到 `eta >= 0.75`（β = 5）才没有负值，而那样已分辨
+不开间距为 1 的能级。DLR 极点是表示用的节点，不是物理极点。换用对 `G(tau)` 的非负最小二
+乘拟合也没有做成：原型在 0.0005 步长的极点网格上不收敛。自检里 4 根 stick 恰在格点上
+（精确解的残差 4.9e-16），Lawson–Hanson 停在 1.65e-7（梯度容
+差 1e-12）、1.84e-8（1e-14）、3.58e-9（1e-16，400 次迭代、19 秒），输出的是 8 根被抹开
+的 stick；此时拟合谱与真解在格点上的 G 值最大只差 4.8e-8，即正定谱在 1e-7 的拟合水平上
+仍不唯一（`eta = 0.1` 处的 L1 差别估计在 0.01–0.2）。谱函数走哪条路线（对极点位置做非线
+性精修、Padé、最大熵，或实时传播后做傅里叶变换）待定。
+
+### 9.3 补充与修复的门
+
+- 新登记 7 道，各经门脚本跑过一次。库内 4 道（`scripts/xca_heavy_gates.sh`）：
+  `realtime_gf_closure_of_order3_is_built_on_order2`（72 秒）、
+  `chain_loops_with_phonons_converge_to_the_reference`（73 秒）、
+  `even_pair_loops_with_phonons_converge_to_the_reference`（13 秒）、
+  `chain_correlator_loops_with_phonons_converge_to_the_reference`（399 秒）。
+  集成 3 道（`scripts/heavy_gates.list`）：`ipt_quench_gates`（59 秒）、
+  `two_band_xca_is_the_grid_converged_native_oca_limit`（890 秒）、
+  `xca_order3_equilibrium_dmft_converges`（47 秒）。`scripts/xca_heavy_gates.sh` 现
+  列 35 道，`scripts/heavy_gates.list` 现列 39 道。
+- 修复 `tests/xca_dmft::xca_order3_equilibrium_dmft_converges`：
+  它自 `65c3384`（2026-12-01，把平衡态 Xca 路由到 DLR 引擎）起就在第一步 `pp_step`
+  panic：夹具的虚时点数是 48，而引擎要求 `ntau >= beta xca_w_max`（默认截止下至
+  少 50）。夹具改成 50 后 DMFT 循环 19 步收敛到 3.72e-3（预算 5e-3）。
+  它此前既被忽略又没有登记，所以一直没有被发现。
+- `tests/xca_twoband_dimer` 里两条写着"超出容差"的诊断
+  （`kanamori_dimer_realtime_oca_short_grid_vs_ed`、
+  `kanamori_dimer_realtime_oca_stationarity_fine_grid`）换成了收敛门
+  `kanamori_dimer_realtime_oca_stationarity_converges_with_ntau`。24 个虚时点上的定常态
+  漂移是虚时离散误差，不是缺陷：同一模型、同为 OCA 2 阶、`nt = 6`、6 步内的最大漂移，密
+  度型 / Kanamori 在 24 点
+  是 5.15e-6 / 6.04e-6，48 点 1.28e-7 / 1.93e-7，96 点 5.69e-8 / 6.64e-8，网格翻倍漂移
+  降到约 1/31–1/40；48、96 点上是 `h = 0.05` 的实时离散底噪。门要求 24 点 < 1e-4 且大
+  于 48 点漂移的 10 倍，48 点 < 1e-6。
+- 删除 `equilibrium_xca_m3_holstein_gf_smoke`：夹具只有 8 个虚时点，早于 DLR 引擎的网格
+  要求；同样的内容由 `holstein_dimer_xca3_xca4_vs_ed` 对含声子 ED 覆盖。
+- `NQIST_SKIP_OCA_SIGMA`、`NQIST_SKIP_OCA_GF` 只在 debug 构建里生效，release 构建里若存
+  在会报告"已忽略"；实时 DMFT 循环在打开
+  `NQIST_PROGRESS` 时每一步的进度行带上自洽残差 `err=`。

@@ -15,8 +15,8 @@ use nqist::dmft::get_pp_ints;
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hilbert::{SectorClass, build};
 use nqist::solver::{ImpuritySolver, Solver};
-use nqist::xca_bridge::Operator;
-use nqist::xca_dlr::grid::kernel;
+use nqist::xca::bridge::Operator;
+use nqist::xca::grid::kernel;
 
 const BETA: f64 = 50.0;
 const NTAU: usize = 512;

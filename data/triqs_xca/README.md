@@ -2,7 +2,7 @@
 
 Reference data generated with [TRIQS/xca](https://github.com/TRIQS/xca)
 (commit `35b0c59`, v0.1.0, `BlockSparseSolver`) for the tests of
-`src/xca_dlr`, the equilibrium XCA on the DLR grid that is ported after
+`src/xca`, the equilibrium XCA on the DLR grid that is ported after
 it. The tests compare the nQIST implementation with these numbers; they
 do not run TRIQS/xca.
 
@@ -89,7 +89,7 @@ Benchmarks of the compression of a hybridization to a few poles, which
 TRIQS/xca performs before every impurity solve of second order and above
 (`fit_hybridization`, adapol's `TriqsDLRCompression`; see section 2.1 of
 `SPEC.md`). Each bath is one directory with everything adapol computed for
-it, so that every step of the nQIST port (`src/xca_dlr/compress.rs`) can
+it, so that every step of the nQIST port (`src/xca/compress.rs`) can
 be compared:
 
 | file | content |
@@ -154,17 +154,17 @@ errors between 1.6e-11 and 5.2e-9.
 
 | test | data |
 |---|---|
-| `xca_dlr::grid`, `xca_dlr::imtime` | `dlr/`; the imaginary-frequency nodes of `dmft_*` (`nu.txt`) and `compress/*` (`Z.txt`) |
-| `xca_dlr::compress` | `compress/` |
-| `xca_dlr::sectors` | `G0_nodes`, `eta0`, `H_loc`, `fundamental_*` of `dimer/beta16`, `eg_disc/beta16` and `triangle/beta5` |
-| `xca_dlr::hyb`, `xca_dlr::evaluator` | inputs and `bare/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_metal/beta8`, `triangle/beta5` |
-| `xca_dlr::solver` | `sc/` and `ed/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_disc/beta2`, `hubbard/beta50`, `triangle/beta5`, and `dimer/beta16/dyson` |
-| `xca_dlr::solver` (normalization) | `norm/` of `dimer/beta16` and `hubbard/beta50` |
-| `xca_dlr::solver` (correlator) | `hubbard/beta50/corr` |
-| `xca_dlr::analytic` (tests only) | inputs and `bare/` of `dimer/beta2`, `triangle/beta5`; the closed forms of `analytic_diagrams.py` of TRIQS/xca |
-| `xca_dlr::dmft` | `dmft_single/beta10/sc/m1..m3`, `dmft_two/beta5/sc/m1..m3` |
+| `xca::grid`, `xca::imtime` | `dlr/`; the imaginary-frequency nodes of `dmft_*` (`nu.txt`) and `compress/*` (`Z.txt`) |
+| `xca::compress` | `compress/` |
+| `xca::sectors` | `G0_nodes`, `eta0`, `H_loc`, `fundamental_*` of `dimer/beta16`, `eg_disc/beta16` and `triangle/beta5` |
+| `xca::hyb`, `xca::evaluator` | inputs and `bare/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_metal/beta8`, `triangle/beta5` |
+| `xca::solver` | `sc/` and `ed/` of `dimer/beta16`, `dimer/beta2`, `eg_disc/beta16`, `eg_disc/beta2`, `hubbard/beta50`, `triangle/beta5`, and `dimer/beta16/dyson` |
+| `xca::solver` (normalization) | `norm/` of `dimer/beta16` and `hubbard/beta50` |
+| `xca::solver` (correlator) | `hubbard/beta50/corr` |
+| `xca::analytic` (tests only) | inputs and `bare/` of `dimer/beta2`, `triangle/beta5`; the closed forms of `analytic_diagrams.py` of TRIQS/xca |
+| `xca::dmft` | `dmft_single/beta10/sc/m1..m3`, `dmft_two/beta5/sc/m1..m3` |
 
-`xca_dlr::solver` also checks the solutions against the exact
+`xca::solver` also checks the solutions against the exact
 diagonalization: on the dense grid the error of `G` against `ed/` must
 fall from order to order and must equal the error recorded for the
 reference (dimer `beta16`: 1.30e-2, 3.51e-3, 8.03e-4, 1.79e-4; dimer
@@ -173,7 +173,7 @@ reference (dimer `beta16`: 1.30e-2, 3.51e-3, 8.03e-4, 1.79e-4; dimer
 `beta50`: 5.53e-2, 1.14e-2, 3.03e-3; triangle `beta5`: 3.08e-2, 2.71e-3,
 3.78e-4).
 
-`xca_dlr::dmft` compares the DMFT loop itself for the single-band
+`xca::dmft` compares the DMFT loop itself for the single-band
 orders `1..=3` and the two-band orders `1..=2`; the deviations lie within
 the convergence of both DMFT solutions (`G` within 4e-8, the self-energy
 within 1.5e-7, the hybridization on the Matsubara nodes within 3e-6
@@ -191,7 +191,7 @@ converged to 5.1e-10: 5.1e-10 for the pseudo-particle propagator,
 6.5e-10 for `G`, 1.8e-15 for the self-energy, and at most 1.9e-9 for `G`
 on the Matsubara nodes and the observables.
 
-`xca_dlr::compress` compares the port with the compression benchmarks:
+`xca::compress` compares the port with the compression benchmarks:
 the sample values and the quadrature to 2.7e-16 and 1.4e-16; the
 residues fitted on adapol's poles to 1.2e-12, with the errors equal to
 seven digits; the AAA step by step (the same support and fitting points
@@ -242,7 +242,7 @@ reference to 3.2e-14 (bare, every topology of the orders 1-3) and to
 6.3e-10 (self-consistent, relative), and `-C` approaches the exact
 `<T O O>` order by order: 9.1e-2, 4.0e-2, 9.8e-3 on the dense grid.
 
-`xca_dlr::analytic` (compiled for the tests only) evaluates every bare
+`xca::analytic` (compiled for the tests only) evaluates every bare
 diagram as the exact ordered-time integral of the operator chain in the
 eigenbasis of `H_loc`: no DLR nodes, no coefficients, no convolutions. It
 reproduces the hand-derived closed forms of the analytic test of TRIQS/xca
@@ -261,8 +261,8 @@ on the triangle (a complex Hermitian `H_loc`, complex eigenvectors) to
 The tests of the highest orders, the normalization schemes, the closed
 form at the highest orders and of the DMFT loops, with and without
 hybridization compression, are `#[ignore]` and run in release mode:
-`cargo test --release --lib xca_dlr -- --ignored --nocapture`, or one
-after another with timings through `scripts/xca_dlr_heavy_gates.sh`
+`cargo test --release --lib xca:: -- --ignored --nocapture`, or one
+after another with timings through `scripts/xca_heavy_gates.sh`
 (`--list`, `--status`, `--background`, `--frozen`, `<filter>`). The
 script lists the ten gates with their run times. The two-band order-3
 loop with compression

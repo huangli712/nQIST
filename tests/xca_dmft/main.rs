@@ -16,18 +16,20 @@ use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 use nqist::dmft::set_bwd_from_fwd_mat;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
-use nqist::nca::{GfVertex, Hybridization};
+use nqist::ppsc::nca::{GfVertex, Hybridization};
 use nqist::solver::ImpuritySolver;
 
 const BETA: f64 = 5.0;
-const NTAU: usize = 48;
+// the DLR engine of Solver::Xca needs ntau >= beta * xca_w_max = 50 at the
+// default cutoff
+const NTAU: usize = 50;
 const NT: usize = 8;
 const MIXING: f64 = 0.7;
 const ERRMAX: f64 = 5.0e-3;
 const ITERMAX: usize = 40;
 
 #[test]
-#[ignore = "release recommended: cargo test --release --test xca_dmft -- --ignored"]
+#[ignore = "about 1 min in release; registered in scripts/heavy_gates.list"]
 #[allow(clippy::needless_range_loop)]
 fn xca_order3_equilibrium_dmft_converges() {
     let hs = build(1, SectorClass::SpinResolved);

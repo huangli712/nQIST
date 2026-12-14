@@ -30,7 +30,7 @@ use nqist::ed::{BathCoupling, EdReference, PhononCoupling, PhononSpec};
 use nqist::hamilton::LocalHamiltonian;
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{HilbertSpace, SectorClass, build};
-use nqist::nca::{BosonBath, GfVertex, Hybridization};
+use nqist::ppsc::nca::{BosonBath, GfVertex, Hybridization};
 use nqist::solver::{ImpuritySolver, Solver};
 
 const BETA: f64 = 5.0;
@@ -996,7 +996,7 @@ fn holstein_dimer_xca3_xca4_vs_ed() {
 type Terms = Vec<(Complex, Vec<(usize, bool)>)>;
 
 /// The terms of the default correlators on the fermion modes of the ED,
-/// in the order of `nqist::xca_bridge::default_correlators`:
+/// in the order of `nqist::xca::bridge::default_correlators`:
 /// `(name, O, O')` of `<T O(tau) O'(0)>`.
 fn correlator_terms() -> Vec<(String, Terms, Terms)> {
     let (one, half) = (Complex::ONE, Complex::new(0.5, 0.0));
@@ -1281,7 +1281,7 @@ fn tut_boson_bath(hs: &HilbertSpace, g: f64) -> BosonBath {
     for tstp in 0..=(NT as i64) {
         nqist::boson::set_bwd_from_fwd_boson_tstp(tstp, &mut d0_cc, &d0);
     }
-    let density = nqist::xca_bridge::Operator::density(hs).expect("the total density");
+    let density = nqist::xca::bridge::Operator::density(hs).expect("the total density");
     let blocks = density
         .blocks
         .iter()
@@ -1312,9 +1312,9 @@ fn density_coupled_setup(
         hs.clone(),
         tut_ham(NT + 2),
     );
-    solver.set_xca_settings(nqist::solver::XcaSettings {
+    solver.set_xca_settings(nqist::xca::XcaSettings {
         w_max: TUT_W_MAX,
-        ..nqist::solver::XcaSettings::DEFAULT
+        ..nqist::xca::XcaSettings::DEFAULT
     });
     solver.solve_atomic();
     solver.set_boson_bath(Some(tut_boson_bath(&hs, g)));
@@ -1585,7 +1585,7 @@ fn two_band_density_phonon(gvec: &[f64]) -> PhononSpec {
 /// even and the odd sectors alike).
 fn density_bath(hs: &HilbertSpace, nt: usize, ntau: usize, h: f64, g: f64) -> BosonBath {
     let mut bath = boson_bath(hs, nt, ntau, h, &vec![g; nt + 2]);
-    bath.blocks = nqist::xca_bridge::Operator::density(hs)
+    bath.blocks = nqist::xca::bridge::Operator::density(hs)
         .expect("the total density")
         .blocks
         .iter()
@@ -1689,7 +1689,7 @@ fn two_band_atom_run(
 #[ignore = "about 4 min in release; registered in scripts/heavy_gates.list"]
 fn two_band_atom_realtime_xca2_density_phonon_vs_ed() {
     use nqist::ed::{EdEvolution, hamiltonian_at_phonon};
-    use nqist::xca_bridge::Operator;
+    use nqist::xca::bridge::Operator;
 
     let (h_rt, nt_rt, ntau) = (0.025, 24usize, 128usize);
     let hs = build(2, SectorClass::SpinResolved);

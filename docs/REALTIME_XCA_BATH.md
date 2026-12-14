@@ -1,9 +1,16 @@
 # 实时 XCA 的浴表示：讨论结论与截断奇异值分解路线（2026-11-29 → 11-30）
 
 > 状态说明：本文记录讨论当时的结论和实测数字。代码与测试才是当前能力的唯一事实来源
-> （`src/xca_rt/twotime.rs`、`eval1.rs`、`eval2.rs`、`eval2m.rs`，测试 `cargo test --lib xca_rt::`）。
+> （`src/xca/twotime.rs`、`eval1.rs`、`eval2.rs`、`eval2m.rs`，测试 `cargo test --lib xca::`）。
 > 标注"估计"的数字没有实测，其余数字都来自本轮的运行输出。逐次开发日志在
 > `docs/FEASIBILITY.md`，本文不重复。
+
+> 2026-12-13 路径更新：`src/xca_rt` 已与平衡态的 `src/xca_dlr`、桥接层 `src/xca_bridge.rs` 合并为平铺的
+> `src/xca/`，实时部分的文件名不变（`twotime.rs`、`eval1.rs`、`arc.rs`、`chain.rs`、`skeleton.rs` 等）；
+> `src/oca.rs` 在 `src/ppsc/` 下，`src/ed.rs` 是 `src/ed/mod.rs`；单元测试搬到了 `tests/units/`，本文说的
+> `xca::tests` 是 `tests/units/xca/tests.rs`；库内重型门脚本改名为 `scripts/xca_heavy_gates.sh`。
+> 本文的指路引用已改成新路径；带日期的各节里作为当时名字出现的 `xca_rt`、`xca_dlr`、`src/xca`（指 2026-12-02
+> 删除的旧模块）以及已删除的 `fit.rs`、`soe.rs` 保持原样。
 
 ## 0. 一句话结论
 
@@ -29,7 +36,7 @@ DLR 属于虚时轴，`src/xca_dlr` 只有图求值那一半能搬到实时；�
 - `grid.rs` / `imtime.rs`：DLR 的压缩靠虚时核的衰减与费米函数的结构，实时核只振荡不衰减。
   长度 T、带宽 W 的窗口大约需要 W·T/π 项（估计，按 Nyquist 判据与网格点数同量级）。
 - 系数空间的闭式卷积：实时传播子是两时间对象 G(t,t')，只能对历史求积；
-  `src/xca_rt/quad.rs` 用的就是 Gregory 权重，与旧的等距网格实现是同一种代价结构。
+  `src/xca/quad.rs` 用的就是 Gregory 权重，与旧的等距网格实现是同一种代价结构。
 - 压缩、Bethe 格子 DMFT、Volterra 型的自洽求解：都建立在 [0,β] 上的 DLR 表示。
 - 从虚时延拓到实时：精度 ε 只能把实时行为约束到大约 ln(1/ε)/W，ε = 1e-10、W = 10 时只有约 2.3。
 
@@ -98,7 +105,7 @@ DLR 属于虚时轴，`src/xca_dlr` 只有图求值那一半能搬到实时；�
   混合分量 Δ^tv(t,τ) = Σ_l c_tv[l] e^{-i w_l t} e^{-w_l(τ-τ_ref)}，虚时分量 Δ(τ) = Σ_l c_mat[l] K(τ, w_l)；
 - 前提是浴平移不变，因为所有分量都从一列采样重构出来。
 
-`src/xca_rt/twotime.rs` 不是指数和：它把每个两时间分量在网格上做低秩分解
+`src/xca/twotime.rs` 不是指数和：它把每个两时间分量在网格上做低秩分解
 g(t_i, t_j) ≈ Σ_q a[q][i] b[q][j]（见第 4 节）。
 
 对"只留一套"的含义：`src/xca/soe.rs` 的拟合在 `xca_dlr` 里完全多余（基是精确的，压缩用 `compress.rs`），
@@ -170,10 +177,10 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 
 ## 6. 截断奇异值分解路线（2026-11-30，已实现）
 
-位置：`src/xca_rt/twotime.rs`，与原有的交叉逼近并存。
+位置：`src/xca/twotime.rs`，与原有的交叉逼近并存。
 
 - 构造：`TwoTimeLine::new_svd(lam, n, tol_rel, max_rank)`；内部 `factorize_svd` → `svd_columns`
-  （自己写的复矩阵单边 Jacobi；仓库里 `src/xca_dlr/spectral.rs` 现成的那套只支持实矩阵）。
+  （自己写的复矩阵单边 Jacobi；仓库里 `src/xca/spectral.rs` 现成的那套只支持实矩阵）。
 - gtr/les 的三角用厄米镜像补成方阵后分解（上三角 = 下三角取共轭再变号）；tv 矩形直接分解。
 - 按奇异值从大到小取项，直到支撑上的最大逐元误差进入容差；因子直接读出：
   a_q(t_i) = U_iq √σ_q，b_q(t_j) = √σ_q conj(V_jq)。这正是 `LowRank { a, b }` 原有的形式，下游读者不变。
@@ -270,7 +277,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 
 ## 10. 位置索引
 
-- 代码：`src/xca_rt/twotime.rs`（分解与读线）、`eval1.rs`、`eval2.rs`、`eval2m.rs`（核函数）、`tests.rs`（6 条核测试）。
+- 代码：`src/xca/twotime.rs`（分解与读线）、`eval1.rs`、`eval2.rs`、`eval2m.rs`（核函数）、`tests.rs`（6 条核测试）。
 - 回退点：`pre-twotime-svd-route`（动手前）、`twotime-svd-route-green`（最终）。
 - 探针（仓库之外）：`/tmp/opencode/rank_probe`（源码、落盘的浴数据、日志）。
 - 日志（仓库之外）：`/tmp/opencode/nqist_ckpt/rank_probe_svd_dump3.log`、`twotime_final_unit.log`、
@@ -295,7 +302,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 - 与 `rt_xca_m1`/`rt_xca_m2` 的区别：不假定浴平移不变，所以可用于自洽非平衡 DMFT。
 - 接受预建线的入口：`eval1::add_sigma_tstp_xca1_twotime_line`、`eval2::add_sigma_tstp_xca2_twotime_line`。
 
-### 11.2 默认测试（`src/xca_rt/tests.rs`，debug 与 release 均通过）
+### 11.2 默认测试（`tests/units/xca/tests.rs`，debug 与 release 均通过）
 
 | 测试 | 内容 | 结果 |
 |---|---|---|
@@ -335,7 +342,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
    孪生函数：末行置零的 251×251 tv 100 遍不收敛；宽矩阵、高矩阵、gtr（镜像给出零列）都不受影响；
    合成的 12–60 阶同样全部失败。
 
-### 11.5 修正（都在 `src/xca_rt/twotime.rs`）
+### 11.5 修正（都在 `src/xca/twotime.rs`）
 
 1. `factorize_svd` 的残差逐项更新（每加一项只扫一遍支撑集；原来每加一项都重算全部项）：
 
@@ -387,7 +394,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 
 ### 11.9 位置索引
 
-- 代码：`src/solver.rs`（开关与 `set_sigma_tstp_twotime`）、`src/xca_rt/twotime.rs`、`eval1.rs`、`eval2.rs`、
+- 代码：`src/solver.rs`（开关与 `set_sigma_tstp_twotime`）、`src/xca/twotime.rs`、`eval1.rs`、`eval2.rs`、
   `tests.rs`。
 - 回退点：`solver-twotime-wiring-green`（接入完成、修正前）、`solver-twotime-svd-fix-final2`（最终）。
 - 探针与日志（仓库之外）：`/tmp/opencode/rank_probe`；`/tmp/opencode/nqist_ckpt/twotime_quench_u35_fix2.log`
@@ -397,7 +404,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 ## 12. 任意阶链式求值器（2026-12-07 → 12-09）
 
 第 11 节的两时间线核到 2 阶为止。3 阶及以上在实轴上有三个及以上的时间，两时间分解不够用；这里的做法是把
-每个骨架的有序积分写成一条链上的动态规划（链式求值器），核仍然是块对上的可分离分解。代码：`src/xca_rt/arc.rs`
+每个骨架的有序积分写成一条链上的动态规划（链式求值器），核仍然是块对上的可分离分解。代码：`src/xca/arc.rs`
 （弧、读取、积分权重）、`chain.rs`（核表、动态规划、入口）、`recursion.rs`（只给测试用的参照递归）、
 `skeleton.rs`；接线在 `src/solver.rs` 的 `set_sigma_tstp_xca` 与 `get_spgf_xca`。数字都来自 release 的运行。
 
@@ -459,7 +466,7 @@ XCA 拆图真正需要的是浴的可分离表示 Δ(t,t') ≈ Σ_q a_q(t) b_q(t
 
 ### 12.4 验证（最终字节，release）
 
-「a / b」是最大偏差 / 该阶部分的最大条目。门名省略了 `xca_rt::tests::` 前缀。
+「a / b」是最大偏差 / 该阶部分的最大条目。门名省略了 `xca::tests::` 前缀。
 
 | 门 | 内容 | 实测 |
 |---|---|---|
@@ -623,9 +630,9 @@ lmix 早已是列模式）。
 
 ### 12.7 位置索引
 
-- 代码：`src/xca_rt/arc.rs`、`chain.rs`、`recursion.rs`、`skeleton.rs`、`twotime.rs`（截断奇异值分解）；
+- 代码：`src/xca/arc.rs`、`chain.rs`、`recursion.rs`、`skeleton.rs`、`twotime.rs`（截断奇异值分解）；
   `src/solver.rs`（`set_sigma_tstp_xca`、`get_spgf_xca`）。
-- 测试：`src/xca_rt/tests.rs`；重型门的清单与估时在 `scripts/xca_dlr_heavy_gates.sh`，ED 孪生登记在
+- 测试：`tests/units/xca/tests.rs`；重型门的清单与估时在 `scripts/xca_heavy_gates.sh`，ED 孪生登记在
   `scripts/heavy_gates.list`。
 
 ## 13. 玻色线进入链式求值器（2026-12-11）
@@ -635,8 +642,8 @@ lmix 早已是列模式）。
 - `src/solver.rs`：`set_sigma_tstp_xca` 去掉「阶数 ≥ 3 不带玻色浴」的断言；玻色通道（`d0`、`d0_cc`）各有自己的
   通道号（`chain_channel`）；`sigma_chain_functions` 与 `get_spgf_xca` 把玻色线交给链式求值器；`chain_grid_report`
   支持玻色通道（更细的网格上用引擎的 Einstein 极点形式取值）。
-- `src/xca_rt/skeleton.rs`：`green_k` 不再对玻色浴返回错误；前因子里去掉每条玻色线的 `(−ξ_sd)`（13.2）。
-- `src/xca_bridge.rs`：原来断言「3 阶及以上拒绝玻色浴」的 `should_panic` 测试换成 3 阶冒烟测试
+- `src/xca/skeleton.rs`：`green_k` 不再对玻色浴返回错误；前因子里去掉每条玻色线的 `(−ξ_sd)`（13.2）。
+- `src/xca/bridge.rs`：原来断言「3 阶及以上拒绝玻色浴」的 `should_panic` 测试换成 3 阶冒烟测试
   `solver_xca_takes_a_boson_bath_in_real_time_at_orders_ge_3`。
 - 链式求值器本身（`arc.rs`、`chain.rs`、`recursion.rs`、`green.rs`）没有改：统计性质全部经等值线函数自己的 `sign`，
   核表以存储地址为键，Einstein 模的 Matsubara 分量在基里精确可表示。
@@ -659,7 +666,7 @@ lmix 早已是列模式）。
   闭合的一种，所以已有的实时孪生门与结果都不受影响。受影响的是耦合到总密度这类顶点，以及多带模型里在
   偶扇区闭合的闭环。
 
-### 13.3 门（`src/xca_rt/tests.rs`；原子极限的 4 个扇区加一个 Einstein 模，顶点取双占据或总密度）
+### 13.3 门（`tests/units/xca/tests.rs`；原子极限的 4 个扇区加一个 Einstein 模，顶点取双占据或总密度）
 
 - `recursion_holstein_matches_xca_dlr_on_the_matsubara_axis`（Σ 的 1–3 阶，参照递归对引擎）：骨架数双占据
   10 / 12 / 76、密度 14 / 36 / 452；细网格（ntau 32）最坏 2.5e-4、2.3e-4（双占据 2、3 阶）与 5.6e-5、
@@ -706,7 +713,7 @@ lmix 早已是列模式）。
 
 **更新（2026-12-12，已修正）**：用户同意修正 `green2`，已落地并加门。
 
-- 规则（`src/xca_rt/skeleton.rs` 的 `green2`）：`prefactor` 对费米线与玻色线统一为 −1（即 i²），
+- 规则（`src/xca/skeleton.rs` 的 `green2`）：`prefactor` 对费米线与玻色线统一为 −1（即 i²），
   `rt_flip = gd_sign × ξ_sd` 对两种线一样，`gd_sign` 只表示线的配对符号（后向费米线 −1，其余 +1）。费米线的
   乘积不变；玻色线的乘积由 +1 变成 −ξ_sd，与 G 闭环在任意阶的前因子 `i^k·stat·ξ_sd` 一致。
 - 门 `tests/holstein_dimer::two_band_atom_realtime_xca2_density_phonon_vs_ed`（重型，release 约 4 分钟，
@@ -714,14 +721,15 @@ lmix 早已是列模式）。
   `get_correlator_tstp` 取 (c, c†) 的链式求值器）并排，再对含声子的严格演化。修正前这道门失败：g = 0.15 时
   2 阶两时核对 ED 1.457e-1，比 1 阶（8.044e-2）还差，离链式路线 1.357e-1。修正后通过：g = 0.15 时 1 阶
   8.044e-2、2 阶 1.055e-2；g = 0.30 时 3.109e-1、1.267e-1；两条路线只差 5.6e-10 与 3.8e-10。
-- 单元门 `green_k_reproduces_green2_with_a_bosonic_line`（`src/xca_rt/tests.rs`）：常数顶点下
+- 单元门 `green_k_reproduces_green2_with_a_bosonic_line`（`tests/units/xca/tests.rs`）：常数顶点下
   `green_k(…, 2)` 逐骨架复现 `green2` 的核前因子，并确有玻色闭环落在偶扇区；把规则临时换回旧写法时它失败
   （−1 对 +1）。
 - `green_skeletons_match_the_nca_and_oca_enumerations`：费米线仍与原生 OCA 枚举逐项相等；玻色线不再相等，改
   为断言两边之间明确的关系（原生描述符 `prefactor = +1`、`gd_sign = ξ_sd`、`rt_flip = 1`）。
-- 没有动的：原生 OCA 路径（`Solver::Ppsc`，`src/oca.rs`）的 2 阶实时 G 核带着同一条旧规则。按代码看它在同一
-  类构型上会给出同样的错值，但没有直接实测；它与 C++ PPSC 的逐行对标只在单带双占据耦合的算例上做过，那个算例
-  分辨不了两种规则。原生路径里直接读 `gd_sign` 的地方没有分析。是否核对与修正，用户 2026-12-12 决定暂缓。
+- 没有动的：原生 OCA 路径（`Solver::Ppsc`，`src/ppsc/oca.rs`）的 2 阶实时 G 核带着同一条旧规则。
+  按代码看它在同一类构型上会给出同样的错值，但没有直接实测；它与 C++ PPSC 的逐行对标只在单带双占据耦合的算例
+  上做过，那个算例分辨不了两种规则。原生路径里直接读 `gd_sign` 的地方没有分析。
+  是否核对与修正，用户 2026-12-12 决定暂缓。
 
 **更新（2026-12-13，原生路径已修正）**：用户决定“核实并修复”，已按 ED 修正并加门。
 
@@ -731,10 +739,10 @@ lmix 早已是列模式）。
   （g = 0.15 / 0.30：虚时轴的自能至多 1.5e-5 / 9.7e-5、传播子至多 4.1e-5 / 6.5e-5；实时全部时间步的 ret 与
   lmix 分量里，自能至多 2.3e-7 / 4.9e-6、传播子至多 1.3e-7 / 7.7e-7；自能与传播子的计算不读 G 顶点图），差异
   全部在这张顶点图里。
-- 规则（原生 OCA 路径，`Solver::Ppsc` 的 `src/oca.rs`，`build_gf_diagrams_oca_channels`）：G 单线顶点图的描
-  述符在玻色线上有两处因子不对。`prefactor` 由 `+1` 改为 ξ_sd（末扇区的统计符号），虚时核由此不再带统计符
-  号，闭环落在奇、偶扇区都一样；`rt_flip` 由 `+1` 改为 `−1`，实时核看到 `−ξ_sd`，与前向费米线相同。
-  `gd_sign = ξ_sd` 与费米线的三个因子都不变。
+- 规则（原生 OCA 路径，`Solver::Ppsc` 的 `src/ppsc/oca.rs`，`build_gf_diagrams_oca_channels`）：
+  G 单线顶点图的描述符在玻色线上有两处因子不对。`prefactor` 由 `+1` 改为 ξ_sd（末扇区的统计符号），虚时核由
+  此不再带统计符号，闭环落在奇、偶扇区都一样；`rt_flip` 由 `+1` 改为 `−1`，实时核看到 `−ξ_sd`，与前向费米线
+  相同。`gd_sign = ξ_sd` 与费米线的三个因子都不变。
 - 判定方法：g = 0.02 的微扰（2 阶顶点修正逐点对严格解）。虚时核原来的 `+1` 在偶扇区闭合的链上是对的、在奇扇
   区上差一个符号（与 `green_k` 当时的缺陷正好互补），所以前因子必须随扇区变而不是常数；实时因子由四个候选
   （`+1`、`−1`、`±ξ_sd`）的扫描唯一确定，取 `−ξ_sd` 时与 XCA 2 阶逐位相同。
@@ -769,9 +777,9 @@ lmix 早已是列模式）。
 
 ### 13.6 位置索引
 
-- 代码：`src/xca_rt/skeleton.rs`（`green_k` 的前因子）；`src/solver.rs`（`set_sigma_tstp_xca`、`get_spgf_xca`、
+- 代码：`src/xca/skeleton.rs`（`green_k` 的前因子）；`src/xca/impurity.rs`（`set_sigma_tstp_xca`、`get_spgf_xca`、
   `chain_channel`、`chain_grid_report`）。
-- 测试：`src/xca_rt/tests.rs`（13.3 的前四条）、`tests/holstein_dimer/main.rs`（实时孪生）；
+- 测试：`tests/units/xca/tests.rs`（13.3 的前四条）、`tests/holstein_dimer/main.rs`（实时孪生）；
   `scripts/heavy_gates.list` 与 `scripts/heavy_gates.sh` 的文件头登记了实时孪生。
 
 ## 14. 实时双时关联函数（2026-12-11 → 12-12）
@@ -780,7 +788,7 @@ lmix 早已是列模式）。
 
 - `ImpuritySolver::get_correlator_tstp(ops_tau, ops_0, tstp, pp_ints) -> Result<Vec<GreenTimeStep>, String>`
   （`Solver::Xca`）：算符对按下标一一对应，`(ops_tau[k], ops_0[k])`，每个算符对一个步；一对算符必须同一种
-  费米宇称。`get_default_correlators_tstp(tstp, pp_ints)` 给默认集合（`xca_bridge::default_correlators`）。
+  费米宇称。`get_default_correlators_tstp(tstp, pp_ints)` 给默认集合（`xca::bridge::default_correlators`）。
 - 1 阶到 `order` 全部走链式求值器：`correlator_k` 的闭环经 `GreenLoop::from_green_k` 交给 `add_green_tstp_chain`，
   与 3 阶及以上的 G 闭环同一条路，没有为 1、2 阶另写两时核。
 - 分量约定（对精确演化实测，1–3 阶）。记 (A, B) = (ops_tau[k], ops_0[k])，s = −1（费米型对）或 +1（玻色型对）：
@@ -798,7 +806,7 @@ lmix 早已是列模式）。
 
 ### 14.2 实现：通用环遍历与偶对的前因子
 
-- `src/xca_rt/skeleton.rs`：`green_k` 的环遍历抽成通用核心 `loops`，外部两点经 trait `External` 给出（G 用
+- `src/xca/skeleton.rs`：`green_k` 的环遍历抽成通用核心 `loops`，外部两点经 trait `External` 给出（G 用
   `Vertex::Flavor`，一般算符对用 `Operator` 在各扇区上的块）。`green_k` 的签名不变，成为薄包装，它现有的测试
   与数字逐位不变。新增 `correlator_vertex`（同宇称检查，对应上游的 `correlator_statistics`）与 `correlator_k`。
 - 前因子：奇算符对就是 G 的规则 `i^k × stat × ξ_sd`；偶算符对再乘 `(−1)^{c+1}`，c 是与外部弦 `v₀–v_p`
@@ -814,7 +822,7 @@ lmix 早已是列模式）。
 - 这条规则与平衡态引擎对偶算符关联函数的规则（2026-12-11 的修正）是同一条：偶对只数费米内部线的配对奇偶，
   奇对再数上外部弦，两者之比是 `(−1)^c`。
 
-### 14.3 精确演化一侧的推广（`src/ed.rs`）
+### 14.3 精确演化一侧的推广（`src/ed/mod.rs`）
 
 - `EdEvolution::build_quench_tracking[_with_layout]`：除了湮灭算符，还追踪若干「系数 × 算符串」的加权和的
   Heisenberg 演化（与 `Operator::from_terms` 的项同一类型、同一模式编号）。原来的 `build_quench_with_layout`
@@ -852,8 +860,9 @@ lmix 早已是列模式）。
 ### 14.6 位置索引
 
 - 代码：`src/solver.rs`（`get_correlator_tstp`、`get_default_correlators_tstp`、`get_correlator_xca`）；
-  `src/xca_rt/skeleton.rs`（`loops`、`External`、`correlator_vertex`、`correlator_k`）；`src/ed.rs`
-  （`build_quench_tracking`、`correlator_gtr`、`correlator_les`）；`src/xca_bridge.rs`
+  `src/xca/skeleton.rs`（`loops`、`External`、`correlator_vertex`、`correlator_k`）；`src/ed/mod.rs`
+  （`build_quench_tracking`、`correlator_gtr`、`correlator_les`）；`src/xca/bridge.rs`
   （`Operator::block_op` 为 `pub(crate)`）。
-- 测试：`src/xca_rt/tests.rs`（14.2）；`src/solver.rs`（错误路径）；`src/ed.rs`（单元测试 3 条）；
-  `tests/singleband_dimer/main.rs`（14.4）；`scripts/heavy_gates.list` 与 `scripts/heavy_gates.sh` 的文件头。
+- 测试：`tests/units/xca/tests.rs`（14.2）；`src/xca/impurity.rs`（错误路径）；
+  `src/ed/mod.rs`（单元测试 3 条）；`tests/singleband_dimer/main.rs`（14.4）；
+  `scripts/heavy_gates.list` 与 `scripts/heavy_gates.sh` 的文件头。

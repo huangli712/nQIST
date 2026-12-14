@@ -23,6 +23,7 @@
 #   - xca_twoband_dimer::kanamori_dimer_realtime_bz_quench_oca_vs_ed (~7 min)
 #   - xca_twoband_dimer::kanamori_dimer_realtime_delta_quench_oca_vs_ed (~7 min)
 #   - xca_twoband_dimer::kanamori_dimer_realtime_xca_oca_vs_ed    (~64 s)
+#   - xca_twoband_dimer::kanamori_dimer_realtime_oca_stationarity_converges_with_ntau (~35 s: the stationarity drift of the OCA dimer against the imaginary-time grid)
 #   - singleband_dimer::singleband_dimer_realtime_xca3_vs_ed       (~20 s: the real-time XCA series at the order 3 through its own chain evaluator, against the exact diagonalization)
 #   - singleband_dimer::singleband_dimer_realtime_xca4_vs_ed       (~17 min: the same at the order 4; 14 of them in the two Matsubara Green's functions of the atomic-limit leg, where the engine falls back to its full DLR basis for an empty hybridization)
 #   - singleband_dimer::singleband_dimer_realtime_xca3_correlators_vs_ed (~19 s: the real-time two-time correlators of the order 3 through the chain evaluator, against the exact evolution)
@@ -47,6 +48,7 @@
 #   - ppsc_ref::xca_oca_realtime_matches_reference                (~30-60 min)
 #   - ppsc_ref::two_band_oca_matches_reference                    (~13 min)
 #   - ppsc_ref::two_band_xca_oca_matches_reference               (~20 min, twin)
+#   - ppsc_ref::two_band_xca_is_the_grid_converged_native_oca_limit (~5 min: Xca(2) against native OCA on grid-converged imaginary-time points)
 #   - ppsc_ref::three_band_oca_matches_reference                  (~85 min)
 #   - ppsc_ref::three_band_xca_oca_matches_reference            (~342 min, twin)
 #   - ppsc_ref::two_band_bz_delta_oca_matches_reference           (~13 min)
@@ -54,6 +56,8 @@
 #   - ppsc_ref::three_band_bz_delta_oca_matches_reference         (~85 min)
 #   - ppsc_ref::three_band_hop_quench_oca_matches_reference       (~85 min)
 #   - ppsc_ref::three_band_xca_refined_grid_matches_native       (~1 min)
+#   - xca_dmft::xca_order3_equilibrium_dmft_converges             (~1 min: the XCA series at the order 3 in a Bethe DMFT loop)
+#   - ipt_quench::ipt_quench_gates                                (~1 min: the IPT quench gates against the literature benchmark)
 #
 # The six *_oca_matches_reference gates compare the native multi-band OCA
 # solver with the C++ PPSC programs built with the statistics-sign patch

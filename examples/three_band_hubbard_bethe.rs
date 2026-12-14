@@ -2,7 +2,8 @@ use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_mu
 use nqist::hamilton::LocalHamiltonian::ThreeBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6};
-use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
+use nqist::solver::{ImpuritySolver, Solver};
+use nqist::xca::XcaSettings;
 
 /// Three-band case configuration (mirrors the fields of the C++
 /// `three_band_hubbard_bethe.cpp` input file).

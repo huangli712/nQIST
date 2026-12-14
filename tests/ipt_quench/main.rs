@@ -62,7 +62,7 @@ fn run_quench(uf: f64) -> Obs {
 }
 
 #[test]
-#[ignore = "IPT quench gates (~minutes); run with --release -- --ignored"]
+#[ignore = "about 1 min in release; registered in scripts/heavy_gates.list"]
 fn ipt_quench_gates() {
     // -- gate A + B1 + C(weak): Uf = 1
     let weak = run_quench(1.0);

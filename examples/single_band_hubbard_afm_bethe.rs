@@ -12,7 +12,8 @@ use nqist::dmft::{run_equilibrium_multi, run_realtime_multi, run_start_window_mu
 use nqist::hamilton::LocalHamiltonian::SingleBand;
 use nqist::hilbert::{SectorClass, build};
 use nqist::io::{TomlDoc, fmt_g6};
-use nqist::solver::{ImpuritySolver, Solver, XcaSettings};
+use nqist::solver::{ImpuritySolver, Solver};
+use nqist::xca::XcaSettings;
 
 struct AfmConfig {
     nt: usize,
