@@ -11,6 +11,19 @@ use super::rng::Rng;
 use super::value::Value;
 use std::collections::HashMap;
 
+/// A claim of convergence is trusted when the interpolation deviates from
+/// the function by at most this multiple of the tolerance on random full
+/// indices: the error estimates see the slices at the pivots only.
+const CERTIFIED: f64 = 20.0;
+
+/// The number of random full indices a claim of convergence is checked
+/// on.
+const CHECKS: usize = 64;
+
+/// The number of the worst checked indices proposed as global pivots when
+/// a claim of convergence fails.
+const PROPOSED: usize = 4;
+
 /// Where the free indices of a slice lie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Free {
@@ -175,7 +188,10 @@ impl<'a, T: Value> Fit<'a, T> {
 
     /// Sweeps until the error estimates fall below the tolerance and no
     /// bond grows, or a limit is reached; then restores the full nesting
-    /// of the pivots.
+    /// of the pivots. A sweep that decomposes every slice counts as
+    /// converged only when the interpolation is within `CERTIFIED`
+    /// tolerances of the function on random full indices; otherwise the
+    /// worst of them become global pivots and the sweeps go on.
     ///
     /// # Errors
     ///
@@ -193,8 +209,17 @@ impl<'a, T: Value> Fit<'a, T> {
             sweeps += 1;
             error = progress.error;
             if progress.error < options.tolerance && !progress.grew {
-                outcome = Termination::Converged;
-                break;
+                // The slices at the pivots are decomposed. The claim is
+                // checked away from them before it is trusted: an index
+                // where the interpolation fails becomes a global pivot
+                // and the sweeps go on.
+                self.nest(options, &mut rng)?;
+                let suspects = self.suspects(options, &mut rng)?;
+                if suspects.is_empty() {
+                    outcome = Termination::Converged;
+                    break;
+                }
+                self.add_global_pivots(&suspects)?;
             }
             if progress.error >= options.tolerance && self.largest_bond() >= options.max_rank {
                 outcome = Termination::RankLimit;
@@ -337,6 +362,34 @@ impl<'a, T: Value> Fit<'a, T> {
         self.left[bond] = found.rows.iter().map(|&r| rows[r].clone()).collect();
         self.right[bond] = found.cols.iter().map(|&c| cols[c].clone()).collect();
         Ok(found)
+    }
+
+    /// The random full indices at which the interpolation of the moment
+    /// deviates from the function by more than `CERTIFIED` tolerances,
+    /// the worst `PROPOSED` of them first; the pivots must be nested.
+    fn suspects(
+        &mut self,
+        options: &TciOptions,
+        rng: &mut Rng,
+    ) -> Result<Vec<Vec<usize>>, TciError> {
+        let tensor = self.to_tensor_train()?;
+        let mut worst: Vec<(f64, Vec<usize>)> = Vec::new();
+        for _ in 0..CHECKS {
+            let index: Vec<usize> = self.dims.iter().map(|&d| rng.below(d)).collect();
+            let deviation = tensor
+                .evaluate(&index)
+                .minus(self.value(&index))
+                .magnitude();
+            if deviation > CERTIFIED * options.tolerance {
+                worst.push((deviation, index));
+            }
+        }
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(worst
+            .into_iter()
+            .take(PROPOSED)
+            .map(|(_, index)| index)
+            .collect())
     }
 
     /// Where the multi-indices of a pivot list occur among the rows or

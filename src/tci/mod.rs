@@ -19,10 +19,23 @@
 //!   form, as a stored two-time function;
 //! * [`integrand`] - the contour-ordered integrand of the self-energy
 //!   skeletons of the hybridization expansion on a frozen state;
+//! * [`sigma`] - the self-energy of those skeletons on a state of
+//!   propagators, component by component;
+//! * [`green`] - the Green's function of the skeleton rings on a state
+//!   of propagators, anchor by anchor;
+//! * [`solver`] - the equilibrium loop of the chains on the impurity
+//!   solver of nQIST;
+//! * [`interp`] - the lines of the skeletons read between the grid
+//!   points, through their local Lagrange interpolation;
+//! * [`coords`] - the vertices of a skeleton in the coordinates of the
+//!   intervals between them, on the blocks of the contour where every
+//!   vertex keeps its branch;
 //! * [`cross`] - the partial rank-revealing LU decomposition and the
 //!   block rook search for its pivots;
 //! * [`fit`] - the two-site interpolation in reset mode: the pivot lists
 //!   of every bond, the sweeps and the convergence;
+//! * [`forms`] - Form S: the integral of a skeleton on the unit cube
+//!   mapped smoothly onto the ordered simplex of its inner vertices;
 //! * `nest` - the one-site sweeps that restore full nesting, the global
 //!   pivots and the tensor train of a fit;
 //! * [`tt`] - the tensor train: evaluation and weighted sums;
@@ -31,14 +44,20 @@
 
 pub mod bath;
 pub mod contour;
+pub mod coords;
 pub mod cross;
 pub mod fit;
+pub mod forms;
+pub mod green;
 pub mod integrand;
+pub mod interp;
 mod lu;
 mod nest;
 pub mod options;
 pub mod quantics;
 pub mod rng;
+pub mod sigma;
+pub mod solver;
 pub mod tt;
 pub mod value;
 

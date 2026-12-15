@@ -7,17 +7,20 @@
 //           atomic limit up to the discretization.
 
 mod fixture;
+mod form_s;
 
 use fixture::{
-    BETA, Case, Deviations, Frozen, Grid, bath, case, cases, channels, deviations, freeze,
-    reference,
+    BETA, Case, Deviations, Frozen, Grid, bath, case, cases, channels, deviations, equilibrium,
+    freeze, reference,
 };
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::weights::Integrator;
 use nqist::hamilton::LocalHamiltonian;
 use nqist::solver::Solver;
 use nqist::tci::contour::{Branch, Element, OnPath, Path, Point, Stored};
-use nqist::tci::integrand::{Coincident, Line, Pair, Skeleton, State, green, self_energy};
+use nqist::tci::coords::Intervals;
+use nqist::tci::integrand::{Coincident, Line, Pair, Ring, Skeleton, State, green, self_energy};
+use nqist::tci::interp::{Site, Smooth};
 
 fn size(z: Complex) -> f64 {
     z.re.hypot(z.im)
@@ -316,6 +319,111 @@ fn first_order(
         .fold(Complex::ZERO, |sum, value| sum + value)
 }
 
+/// Every tuple of `n` points out of `some`, in lexicographic order.
+fn tuples(some: &[Point], n: usize) -> Vec<Vec<Point>> {
+    let mut out = vec![Vec::new()];
+    for _ in 0..n {
+        let mut longer = Vec::new();
+        for tuple in &out {
+            for &point in some {
+                let mut next = tuple.clone();
+                next.push(point);
+                longer.push(next);
+            }
+        }
+        out = longer;
+    }
+    out
+}
+
+#[test]
+fn the_smooth_reading_is_the_grid_value_on_a_frozen_state() {
+    // Read at the grid points through its interpolation, the integrand of
+    // every skeleton and of every loop of the orders 1 and 2 is the value
+    // at the grid points, to the last bit, with the propagators and the
+    // bath of a frozen state: the real and the imaginary branches, the
+    // points the branches share under both of their names, and both
+    // orders of two vertices at one point.
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+    let (lines, state) = primitive(&frozen);
+    let smooth = Smooth::new(state.path, 8);
+    let site = |point: Point| Site {
+        branch: point.branch,
+        time: point.index as f64,
+    };
+    let some = [
+        Point {
+            branch: Branch::Forward,
+            index: 3,
+        },
+        Point {
+            branch: Branch::Forward,
+            index: state.path.nt(),
+        },
+        Point {
+            branch: Branch::Backward,
+            index: 7,
+        },
+        Point {
+            branch: Branch::Backward,
+            index: 0,
+        },
+        Point {
+            branch: Branch::Imaginary,
+            index: 0,
+        },
+        Point {
+            branch: Branch::Imaginary,
+            index: 40,
+        },
+    ];
+    let pairs: Vec<Pair> = (0..2)
+        .map(|spin| Pair {
+            ann: frozen.hs.flavor(0, spin, false),
+            cre: frozen.hs.flavor(0, spin, true),
+        })
+        .collect();
+    let (mut chains, mut loops) = (0usize, 0usize);
+    let mut worst = 0.0f64;
+    for tie in [Coincident::Later, Coincident::Earlier] {
+        for order in [1, 2] {
+            for skeleton in self_energy(&frozen.hs, &lines, order) {
+                let dim = frozen.hs.sectors[skeleton.out].dim;
+                for points in tuples(&some, skeleton.ops.len()) {
+                    let sites: Vec<Site> = points.iter().map(|&point| site(point)).collect();
+                    let value = skeleton.value(&state, &points, tie);
+                    let read = skeleton.read(&state, &smooth, &sites, tie);
+                    for row in 0..dim {
+                        for col in 0..dim {
+                            worst = worst.max(size(value.get(row, col) - read.get(row, col)));
+                        }
+                    }
+                    chains += 1;
+                }
+            }
+            for ring in green(&frozen.hs, &pairs, &lines, order) {
+                for points in tuples(&some, ring.ops.len()) {
+                    let sites: Vec<Site> = points.iter().map(|&point| site(point)).collect();
+                    let value = ring.value(&state, &points, tie);
+                    let read = ring.read(&state, &smooth, &sites, tie);
+                    worst = worst.max(size(value - read));
+                    loops += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "the smooth reading at the grid points of {chains} skeletons and {loops} loops leaves the grid value by {worst:e}"
+    );
+    assert!(
+        chains > 1000 && loops > 1000,
+        "too few skeletons or loops were read: {chains} and {loops}"
+    );
+    assert_eq!(worst, 0.0, "the readings differ at the grid points");
+}
+
 #[test]
 fn the_first_order_integrand_is_the_native_self_energy() {
     // The first-order self-energy is a product without an integral, so
@@ -536,9 +644,15 @@ fn the_first_order_loop_is_the_native_green() {
                 // greater component is reconstructed from the stored
                 // ones off the diagonal
                 let greater = ret - less.conj();
-                worst[1] = worst[1].max(size(value(spin, &[real(j), real(n)], Coincident::Later) - greater));
-                worst[3] = worst[3].max(size(value(spin, &[real(n), real(j)], Coincident::Later) - less));
-                wrong = wrong.max(size(value(spin, &[real(j), real(n)], Coincident::Later) - less));
+                worst[1] = worst[1].max(size(
+                    value(spin, &[real(j), real(n)], Coincident::Later) - greater,
+                ));
+                worst[3] = worst[3].max(size(
+                    value(spin, &[real(n), real(j)], Coincident::Later) - less,
+                ));
+                wrong = wrong.max(size(
+                    value(spin, &[real(j), real(n)], Coincident::Later) - less,
+                ));
             }
             // on the diagonal `G^<` is the loop read with the order of the
             // lesser component and `G^> = G^< - i`, the equal-time
@@ -626,7 +740,10 @@ fn the_second_order_loop_integrates_to_the_native_green() {
             if m > 0 && m < ntau {
                 for ring in second.iter().filter(|ring| ring.vertex == spin) {
                     let n = ring.ops.len();
-                    assert_eq!(ring.p, 2, "the bath line joins the two arcs behind the external pair");
+                    assert_eq!(
+                        ring.p, 2,
+                        "the bath line joins the two arcs behind the external pair"
+                    );
                     let before: Vec<usize> = (1..ring.p).collect();
                     let behind: Vec<usize> = (ring.p + 1..n).collect();
                     assert_eq!(
@@ -665,5 +782,1230 @@ fn the_second_order_loop_integrates_to_the_native_green() {
     assert!(
         alone > 1e-3 && size2 > 1e-3,
         "the second-order loop is not empty: alone {alone:e}, size {size2:e}"
+    );
+}
+
+/// The nested Gregory integral of the loops on the imaginary axis, in
+/// the units of the grid.
+struct MatsubaraAxis<'s, 'a> {
+    state: &'s State<'a>,
+    integ: &'s Integrator,
+    ntau: usize,
+    /// The Matsubara point of the vertex annihilation.
+    m: usize,
+    /// The points of the vertices of the loop being integrated.
+    z: Vec<Point>,
+}
+
+impl<'s, 'a> MatsubaraAxis<'s, 'a> {
+    /// The integral of `ring`, its vertex creation at `0` and its vertex
+    /// annihilation at `m`: the positions in front of `v_p` run, in the
+    /// order of the positions, over `0..=m`, the ones behind it over
+    /// `m..=ntau`. An interval without length contributes nothing.
+    fn integral(&mut self, ring: &Ring<'_>) -> Complex {
+        let n = ring.ops.len();
+        self.z = vec![
+            Point {
+                branch: Branch::Imaginary,
+                index: 0,
+            };
+            n
+        ];
+        self.z[ring.p] = Point {
+            branch: Branch::Imaginary,
+            index: self.m,
+        };
+        let positions: Vec<usize> = (1..n).filter(|&w| w != ring.p).collect();
+        self.nested(ring, &positions, 0, 0, self.m)
+    }
+
+    /// The integral from the position `positions[level]` on: the ones in
+    /// front of `v_p` from `front` to `m`, the ones behind it from
+    /// `behind` to `ntau`.
+    fn nested(
+        &mut self,
+        ring: &Ring<'_>,
+        positions: &[usize],
+        level: usize,
+        front: usize,
+        behind: usize,
+    ) -> Complex {
+        let Some(&pos) = positions.get(level) else {
+            return ring.value(self.state, &self.z, Coincident::Later);
+        };
+        let (lo, hi) = if pos < ring.p {
+            (front, self.m)
+        } else {
+            (behind, self.ntau)
+        };
+        if hi == lo {
+            return Complex::ZERO;
+        }
+        let mut total = Complex::ZERO;
+        for x in lo..=hi {
+            self.z[pos] = Point {
+                branch: Branch::Imaginary,
+                index: x,
+            };
+            let value = if pos < ring.p {
+                self.nested(ring, positions, level + 1, x, behind)
+            } else {
+                self.nested(ring, positions, level + 1, front, x)
+            };
+            let weight = Complex::new(self.integ.giw.at(hi - lo, x - lo), 0.0);
+            total += weight * value;
+        }
+        total
+    }
+}
+
+#[test]
+fn the_loop_series_is_the_green_function_of_xca() {
+    // The Green's function of a run of `Solver::Xca` is the series of the
+    // loops through the order of the run, on the propagators of that
+    // run: with one integration point per interval the series summed
+    // with the nested Gregory rule is that Green's function, at the third
+    // order too, where no native kernel is left to compare with. The two
+    // sides are independent evaluations of the same skeletons, the
+    // engine of XCA and the loops here. The case without interaction
+    // keeps the quadrature error of the sums small, and XCA needs
+    // `ntau >= beta w_max = 50` for its basis. The loops of the third
+    // order take `(m + 1)^4 / 24` values per point of the axis, so a few
+    // points stand for it; the endpoints are left out: the engine takes
+    // another equal-time value there than the propagators do. Measured
+    // (release): `2.0e-10` at the first order; `1.8e-6` at the second
+    // one, `2.1e-2` without its loops and `4.3e-2` with them at the other
+    // sign; `2.1e-6` at the third one, `8.9e-4` without its loops and
+    // `1.8e-3` with them at the other sign.
+    let grid = Grid {
+        ntau: 64,
+        kt: 1,
+        ..Grid::small()
+    };
+    let points = [6usize, 14, 24, 34, 44];
+    let case = named("free");
+    let reference = reference(&case, &grid);
+    let integ = Integrator::new(grid.kt as i64);
+    let dtau = BETA / grid.ntau as f64;
+    // per order of the run: the worst deviation of the series through
+    // that order from the Green's function of the run
+    let mut hit = [0.0f64; 3];
+    // the one of the series without the loops of the order of the run
+    let mut short = [0.0f64; 3];
+    // the one of the series with the loops of the order of the run at
+    // the other sign
+    let mut wrong = [0.0f64; 3];
+    for order in 1..=3 {
+        let frozen = equilibrium(&case, &grid, Solver::Xca, order);
+        let d = deviations(&frozen, &reference);
+        println!(
+            "free, XCA order {order}, {} iterations, against ED: {d:?}",
+            frozen.iterations
+        );
+        let (lines, state) = primitive(&frozen);
+        let pairs: Vec<Pair> = (0..2)
+            .map(|spin| Pair {
+                ann: frozen.hs.flavor(0, spin, false),
+                cre: frozen.hs.flavor(0, spin, true),
+            })
+            .collect();
+        let orders: Vec<Vec<Ring<'_>>> = (1..=order)
+            .map(|k| green(&frozen.hs, &pairs, &lines, k))
+            .collect();
+        for spin in 0..2 {
+            for m in points {
+                let want = Complex::I * Complex::new(frozen.matsubara[spin][m], 0.0);
+                let mut axis = MatsubaraAxis {
+                    state: &state,
+                    integ: &integ,
+                    ntau: grid.ntau,
+                    m,
+                    z: Vec::new(),
+                };
+                let mut series = Complex::ZERO;
+                for (k, loops) in orders.iter().enumerate() {
+                    // the loops of the order `k + 1` have `2k` vertices
+                    // to integrate over
+                    let step = Complex::new(dtau.powi((2 * k) as i32), 0.0);
+                    let term = loops
+                        .iter()
+                        .filter(|ring| ring.vertex == spin)
+                        .map(|ring| step * axis.integral(ring))
+                        .fold(Complex::ZERO, |sum, value| sum + value);
+                    if k + 1 == order {
+                        short[order - 1] = short[order - 1].max(size(series - want));
+                        wrong[order - 1] = wrong[order - 1].max(size(series - term - want));
+                    }
+                    series += term;
+                }
+                hit[order - 1] = hit[order - 1].max(size(series - want));
+            }
+        }
+        if order == 1 {
+            println!(
+                "free, XCA order 1: the loop series through the order against the Green's function of the run {:.3e}",
+                hit[0]
+            );
+        } else {
+            println!(
+                "free, XCA order {order}: the loop series through the order against the Green's function of the run {:.3e}; without the loops of that order {:.3e}; with them at the other sign {:.3e}",
+                hit[order - 1],
+                short[order - 1],
+                wrong[order - 1]
+            );
+        }
+    }
+    assert!(
+        hit[0] < 1e-8 && hit[1] < 1e-4 && hit[2] < 1e-4,
+        "the loop series is not the Green's function of the runs: {hit:?}"
+    );
+    assert!(
+        hit[1] < short[1] / 100.0 && hit[2] < short[2] / 100.0,
+        "the loops of an order bring the series to the Green's function of the run: with {hit:?}, without {short:?}"
+    );
+    assert!(
+        wrong[1] > short[1] && wrong[2] > short[2],
+        "the loops of an order at the other sign: {wrong:?} against {short:?}"
+    );
+}
+
+/// The weights of the nested Gregory integral of the ordered vertices at
+/// the positions `x` between the positions `a` and `b`, in the units of
+/// the grid, as the nested integral of the loops applies them: every
+/// vertex runs from its predecessor to `b`, and a vertex whose
+/// predecessor sits at `b` has no interval and contributes nothing.
+fn nested_weights(integ: &Integrator, x: &[usize], a: usize, b: usize) -> f64 {
+    let (mut weight, mut previous) = (1.0f64, a);
+    for &position in x {
+        if previous == b {
+            return 0.0;
+        }
+        weight *= integ.giw.at(b - previous, position - previous);
+        previous = position;
+    }
+    weight
+}
+
+#[test]
+fn the_interval_view_enumerates_the_configurations_of_the_native_sum() {
+    // The inner vertices of a second-order chain on the imaginary axis
+    // between `0` and `m` are the configurations of one block of the
+    // interval view on that stretch of the contour. Taken through the
+    // coordinates of the box and through the iteration of the block,
+    // weighed with the Gregory weights of the native kernel (the test of
+    // the second-order integrand), they give the double sum taken
+    // directly over the ordered pairs, and with the first order the
+    // self-energy of the frozen run.
+    let grid = Grid {
+        kt: 1,
+        ..Grid::small()
+    };
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+    let (lines, state) = primitive(&frozen);
+    let first = self_energy(&frozen.hs, &lines, 1);
+    let second = self_energy(&frozen.hs, &lines, 2);
+    let integ = Integrator::new(grid.kt as i64);
+    let measure = Complex::new((BETA / grid.ntau as f64).powi(2), 0.0);
+    let path = grid.path();
+    let position = |index: usize| {
+        path.order(Point {
+            branch: Branch::Imaginary,
+            index,
+        })
+    };
+    let imaginary = |index: usize| Point {
+        branch: Branch::Imaginary,
+        index,
+    };
+    let value = |s: &Skeleton<'_>, x1: usize, x2: usize, m: usize| {
+        s.value(
+            &state,
+            &[imaginary(0), imaginary(x1), imaginary(x2), imaginary(m)],
+            Coincident::Later,
+        )
+        .get(0, 0)
+    };
+    // the Gregory weights of the native kernel: the chain-earlier inner
+    // vertex from `0` up to the chain-later one, that one from the first
+    // interval up to `m`
+    let weights = |x1: usize, x2: usize, m: usize| {
+        Complex::new(integ.giw.at(m, x2) * integ.giw.at(x2, x1), 0.0)
+    };
+    let (mut worst, mut native, mut refused) = (0.0f64, 0.0f64, 0usize);
+    for ss in 0..frozen.hs.ns() {
+        let sig: &dyn Stored = &frozen.pp_sigma[ss];
+        for m in 1..=grid.ntau {
+            let skeletons: Vec<&Skeleton<'_>> = second.iter().filter(|s| s.out == ss).collect();
+            let mut direct = Complex::ZERO;
+            for s in &skeletons {
+                for x2 in 1..=m {
+                    for x1 in 0..=x2 {
+                        direct += weights(x1, x2, m) * value(s, x1, x2, m);
+                    }
+                }
+            }
+            let blocks = Intervals::blocks_within(path, 2, imaginary(0), imaginary(m));
+            assert_eq!(
+                blocks.len(),
+                1,
+                "the stretch 0..={m} lies on the imaginary axis"
+            );
+            let block = &blocks[0];
+            // through the coordinates of the box: the tuples off the
+            // block have no points
+            let mut through = Complex::ZERO;
+            for first_coordinate in 0..block.shape()[0] {
+                for second_coordinate in 0..block.shape()[1] {
+                    let points = block.points(&[first_coordinate, second_coordinate]);
+                    let Some(points) = points else {
+                        refused += 1;
+                        continue;
+                    };
+                    if points[1].index == 0 {
+                        continue;
+                    }
+                    for s in &skeletons {
+                        through += weights(points[0].index, points[1].index, m)
+                            * value(s, points[0].index, points[1].index, m);
+                    }
+                }
+            }
+            // through the iteration of the block
+            let mut iterated = Complex::ZERO;
+            block.each(|at| {
+                let (x1, x2) = (at[0] - position(0), at[1] - position(0));
+                if x2 > 0 {
+                    for s in &skeletons {
+                        iterated += weights(x1, x2, m) * value(s, x1, x2, m);
+                    }
+                }
+            });
+            worst = worst
+                .max(size(through - direct))
+                .max(size(iterated - direct));
+            let one = first_order(
+                &first,
+                ss,
+                &state,
+                &[imaginary(0), imaginary(m)],
+                Coincident::Later,
+            );
+            native = native.max(size(
+                one + measure * iterated - Complex::I * sig.matsubara(Element::SCALAR, m),
+            ));
+        }
+    }
+    println!(
+        "the interval view of the second-order chains against the double sum over the ordered pairs {:.3e}, with the first order against the native self-energy {:.3e}; tuples of the boxes off their block {}",
+        worst, native, refused
+    );
+    assert!(worst < 1e-13, "{worst:e}");
+    assert!(native < 1e-10, "{native:e}");
+    assert!(refused > 0);
+}
+
+#[test]
+fn the_interval_view_integrates_the_loops_like_the_nested_sum() {
+    // The loops of the orders 2 and 3 on the imaginary axis: the vertices
+    // in front of the vertex annihilation are the configurations of one
+    // block of the interval view on the stretch from `0` to `m`, the ones
+    // behind it those of one block on the stretch from `m` to `ntau`.
+    // Weighed with the weights of the nested Gregory integral, they give
+    // that integral of every loop (the test of the loop series of XCA).
+    let grid = Grid {
+        nt: 2,
+        ntau: 12,
+        kt: 1,
+        ..Grid::small()
+    };
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+    let (lines, state) = primitive(&frozen);
+    let hs = &frozen.hs;
+    let pairs = [Pair {
+        ann: hs.flavor(0, 0, false),
+        cre: hs.flavor(0, 0, true),
+    }];
+    let integ = Integrator::new(grid.kt as i64);
+    let path = grid.path();
+    let position = |index: usize| {
+        path.order(Point {
+            branch: Branch::Imaginary,
+            index,
+        })
+    };
+    let imaginary = |index: usize| Point {
+        branch: Branch::Imaginary,
+        index,
+    };
+    let mut worst = 0.0f64;
+    for order in [2, 3] {
+        for ring in green(hs, &pairs, &lines, order) {
+            let n = ring.ops.len();
+            for m in [0, 1, 4, 6, 9, grid.ntau] {
+                let front = Intervals::blocks_within(path, ring.p - 1, imaginary(0), imaginary(m));
+                let behind = Intervals::blocks_within(
+                    path,
+                    n - 1 - ring.p,
+                    imaginary(m),
+                    imaginary(grid.ntau),
+                );
+                assert_eq!(
+                    front.len(),
+                    1,
+                    "the stretch 0..={m} lies on the imaginary axis"
+                );
+                assert_eq!(
+                    behind.len(),
+                    1,
+                    "the stretch {m}..={} lies on the imaginary axis",
+                    grid.ntau
+                );
+                let mut z = vec![imaginary(0); n];
+                z[ring.p] = imaginary(m);
+                let mut flat = Complex::ZERO;
+                front[0].each(|before| {
+                    behind[0].each(|after| {
+                        for (w, &at) in (1..ring.p).zip(before) {
+                            z[w] = imaginary(at - position(0));
+                        }
+                        for (w, &at) in (ring.p + 1..n).zip(after) {
+                            z[w] = imaginary(at - position(0));
+                        }
+                        let weight = nested_weights(&integ, before, position(0), position(m))
+                            * nested_weights(&integ, after, position(m), position(grid.ntau));
+                        flat +=
+                            Complex::new(weight, 0.0) * ring.value(&state, &z, Coincident::Later);
+                    });
+                });
+                let mut axis = MatsubaraAxis {
+                    state: &state,
+                    integ: &integ,
+                    ntau: grid.ntau,
+                    m,
+                    z: Vec::new(),
+                };
+                worst = worst.max(size(flat - axis.integral(&ring)));
+            }
+        }
+    }
+    println!(
+        "the interval view of the loops of the orders 2 and 3 against their nested integral: {:.3e}",
+        worst
+    );
+    assert!(worst < 1e-11, "{worst:e}");
+}
+
+#[test]
+fn the_matsubara_self_energy_is_the_one_of_the_xca_engine() {
+    // The Matsubara self-energy of the chains on the propagators of a
+    // frozen XCA state, the product of the first order and the integrals
+    // of the orders 2 and 3 on the unit cube, is the self-energy the XCA
+    // engine wrote back into the state, to the accuracy of both
+    // discretizations. The states of the orders 1, 2 and 3 are frozen
+    // separately, so every order is compared on its own propagators: the
+    // first independent reference of the chains of the third order.
+    let grid = Grid {
+        kt: 1,
+        ..Grid::small()
+    };
+    let case = named("steady");
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let (mut worst, mut largest) = ([0.0f64; 3], [0.0f64; 3]);
+    for level in 1..=3usize {
+        let frozen = equilibrium(&case, &grid, Solver::Xca, level);
+        let (lines, state) = primitive(&frozen);
+        // The third order costs a four-dimensional interpolation per
+        // point: three points at a looser tolerance, against every point
+        // of the list at the tolerance 1e-8 for the first two orders.
+        let (points, tolerance): (&[usize], f64) = if level == 3 {
+            (&[1, 16, 63], 1e-4)
+        } else {
+            (&[1, 2, 4, 8, 16, 32, 60, 62, 63], 1e-8)
+        };
+        let sigma = nqist::tci::sigma::Sigma {
+            state: &state,
+            lines: &lines,
+            reader: Smooth::new(state.path, 16),
+            options: nqist::tci::forms::FormOptions {
+                sites: 32,
+                tolerance,
+                search: nqist::tci::PivotSearch::BlockRook,
+                checks: 200,
+                seed: 0x5EED_0003,
+            },
+            steps: (BETA / grid.ntau as f64, grid.h),
+            integrator: Integrator::new(grid.kt as i64),
+            layer: 4,
+        };
+        for s in 0..frozen.hs.ns() {
+            let stored: &dyn Stored = &frozen.pp_sigma[s];
+            for &m in points {
+                let want = stored.matsubara(Element::SCALAR, m);
+                let got = sigma.matsubara(s, order(level), m).unwrap().get(0, 0);
+                largest[level - 1] = largest[level - 1].max(size(want));
+                worst[level - 1] = worst[level - 1].max(size(got - want));
+                if level == 3 {
+                    println!(
+                        "the third order, sector {s}, the point {m}: the chains {got}, the engine {want}"
+                    );
+                }
+            }
+        }
+    }
+    for level in 1..=3usize {
+        println!(
+            "the Matsubara self-energy of the order {level} against the XCA engine: {:.3e} absolute, {:.3e} relative to the largest {:.3e}",
+            worst[level - 1],
+            worst[level - 1] / largest[level - 1],
+            largest[level - 1]
+        );
+    }
+    // The first order is a product on the propagators of the state; the
+    // other two are integrals against the quadrature of the engine, at
+    // the tolerance of their interpolations.
+    let limits = [1e-9, 1e-8, 1e-6];
+    for level in 1..=3usize {
+        let relative = worst[level - 1] / largest[level - 1];
+        assert!(
+            relative < limits[level - 1],
+            "the order {level}: {relative:e}"
+        );
+    }
+}
+
+/// The self-energy on a frozen state of the dimer: the lines read through
+/// the degree 16, the integrals on 64 nodes at the tolerance 1e-6, and
+/// the rule of the grid within `layer` steps of the start of the real
+/// axis and of the diagonal of the real times.
+fn sigma_of<'a, 'p, 'l>(
+    lines: &'a [Line<'l>],
+    state: &'a State<'p>,
+    grid: &Grid,
+    layer: usize,
+) -> nqist::tci::sigma::Sigma<'a, 'p, 'l> {
+    nqist::tci::sigma::Sigma {
+        state,
+        lines,
+        reader: Smooth::new(state.path, 16),
+        options: nqist::tci::forms::FormOptions {
+            sites: 64,
+            tolerance: 1e-6,
+            search: nqist::tci::PivotSearch::BlockRook,
+            checks: 200,
+            seed: 0x5EED_0004,
+        },
+        steps: (BETA / grid.ntau as f64, grid.h),
+        integrator: Integrator::new(grid.kt as i64),
+        layer,
+    }
+}
+
+#[test]
+fn the_first_order_self_energy_is_the_native_one_on_every_component() {
+    // Read through `Sigma`, the product of the first-order chains is the
+    // greater, the lesser and the left-mixing component the native
+    // solver of the order 1 stores, on every pair of points: to the
+    // quadrature error of the channels it was fed (the first test of the
+    // bench). The lesser component is the chain read against the
+    // contour, two vertices at one point with the order of the lesser
+    // one.
+    // The state of the order 1 is frozen with the start-up window of the
+    // default grid: there the product of the stored propagators is the
+    // stored self-energy. With a window of one step the stored self-energy
+    // leaves that product by up to 1e-4 (the first run of this test), the
+    // start-up band of the solver.
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 1, &[]);
+    let (lines, state) = primitive(&frozen);
+    let sigma = sigma_of(&lines, &state, &grid, 4);
+    let order = || std::num::NonZeroUsize::new(1).unwrap();
+    let (mut greater, mut lesser, mut left) = (0.0f64, 0.0f64, 0.0f64);
+    for s in 0..frozen.hs.ns() {
+        let stored: &dyn Stored = &frozen.pp_sigma[s];
+        for n in 0..=grid.nt {
+            for j in 0..=n {
+                greater = greater.max(size(
+                    sigma.greater(s, order(), n, j).unwrap().get(0, 0)
+                        - stored.greater(Element::SCALAR, n, j),
+                ));
+                lesser = lesser.max(size(
+                    sigma.lesser(s, order(), n, j).unwrap().get(0, 0)
+                        - stored.lesser(Element::SCALAR, j, n),
+                ));
+            }
+            for m in 0..=grid.ntau {
+                left = left.max(size(
+                    sigma.left(s, order(), n, m).unwrap().get(0, 0)
+                        - stored.left(Element::SCALAR, n, m),
+                ));
+            }
+        }
+    }
+    println!(
+        "the first-order self-energy through Sigma against the native one: the greater {greater:.3e}, the lesser {lesser:.3e}, the left mixing {left:.3e}"
+    );
+    assert!(
+        greater < 1e-10 && lesser < 1e-10 && left < 1e-10,
+        "the greater {greater:e}, the lesser {lesser:e}, the left mixing {left:e}"
+    );
+}
+
+#[test]
+fn the_second_order_self_energy_on_the_real_times_converges_with_the_grid() {
+    // No kernel of the native real-time second order serves as the
+    // reference: its start-up band keeps the propagators it stores from
+    // being smooth, and the interpolation of a cube that reaches into
+    // the band is not accurate. What is checked instead: on the
+    // propagators of one frozen state the Form S integral away from the
+    // band and the nested Gregory rule of the grid over the same
+    // stretch are two discretizations of one integral, so their
+    // difference shrinks by more than a factor of four when the step of
+    // the grid is halved; and in the convention nQIST stores, the rule of
+    // the grid is what the native solver stored to a few per cent on the fine grid.
+    let case = named("steady");
+    let small = Grid::small();
+    let grids = [
+        Grid { kt: 1, ..small },
+        Grid {
+            nt: 2 * small.nt,
+            h: small.h / 2.0,
+            kt: 1,
+            ..small
+        },
+    ];
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let mut gaps = Vec::new();
+    let mut against_native = Vec::new();
+    for grid in grids {
+        let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+        let (lines, state) = primitive(&frozen);
+        let far = sigma_of(&lines, &state, &grid, 4);
+        let near = sigma_of(&lines, &state, &grid, grid.nt);
+        let (n, m) = (grid.nt, grid.ntau / 2);
+        for s in 0..frozen.hs.ns() {
+            let stored: &dyn Stored = &frozen.pp_sigma[s];
+            // The product of the first order is the same in every
+            // discretization; the second order is what is left of it.
+            let first = [
+                far.greater(s, order(1), n, 0).unwrap().get(0, 0),
+                far.left(s, order(1), n, m).unwrap().get(0, 0),
+            ];
+            let pairs = [
+                (
+                    "the greater component from the origin",
+                    far.greater(s, order(2), n, 0).unwrap().get(0, 0),
+                    near.greater(s, order(2), n, 0).unwrap().get(0, 0),
+                    stored.greater(Element::SCALAR, n, 0),
+                ),
+                (
+                    "the left-mixing component at half the axis",
+                    far.left(s, order(2), n, m).unwrap().get(0, 0),
+                    near.left(s, order(2), n, m).unwrap().get(0, 0),
+                    stored.left(Element::SCALAR, n, m),
+                ),
+            ];
+            for (k, (what, by_cube, on_grid, native)) in pairs.into_iter().enumerate() {
+                let second = on_grid - first[k];
+                let gap = size(by_cube - on_grid) / size(second);
+                let native_second = native - first[k];
+                let against = size(second - native_second) / size(native_second);
+                println!(
+                    "h = {:.4}, sector {s}, {what}: the first order {}; the second order by the cube {}, by the grid {}, as stored by the native solver {}; the cube against the grid {gap:.3e}, the grid against the native {against:.3e}",
+                    grid.h,
+                    first[k],
+                    by_cube - first[k],
+                    second,
+                    native_second
+                );
+                gaps.push(gap);
+                against_native.push(against);
+            }
+        }
+    }
+    // The first eight gaps belong to the coarse grid and the next eight
+    // to the fine one, in the same order: the sectors 0 to 3, the
+    // greater and the left-mixing component of each.
+    for s in [0usize, 1] {
+        for component in [0usize, 1] {
+            let coarse = gaps[2 * s + component];
+            let fine = gaps[8 + 2 * s + component];
+            assert!(
+                fine < coarse / 4.0,
+                "sector {s}, component {component}: {fine:e} against {coarse:e}"
+            );
+            let against = against_native[8 + 2 * s + component];
+            assert!(
+                against < 0.05,
+                "sector {s}, component {component} against the native solver: {against:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_components_nqist_stores_are_built_where_their_factors_are_measured() {
+    // The factor that turns the chains of an order into the component
+    // nQIST stores is measured against the native and the XCA kernels
+    // for the Matsubara component up to the third order and for the
+    // greater, the left-mixing and the lesser component up to the
+    // second. Everywhere else the answer is an error, never a guess.
+    let grid = Grid {
+        kt: 1,
+        ..Grid::small()
+    };
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 1, &[]);
+    let (lines, state) = primitive(&frozen);
+    let sigma = sigma_of(&lines, &state, &grid, 4);
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let (n, m) = (grid.nt, grid.ntau / 2);
+    assert!(sigma.matsubara(0, order(3), m).is_ok());
+    assert!(sigma.lesser(0, order(2), n, 0).is_ok());
+    for refused in [
+        sigma.matsubara(0, order(4), m).map(|_| ()),
+        sigma.greater(0, order(3), n, 0).map(|_| ()),
+        sigma.left(0, order(3), n, m).map(|_| ()),
+        sigma.lesser(0, order(3), n, 0).map(|_| ()),
+    ] {
+        assert!(
+            matches!(refused, Err(nqist::tci::TciError::BadOptions(_))),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn the_lesser_self_energy_of_the_second_order_is_the_native_one() {
+    // From the second order on the stored lesser component is the chain
+    // the long way round the contour, from `F(n)` through the backward
+    // branch, the imaginary axis and the forward stretch up to `F(j)`:
+    // the two vertices of the second order lie on either of the three
+    // stretches, six ways, each with its factor. By the rule of the grid
+    // the chains are the component the native solver stored, to the
+    // discretization error of both, which shrinks with the step.
+    let case = named("steady");
+    let small = Grid::small();
+    let grids = [
+        Grid { kt: 1, ..small },
+        Grid {
+            nt: 2 * small.nt,
+            h: small.h / 2.0,
+            kt: 1,
+            ..small
+        },
+    ];
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let mut worst = Vec::new();
+    for grid in grids {
+        let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+        let (lines, state) = primitive(&frozen);
+        let sigma = sigma_of(&lines, &state, &grid, grid.nt);
+        let mut worst_here = 0.0f64;
+        for s in 0..frozen.hs.ns() {
+            let stored: &dyn Stored = &frozen.pp_sigma[s];
+            for (j, n) in [
+                (0, grid.nt),
+                (grid.nt / 2, grid.nt),
+                (grid.nt / 4, grid.nt / 2),
+                (0, grid.nt / 2),
+            ] {
+                let first = sigma.lesser(s, order(1), n, j).unwrap().get(0, 0);
+                let second = sigma.lesser(s, order(2), n, j).unwrap().get(0, 0) - first;
+                let native = stored.lesser(Element::SCALAR, j, n) - first;
+                worst_here = worst_here.max(size(second - native) / size(native));
+            }
+        }
+        println!(
+            "h = {:.4}: the lesser second order by the grid against the native one: {worst_here:.3e}",
+            grid.h
+        );
+        worst.push(worst_here);
+    }
+    assert!(worst[1] < 0.01, "{worst:?}");
+    assert!(worst[1] < worst[0] / 2.0, "{worst:?}");
+}
+
+/// The Green's functions of the two spins on a state, by the rule of the
+/// grid.
+fn green_of<'a, 'p, 'l>(
+    lines: &'a [Line<'l>],
+    state: &'a State<'p>,
+    grid: &Grid,
+) -> nqist::tci::green::Green<'a, 'p, 'l> {
+    nqist::tci::green::Green {
+        state,
+        lines,
+        pairs: (0..2)
+            .map(|spin| Pair {
+                ann: state.hs.flavor(0, spin, false),
+                cre: state.hs.flavor(0, spin, true),
+            })
+            .collect(),
+        // The weights of the window of one step: the rows of a wider
+        // window reach beyond an interval shorter than it, where a
+        // nested integral cannot follow them.
+        integrator: Integrator::new(1),
+        steps: (BETA / grid.ntau as f64, grid.h),
+    }
+}
+
+/// The equilibrium loop of the chains at the order `order` against the
+/// states of the native solver and of the XCA engine at the same order:
+/// the number of its iterations, the worst deviation of its Green's
+/// function on the Matsubara axis from either, and the worst distance
+/// between those two states themselves.
+fn relaxed(
+    case: &Case,
+    grid: &Grid,
+    order: usize,
+    options: nqist::tci::forms::FormOptions,
+    tolerance: f64,
+) -> (usize, f64, f64, f64) {
+    let native = equilibrium(case, grid, Solver::Ppsc, order);
+    let engine = equilibrium(case, grid, Solver::Xca, order);
+    let baths = bath(case, grid);
+    let mut run = nqist::solver::ImpuritySolver::with_solver(
+        grid.nt,
+        grid.ntau,
+        BETA,
+        grid.h,
+        grid.kt,
+        Solver::Ppsc,
+        order,
+        native.hs.clone(),
+        fixture::hamiltonian(case, grid.nt),
+    );
+    run.solve_atomic();
+    let lines: Vec<Line<'_>> = (0..2)
+        .map(|spin| Line {
+            bath: &baths[spin],
+            ann: native.hs.flavor(0, spin, false),
+            cre: native.hs.flavor(0, spin, true),
+        })
+        .collect();
+    let order = std::num::NonZeroUsize::new(order).unwrap();
+    let iterations =
+        nqist::tci::solver::equilibrate(&mut run, &lines, order, &options, tolerance, 200).unwrap();
+    let state = State {
+        hs: &run.hs,
+        propagators: (0..run.hs.ns())
+            .map(|s| &run.pp_g[s] as &dyn Stored)
+            .collect(),
+        path: grid.path(),
+    };
+    let rings = green_of(&lines, &state, grid);
+    let mut worst = [0.0f64; 3];
+    for spin in 0..2 {
+        for m in 0..=grid.ntau {
+            let mine = rings.matsubara(spin, order, m).unwrap();
+            let theirs = [native.matsubara[spin][m], engine.matsubara[spin][m]];
+            worst[0] = worst[0].max(size(mine - Complex::new(theirs[0], 0.0)));
+            worst[1] = worst[1].max(size(mine - Complex::new(theirs[1], 0.0)));
+            worst[2] = worst[2].max((theirs[0] - theirs[1]).abs());
+        }
+    }
+    (iterations, worst[0], worst[1], worst[2])
+}
+
+#[test]
+fn the_rings_are_the_green_of_the_xca_engine() {
+    // On the propagators of the equilibrium state of the XCA engine at
+    // the order `level`, the rings of the orders up to `level`, times
+    // `1/i`, are the Green's function the engine computed: the first
+    // order is the closure of NCA, a product, and agrees exactly; the
+    // second one is integrated by the rule of the grid and agrees to the
+    // difference between that rule and the engine.
+    let case = named("steady");
+    let grid = Grid::small();
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let mut worst = Vec::new();
+    for level in [1usize, 2] {
+        let frozen = equilibrium(&case, &grid, Solver::Xca, level);
+        let (lines, state) = primitive(&frozen);
+        let rings = green_of(&lines, &state, &grid);
+        let mut worst_here = 0.0f64;
+        for spin in 0..2 {
+            for m in 0..=grid.ntau {
+                let mine = rings.matsubara(spin, order(level), m).unwrap();
+                worst_here =
+                    worst_here.max(size(mine - Complex::new(frozen.matsubara[spin][m], 0.0)));
+            }
+        }
+        println!(
+            "the rings of the orders up to {level} against the green of the xca engine: {worst_here:.3e}"
+        );
+        worst.push(worst_here);
+    }
+    assert!(worst[0] < 1e-9, "{worst:?}");
+    assert!(worst[1] < 1e-4, "{worst:?}");
+}
+
+#[test]
+fn the_equilibrium_loop_of_the_chains_is_the_native_one() {
+    // The Matsubara steps of the chains are the self-energy of every
+    // sector on every point of the imaginary axis by the chains, then
+    // the Dyson equation, the normalization and the density matrix of
+    // nQIST. At the first order the self-energy is a product and the
+    // steps are those of the native NCA: the loop converges to its
+    // state. The XCA engine at the first order differs by its own
+    // quadratures.
+    let case = named("steady");
+    let grid = Grid::small();
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-8,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_0007,
+    };
+    let (iterations, native, engine, apart) = relaxed(&case, &grid, 1, options, 1e-12);
+    println!(
+        "the equilibrium of the chains at the first order: {iterations} iterations; against the native nca {native:.3e}, against the xca engine {engine:.3e}; the two apart {apart:.3e}"
+    );
+    assert!(native < 1e-9, "{native:e}");
+    assert!(engine <= apart + 1e-9, "{engine:e} against {apart:e}");
+}
+
+#[test]
+#[ignore = "release: the Matsubara steps of the chains at the second order on every anchor, 15 s; registered in scripts/heavy_gates.list"]
+fn the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one() {
+    // At the second order the self-energy is a Form S integral at every
+    // anchor. The loop converges to the state of the XCA engine at the
+    // second order to the tolerance of the integrals, and to the native
+    // OCA to the difference of its quadratures. Measured (release): 8
+    // iterations; against the native OCA `4.2e-6`, against the engine
+    // `4.9e-6`, the two `9.7e-7` apart.
+    let case = named("steady");
+    let grid = Grid::small();
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-6,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_0008,
+    };
+    let (iterations, native, engine, apart) = relaxed(&case, &grid, 2, options, 1e-10);
+    println!(
+        "the equilibrium of the chains at the second order: {iterations} iterations; against the native oca {native:.3e}, against the xca engine {engine:.3e}; the two apart {apart:.3e}"
+    );
+    assert!(native < 1e-5, "{native:e}");
+    assert!(engine <= apart + 1e-5, "{engine:e} against {apart:e}");
+}
+
+/// The real-time steps of the chains at the order `order` against the
+/// frozen state of the native solver at the same order: the worst
+/// deviation of the propagators (every component of every sector), of the
+/// Green's functions on the stored rows, the worst violation of the
+/// equal-time anticommutator of the greater component, the worst
+/// deviation of the observables, and the worst distance of the sector
+/// weights of the native state from one.
+fn propagated(
+    case: &Case,
+    grid: &Grid,
+    order: usize,
+    options: &nqist::tci::forms::FormOptions,
+    tolerance: f64,
+    layer: usize,
+) -> (f64, f64, f64, f64, f64) {
+    let native = freeze(case, grid, Solver::Ppsc, order, &grid.steps());
+    let baths = bath(case, grid);
+    let mut run = nqist::solver::ImpuritySolver::with_solver(
+        grid.nt,
+        grid.ntau,
+        BETA,
+        grid.h,
+        grid.kt,
+        Solver::Ppsc,
+        order,
+        native.hs.clone(),
+        fixture::hamiltonian(case, grid.nt),
+    );
+    run.solve_atomic();
+    let lines: Vec<Line<'_>> = (0..2)
+        .map(|spin| Line {
+            bath: &baths[spin],
+            ann: native.hs.flavor(0, spin, false),
+            cre: native.hs.flavor(0, spin, true),
+        })
+        .collect();
+    let order = std::num::NonZeroUsize::new(order).unwrap();
+    nqist::tci::solver::equilibrate(&mut run, &lines, order, options, tolerance, 200).unwrap();
+    nqist::tci::solver::advance(&mut run, &lines, order, options, layer).unwrap();
+    let mut worst = [0.0f64; 5];
+    for (mine, theirs) in run.pp_g.iter().zip(&native.pp_g) {
+        for (a, b) in [
+            (mine.ret.raw(), theirs.ret.raw()),
+            (mine.less.raw(), theirs.less.raw()),
+            (mine.lmix.raw(), theirs.lmix.raw()),
+        ] {
+            for (x, y) in a.iter().zip(b) {
+                worst[0] = worst[0].max(size(*x - *y));
+            }
+        }
+    }
+    let state = State {
+        hs: &run.hs,
+        propagators: (0..run.hs.ns())
+            .map(|s| &run.pp_g[s] as &dyn Stored)
+            .collect(),
+        path: grid.path(),
+    };
+    let rings = green_of(&lines, &state, grid);
+    for (k, &n) in grid.steps().iter().enumerate() {
+        for spin in 0..2 {
+            for j in 0..=n {
+                let greater = rings.greater(spin, order, n, j).unwrap();
+                let lesser = rings.lesser(spin, order, n, j).unwrap();
+                let ret = native.green[spin].ret(k)[j];
+                let less = native.green[spin].less(k)[j];
+                worst[1] = worst[1].max(size(lesser - less));
+                if j < n {
+                    // `G^>(n, j) = G^R(n, j) - G^<(j, n)^*`: the way the
+                    // greater component is rebuilt from the stored ones
+                    // off the diagonal.
+                    worst[1] = worst[1].max(size(greater - (ret - less.conj())));
+                } else {
+                    // On the diagonal the greater component obeys the
+                    // equal-time anticommutator; the `G^R(t, t)` the
+                    // native solver stores is not `-i` to better than its
+                    // normalization noise.
+                    worst[2] = worst[2].max(size(greater - lesser + Complex::I));
+                }
+            }
+        }
+        // The sum of the sector weights of the native state off one: the
+        // equal-time anticommutator of the greater component is violated
+        // by exactly that distance, the weights of a state in real time
+        // drifting from one after a quench.
+        let mut weights = Complex::ZERO;
+        for sector in &native.pp_g {
+            let d = sector.size1;
+            let sign = Complex::new(sector.sign.as_i64() as f64, 0.0);
+            let equal = sector.less.raw_block_at(n as i64, n as i64);
+            for i in 0..d {
+                weights += Complex::I * sign * equal[i * (d + 1)];
+            }
+        }
+        worst[4] = worst[4].max(size(weights - Complex::ONE));
+        let obs = nqist::observable::update_exp_vals(&run, n as i64);
+        // The observables of the frozen state are kept by step.
+        let theirs = &native.observables[n];
+        for (x, y) in [
+            (obs.n_up, theirs.n_up),
+            (obs.n_dn, theirs.n_dn),
+            (obs.docc, theirs.docc),
+            (obs.e_int, theirs.e_int),
+        ] {
+            worst[3] = worst[3].max((x - y).abs());
+        }
+    }
+    (worst[0], worst[1], worst[2], worst[3], worst[4])
+}
+
+#[test]
+fn the_real_time_steps_of_the_chains_are_the_native_ones_at_the_first_order() {
+    // The real-time steps of the chains are those of nQIST with the
+    // self-energy of every row by the chains instead of its kernels. At
+    // the first order the self-energy and the Green's functions are
+    // products and the steps are the native ones, so the state of the
+    // chains is the state of the native NCA: the propagators, the
+    // Green's functions and the observables, with a quench or without.
+    let grid = Grid::small();
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-8,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_0009,
+    };
+    for name in ["steady", "switch"] {
+        let (propagators, greens, anticommutator, observables, drift) =
+            propagated(&named(name), &grid, 1, &options, 1e-12, 4);
+        println!(
+            "{name}: the propagators {propagators:.3e}, the green's functions {greens:.3e}, the equal-time anticommutator {anticommutator:.3e} against the sector weights off one by {drift:.3e}, the observables {observables:.3e}"
+        );
+        assert!(propagators < 1e-9, "{name}: {propagators:e}");
+        assert!(greens < 1e-9, "{name}: {greens:e}");
+        assert!(
+            anticommutator <= drift + 1e-9,
+            "{name}: the anticommutator {anticommutator:e}, the sector weights off one by {drift:e}"
+        );
+        assert!(observables < 1e-9, "{name}: {observables:e}");
+    }
+}
+
+#[test]
+#[ignore = "release: the real-time steps of the chains at the second order, minutes; registered in scripts/heavy_gates.list"]
+fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_references() {
+    // At the second order the self-energy of a row is the greater and the
+    // left-mixing component by Form S integrals (by the rule of the grid
+    // next to the diagonal and to the origin) and the lesser one by the
+    // rule of the grid. The state of the chains is compared with the
+    // frozen state of the native OCA: the propagators and the
+    // observables. The Green's functions of the chains on the real times
+    // are, for want of the rings of the second order between two real
+    // times, the kernels of nQIST on the propagators of the chains; with
+    // them the state of the chains stands against the exact references
+    // next to the first-order state, the native OCA and the XCA engine.
+    let case = named("steady");
+    let grid = Grid::small();
+    let order = std::num::NonZeroUsize::new(2).unwrap();
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-6,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_000A,
+    };
+    let native = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+    let first_order = freeze(&case, &grid, Solver::Ppsc, 1, &grid.steps());
+    let engine = freeze(&case, &grid, Solver::Xca, 2, &grid.steps());
+    let reference = reference(&case, &grid);
+    let baths = bath(&case, &grid);
+    let mut run = nqist::solver::ImpuritySolver::with_solver(
+        grid.nt,
+        grid.ntau,
+        BETA,
+        grid.h,
+        grid.kt,
+        Solver::Ppsc,
+        2,
+        native.hs.clone(),
+        fixture::hamiltonian(&case, grid.nt),
+    );
+    run.solve_atomic();
+    let lines: Vec<Line<'_>> = (0..2)
+        .map(|spin| Line {
+            bath: &baths[spin],
+            ann: native.hs.flavor(0, spin, false),
+            cre: native.hs.flavor(0, spin, true),
+        })
+        .collect();
+    let iterations =
+        nqist::tci::solver::equilibrate(&mut run, &lines, order, &options, 1e-10, 200).unwrap();
+    let clock = std::time::Instant::now();
+    nqist::tci::solver::advance(&mut run, &lines, order, &options, 4).unwrap();
+    let seconds = clock.elapsed().as_secs_f32();
+    // The propagators and the observables against the native OCA.
+    let mut propagators = 0.0f64;
+    for (mine, theirs) in run.pp_g.iter().zip(&native.pp_g) {
+        for (a, b) in [
+            (mine.ret.raw(), theirs.ret.raw()),
+            (mine.less.raw(), theirs.less.raw()),
+            (mine.lmix.raw(), theirs.lmix.raw()),
+        ] {
+            for (x, y) in a.iter().zip(b) {
+                propagators = propagators.max(size(*x - *y));
+            }
+        }
+    }
+    let mut observables = 0.0f64;
+    let mut kept = Vec::new();
+    for n in 0..=grid.nt {
+        let obs = nqist::observable::update_exp_vals(&run, n as i64);
+        let theirs = &native.observables[n];
+        for (x, y) in [
+            (obs.n_up, theirs.n_up),
+            (obs.n_dn, theirs.n_dn),
+            (obs.docc, theirs.docc),
+            (obs.e_int, theirs.e_int),
+        ] {
+            observables = observables.max((x - y).abs());
+        }
+        kept.push(fixture::Observables {
+            n_up: obs.n_up,
+            n_dn: obs.n_dn,
+            docc: obs.docc,
+            e_int: obs.e_int,
+        });
+    }
+    // The Green's functions on the stored rows by the kernels of nQIST.
+    let verts = fixture::vertices(&run.hs);
+    let pairs = channels(&grid, &case);
+    let ints = fixture::hybridizations(&pairs, &run.hs);
+    let steps = grid.steps();
+    let mut green = [
+        fixture::TwoTime::new(&steps),
+        fixture::TwoTime::new(&steps),
+    ];
+    let mut rows = 0.0f64;
+    for (k, &n) in steps.iter().enumerate() {
+        let gf = run.get_spgf(&verts, n as i64, &ints);
+        for spin in 0..2 {
+            for j in 0..=n {
+                let ret = gf[spin].ret.raw_block_at(n as i64, j as i64)[0];
+                let less = gf[spin].less.raw_block_at(j as i64, n as i64)[0];
+                green[spin].store(k, j, ret, less);
+                rows = rows
+                    .max(size(ret - native.green[spin].ret(k)[j]))
+                    .max(size(less - native.green[spin].less(k)[j]));
+            }
+        }
+    }
+    // The Matsubara component of the chains by their own rings.
+    let state = State {
+        hs: &run.hs,
+        propagators: (0..run.hs.ns())
+            .map(|s| &run.pp_g[s] as &dyn Stored)
+            .collect(),
+        path: grid.path(),
+    };
+    let rings = green_of(&lines, &state, &grid);
+    let mut matsubara = Vec::new();
+    for spin in 0..2 {
+        let mut axis = Vec::new();
+        for m in 0..=grid.ntau {
+            axis.push(rings.matsubara(spin, order, m).unwrap().re);
+        }
+        matsubara.push(axis);
+    }
+    let frozen = Frozen {
+        case: case.clone(),
+        grid,
+        solver: Solver::Ppsc,
+        order: 2,
+        iterations,
+        hs: run.hs.clone(),
+        ham: fixture::hamiltonian(&case, grid.nt),
+        pp_mu: run.pp_mu,
+        pp_g: run.pp_g.clone(),
+        pp_sigma: run.pp_sigma.clone(),
+        bath: bath(&case, &grid),
+        matsubara,
+        observables: kept,
+        green,
+    };
+    let mine = deviations(&frozen, &reference);
+    let first = deviations(&first_order, &reference);
+    let theirs = deviations(&native, &reference);
+    let xca = deviations(&engine, &reference);
+    println!(
+        "the real-time steps of the chains at the second order: {iterations} equilibrium steps, the real-time steps in {seconds:.1} s; against the native oca: the propagators {propagators:.3e}, the observables {observables:.3e}, the green's functions {rows:.3e}; against the exact references (matsubara, real time, drift): the chains {:.3e} {:.3e} {:.3e}; the native nca {:.3e} {:.3e} {:.3e}; the native oca {:.3e} {:.3e} {:.3e}; the xca engine {:.3e} {:.3e} {:.3e}",
+        mine.matsubara,
+        mine.realtime,
+        mine.drift,
+        first.matsubara,
+        first.realtime,
+        first.drift,
+        theirs.matsubara,
+        theirs.realtime,
+        theirs.drift,
+        xca.matsubara,
+        xca.realtime,
+        xca.drift
+    );
+    assert!(propagators < 1e-2, "the propagators against the native oca: {propagators:e}");
+    assert!(observables < 1e-3, "the observables against the native oca: {observables:e}");
+    assert!(rows < 1e-2, "the green's functions against the native oca: {rows:e}");
+    assert!(
+        mine.realtime < first.realtime / 2.0,
+        "the chains at the second order in real time {mine:?} against the first order {first:?}"
+    );
+    assert!(
+        mine.realtime < 2.0 * theirs.realtime,
+        "the chains at the second order in real time {mine:?} against the native oca {theirs:?}"
     );
 }

@@ -32,6 +32,11 @@
 //! ([`Coincident`]): the kernels of the native solvers evaluate the
 //! lesser and the left-mixing components with the chain-earlier vertex
 //! first, and every other component with the chain-later one.
+//!
+//! The value at the grid points of the contour is [`Skeleton::value`]
+//! and [`Ring::value`]; [`Skeleton::read`] and [`Ring::read`] take any
+//! [`Reader`] of the lines instead, one that reads between the points
+//! included (`super::interp::Smooth`).
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
@@ -173,6 +178,73 @@ pub struct State<'a> {
     pub path: Path,
 }
 
+/// A way to read the lines of the skeletons at points of the contour:
+/// [`OnGrid`] at the grid points, `super::interp::Smooth` between them.
+pub trait Reader {
+    /// A point of the contour the lines are read at.
+    type Site: Copy;
+
+    /// Whether `a` and `b` are one point of the contour.
+    fn same(&self, a: Self::Site, b: Self::Site) -> bool;
+
+    /// Whether `a` is not earlier than `b`.
+    fn later(&self, a: Self::Site, b: Self::Site) -> bool;
+
+    /// The element `at` of the two-time function `stored` at `z1` and
+    /// `z2`, `z1` being not earlier than `z2` when `later`: the value of
+    /// the line in the primitive convention, which
+    /// [`super::contour::OnPath::ordered`] gives at the grid points.
+    fn ordered(
+        &self,
+        stored: &dyn Stored,
+        at: Element,
+        z1: Self::Site,
+        z2: Self::Site,
+        later: bool,
+    ) -> Complex;
+}
+
+/// The lines read at the grid points of a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnGrid {
+    path: Path,
+}
+
+impl OnGrid {
+    /// The reading of the grid points on the contour of `path`.
+    pub fn new(path: Path) -> Self {
+        Self { path }
+    }
+
+    /// The contour.
+    pub fn path(&self) -> Path {
+        self.path
+    }
+}
+
+impl Reader for OnGrid {
+    type Site = Point;
+
+    fn same(&self, a: Point, b: Point) -> bool {
+        self.path.canonical(a) == self.path.canonical(b)
+    }
+
+    fn later(&self, a: Point, b: Point) -> bool {
+        self.path.later(a, b)
+    }
+
+    fn ordered(
+        &self,
+        stored: &dyn Stored,
+        at: Element,
+        z1: Point,
+        z2: Point,
+        later: bool,
+    ) -> Complex {
+        OnPath::new(stored, at, self.path).ordered(z1, z2, later)
+    }
+}
+
 /// The order of two vertices at the same point of the contour: the one
 /// the component the integrand belongs to continues into its coincident
 /// vertices. The vertices of a skeleton at one point are ordered by
@@ -294,22 +366,32 @@ pub fn green<'a>(
 }
 
 impl Skeleton<'_> {
-    /// The contour-ordered integrand at the vertices `z` in chain order
-    /// (`z[k]` at `v_k`, `z[0]` the chain start): the prefactor, the
-    /// bath factor of every line and the propagator of every segment,
-    /// with the operators along the chain. Two vertices at different
-    /// points are ordered as they lie on the path, two at one point as
-    /// `tie` says.
+    /// [`Self::read`] at the grid points of the contour of the state.
     pub fn value(&self, state: &State<'_>, z: &[Point], tie: Coincident) -> DenseMat {
-        let path = state.path;
+        self.read(state, &OnGrid::new(state.path), z, tie)
+    }
+
+    /// The contour-ordered integrand at the sites `z` in chain order
+    /// (`z[k]` at `v_k`, `z[0]` the chain start), the lines read with
+    /// `reader`: the prefactor, the bath factor of every line and the
+    /// propagator of every segment, with the operators along the chain.
+    /// Two vertices at different points are ordered as they lie on the
+    /// contour, two at one point as `tie` says.
+    pub fn read<R: Reader>(
+        &self,
+        state: &State<'_>,
+        reader: &R,
+        z: &[R::Site],
+        tie: Coincident,
+    ) -> DenseMat {
         assert_eq!(
             z.len(),
             self.ops.len(),
-            "Skeleton::value: a point for every vertex of the chain"
+            "Skeleton::read: a site for every vertex of the chain"
         );
         let mut factor = self.prefactor;
         for chord in &self.lines {
-            factor *= bath(chord, z, path, tie);
+            factor *= bath(reader, chord, z, tie);
         }
         // The chain from its start: `op_0`, then the propagator and the
         // operator of every further vertex.
@@ -317,12 +399,12 @@ impl Skeleton<'_> {
         for (k, &sector) in self.gs.iter().enumerate() {
             let (a, b) = (z[k + 1], z[k]);
             let d = block(
+                reader,
                 state.propagators[sector],
                 state.hs.sectors[sector].dim,
-                path,
                 a,
                 b,
-                order(path, tie, a, b, k + 1, k),
+                order(reader, tie, a, b, k + 1, k),
             );
             product = d.mat_mul(&product);
             product = self.ops[k + 1].mat_mul(&product);
@@ -338,30 +420,41 @@ impl Skeleton<'_> {
 }
 
 impl Ring<'_> {
-    /// The contour-ordered integrand at the vertices `z` in the order of
+    /// [`Self::read`] at the grid points of the contour of the state.
+    pub fn value(&self, state: &State<'_>, z: &[Point], tie: Coincident) -> Complex {
+        self.read(state, &OnGrid::new(state.path), z, tie)
+    }
+
+    /// The contour-ordered integrand at the sites `z` in the order of
     /// the ring (`z[w]` at `v_w`, `z[0]` the vertex creation, `z[p]` the
-    /// vertex annihilation): the trace over its sector of the ring with
-    /// its prefactor, the bath factor of every line and the propagator
-    /// of every segment. Two vertices at different points are ordered as
-    /// they lie on the path, two at one point by their positions in the
-    /// ring as `tie` says. The propagator that closes the ring therefore
-    /// runs around the end of the contour between two vertices at one
-    /// point, the long way round where every other propagator is the
-    /// short one. A ring at coincident external vertices is the greater
-    /// component for [`Coincident::Later`] and the lesser one for
+    /// vertex annihilation), the lines read with `reader`: the trace
+    /// over its sector of the ring with its prefactor, the bath factor
+    /// of every line and the propagator of every segment. Two vertices
+    /// at different points are ordered as they lie on the contour, two
+    /// at one point by their positions in the ring as `tie` says. The
+    /// propagator that closes the ring therefore runs around the end of
+    /// the contour between two vertices at one point, the long way round
+    /// where every other propagator is the short one. A ring at
+    /// coincident external vertices is the greater component for
+    /// [`Coincident::Later`] and the lesser one for
     /// [`Coincident::Earlier`]; on the imaginary axis the Matsubara
     /// component at `0` takes [`Coincident::Later`].
-    pub fn value(&self, state: &State<'_>, z: &[Point], tie: Coincident) -> Complex {
-        let path = state.path;
+    pub fn read<R: Reader>(
+        &self,
+        state: &State<'_>,
+        reader: &R,
+        z: &[R::Site],
+        tie: Coincident,
+    ) -> Complex {
         let n = self.ops.len();
         assert_eq!(
             z.len(),
             n,
-            "Ring::value: a point for every vertex of the ring"
+            "Ring::read: a site for every vertex of the ring"
         );
         let mut factor = self.prefactor;
         for chord in &self.lines {
-            factor *= bath(chord, z, path, tie);
+            factor *= bath(reader, chord, z, tie);
         }
         // The ring from the vertex creation: `op_0`, then the propagator
         // and the operator of every further vertex, up to the propagator
@@ -372,12 +465,12 @@ impl Ring<'_> {
             let next = if w + 1 < n { w + 1 } else { 0 };
             let (a, b) = (z[next], z[w]);
             let d = block(
+                reader,
                 state.propagators[sector],
                 state.hs.sectors[sector].dim,
-                path,
                 a,
                 b,
-                order(path, tie, a, b, next, w),
+                order(reader, tie, a, b, next, w),
             );
             product = d.mat_mul(&product);
             if w + 1 < n {
@@ -385,46 +478,54 @@ impl Ring<'_> {
             }
         }
         let closing = state.hs.sectors[self.gs[n - 1]].dim;
-        (0..closing).fold(Complex::ZERO, |sum, i| {
-            sum + factor * product.get(i, i)
-        })
+        (0..closing).fold(Complex::ZERO, |sum, i| sum + factor * product.get(i, i))
     }
 }
 
-/// Whether the vertex at `a` is not earlier than the one at `b` on
-/// `path`: the vertices of a skeleton at one point are ordered as `tie`
-/// says by their positions `pa` and `pb` in it.
-fn order(path: Path, tie: Coincident, a: Point, b: Point, pa: usize, pb: usize) -> bool {
-    if path.canonical(a) == path.canonical(b) {
+/// Whether the vertex at `a` is not earlier than the one at `b`: the
+/// vertices of a skeleton at one point are ordered as `tie` says by
+/// their positions `pa` and `pb` in it.
+fn order<R: Reader>(
+    reader: &R,
+    tie: Coincident,
+    a: R::Site,
+    b: R::Site,
+    pa: usize,
+    pb: usize,
+) -> bool {
+    if reader.same(a, b) {
         (tie == Coincident::Later) == (pa > pb)
     } else {
-        path.later(a, b)
+        reader.later(a, b)
     }
 }
 
 /// The bath function of a line at the vertex where the electron comes
 /// back and at the one where it leaves.
-fn bath(chord: &Chord<'_>, z: &[Point], path: Path, tie: Coincident) -> Complex {
+fn bath<R: Reader>(reader: &R, chord: &Chord<'_>, z: &[R::Site], tie: Coincident) -> Complex {
     let (comes, leaves) = (z[chord.comes], z[chord.leaves]);
-    let later = order(path, tie, comes, leaves, chord.comes, chord.leaves);
-    OnPath::new(chord.line.bath, Element::SCALAR, path).ordered(comes, leaves, later)
+    let later = order(reader, tie, comes, leaves, chord.comes, chord.leaves);
+    reader.ordered(chord.line.bath, Element::SCALAR, comes, leaves, later)
 }
 
 /// The block of the propagator of a sector of dimension `dim` at the
-/// vertices `a` (first) and `b`, the first one not earlier when `later`.
-fn block(
+/// sites `a` (first) and `b`, the first one not earlier when `later`.
+fn block<R: Reader>(
+    reader: &R,
     propagator: &dyn Stored,
     dim: usize,
-    path: Path,
-    a: Point,
-    b: Point,
+    a: R::Site,
+    b: R::Site,
     later: bool,
 ) -> DenseMat {
     let mut out = DenseMat::zeros(dim);
     for row in 0..dim {
         for col in 0..dim {
-            let on = OnPath::new(propagator, Element { row, col }, path);
-            out.set(row, col, on.ordered(a, b, later));
+            out.set(
+                row,
+                col,
+                reader.ordered(propagator, Element { row, col }, a, b, later),
+            );
         }
     }
     out

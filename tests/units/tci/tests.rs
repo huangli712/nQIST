@@ -774,3 +774,50 @@ fn a_block_rook_search_out_of_rounds_reports_an_unbounded_error() {
     let residual = cross_residual(&full, shape, &long.rows, &long.cols).unwrap();
     assert!(residual < 20.0 * limits.tolerance, "{residual:e}");
 }
+
+// ------------------------------------------- the check of a claim of convergence
+
+#[test]
+fn a_claim_of_convergence_is_checked_away_from_the_pivots() {
+    // Given: a function that is the constant 1 along the row and the
+    // column of the initial index and richer elsewhere, so that every
+    // slice at the pivots of the first sweep decomposes to the rank 1.
+    let n = 8usize;
+    let f = |index: &[usize]| {
+        Complex::new(
+            1.0 + u8::from(index[0] >= 4) as f64 * index[1] as f64 * index[2] as f64,
+            0.0,
+        )
+    };
+    let dims = [n, n, n];
+    let mut fit = Fit::new(&f, &dims).unwrap_or_else(|e| panic!("Fit::new: {e}"));
+    // When: it runs from the origin with the default settings apart from
+    // the tolerance.
+    let options = TciOptions {
+        tolerance: 1e-9,
+        ..TciOptions::default()
+    };
+    let (termination, stats) = fit
+        .run(&[0, 0, 0], &options)
+        .unwrap_or_else(|e| panic!("Fit::run: {e}"));
+    let tt = fit
+        .to_tensor_train()
+        .unwrap_or_else(|e| panic!("Fit::to_tensor_train: {e}"));
+    // Then: it does not stop on the constant tensor; the pivots reach the
+    // indices where the function is not the constant and the
+    // interpolation is the function everywhere.
+    assert_eq!(termination, Termination::Converged);
+    assert_eq!(tt.ranks(), vec![1, 2, 2, 1]);
+    assert!(stats.sweeps >= 2, "sweeps: {}", stats.sweeps);
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let deviation = tt.evaluate(&[i, j, k]).minus(f(&[i, j, k])).magnitude();
+                assert!(
+                    deviation < 1e-8,
+                    "deviation {deviation:e} at [{i}, {j}, {k}]"
+                );
+            }
+        }
+    }
+}

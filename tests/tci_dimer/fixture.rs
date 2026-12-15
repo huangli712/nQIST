@@ -11,7 +11,12 @@
 //! and the level `-0.3` coupled to the down spin with `0.35`. A quench
 //! takes effect from the first real time step, in the Hamiltonian and
 //! in the couplings of the bath alike; the time `0` still carries the
-//! initial values.
+//! initial values. The case `free` has no interaction and couples the
+//! impurity weakly to the bath levels `1.2` and `-1.2`: the series in
+//! the hybridization converges there, which makes its runs of the
+//! higher orders of XCA the references of the loops. The state NCA
+//! reaches is not exact without interaction: NCA is exact up to the
+//! first order in the hybridization only.
 //!
 //! [`freeze`] runs one of the solvers of nQIST and keeps its state,
 //! without the hybridization channels it was fed: those are the closed
@@ -71,7 +76,10 @@ fn level(eps: f64, v_initial: f64, v_final: f64) -> Level {
 
 /// The cases of the bench: the atomic limit; the dimer at `U = 3`
 /// without a quench; a quench `U = 3 -> 4` with the bath couplings
-/// raised by a quarter; and two bath levels per spin.
+/// raised by a quarter; two bath levels per spin; and the dimer without
+/// interaction, coupled weakly to far bath levels, where the series in
+/// the hybridization converges (its terms shrink by a factor of about
+/// `0.1` from one order to the next).
 pub fn cases() -> Vec<Case> {
     vec![
         Case {
@@ -99,6 +107,11 @@ pub fn cases() -> Vec<Case> {
                 vec![level(0.5, 0.40, 0.40), level(1.1, 0.20, 0.20)],
                 vec![level(-0.3, 0.35, 0.35), level(-0.9, 0.15, 0.15)],
             ],
+        },
+        Case {
+            name: "free",
+            u: [0.0, 0.0],
+            levels: [vec![level(1.2, 0.30, 0.30)], vec![level(-1.2, 0.28, 0.28)]],
         },
     ]
 }
@@ -275,7 +288,7 @@ pub fn channels(grid: &Grid, case: &Case) -> Vec<(ContourGreen, ContourGreen)> {
 }
 
 /// The Green's function vertices, up and down.
-fn vertices(hs: &HilbertSpace) -> [GfVertex; 2] {
+pub fn vertices(hs: &HilbertSpace) -> [GfVertex; 2] {
     [
         GfVertex {
             op_ann_fl: hs.flavor(0, 0, false),
@@ -289,7 +302,7 @@ fn vertices(hs: &HilbertSpace) -> [GfVertex; 2] {
 }
 
 /// The hybridization channels of the bath pairs of [`channels`].
-fn hybridizations<'a>(
+pub fn hybridizations<'a>(
     pairs: &'a [(ContourGreen, ContourGreen)],
     hs: &HilbertSpace,
 ) -> Vec<Hybridization<'a>> {
@@ -337,7 +350,8 @@ pub struct TwoTime {
 }
 
 impl TwoTime {
-    fn new(steps: &[usize]) -> Self {
+    /// The empty rows of the steps `steps`.
+    pub fn new(steps: &[usize]) -> Self {
         let mut offsets = Vec::with_capacity(steps.len());
         let mut len = 0;
         for &n in steps {
@@ -373,7 +387,9 @@ impl TwoTime {
         &self.less[self.offsets[k]..self.offsets[k] + self.steps[k] + 1]
     }
 
-    fn store(&mut self, k: usize, j: usize, ret: Complex, less: Complex) {
+    /// Stores the entries `G^R(n, j)` and `G^<(j, n)` of the stored step
+    /// `k` at `j`.
+    pub fn store(&mut self, k: usize, j: usize, ret: Complex, less: Complex) {
         let at = self.offsets[k] + j;
         self.ret[at] = ret;
         self.less[at] = less;
@@ -408,13 +424,21 @@ pub struct Frozen {
     pub green: [TwoTime; 2],
 }
 
-/// Run the solver `solver` at the order `order` on `case` and `grid`
-/// and keep its state ([`Frozen`]): the Matsubara steps of the
-/// equilibrium loop, then the real-time steps, the observables and the
-/// rows of the Green's functions of the steps `steps`, as the dimer
-/// benches do; at the end the self-energy of every row is computed once
-/// more from the solved propagators.
-pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[usize]) -> Frozen {
+/// The solver `solver` at the order `order` on `case` and `grid` after
+/// its equilibrium loop.
+struct Relaxed {
+    run: ImpuritySolver,
+    hs: HilbertSpace,
+    /// `G^M(tau_m)` per spin and Matsubara point at the end of the loop.
+    matsubara: Vec<Vec<f64>>,
+    /// The number of Matsubara steps of the loop.
+    iterations: usize,
+}
+
+/// Run the equilibrium loop of the solver `solver` at the order `order`
+/// on `case` and `grid`: the Matsubara steps up to the one that changes
+/// no Green's function more than [`CONVERGED`].
+fn relax(case: &Case, grid: &Grid, solver: Solver, order: usize) -> Relaxed {
     let hs = build(1, SectorClass::SpinResolved);
     let ham = hamiltonian(case, grid.nt);
     let mut run = ImpuritySolver::with_solver(
@@ -426,7 +450,7 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
         solver,
         order,
         hs.clone(),
-        ham.clone(),
+        ham,
     );
     run.solve_atomic();
     let pairs = channels(grid, case);
@@ -454,6 +478,66 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
         }
         last = matsubara.clone();
     }
+    Relaxed {
+        run,
+        hs,
+        matsubara,
+        iterations,
+    }
+}
+
+/// Run the equilibrium loop of the solver `solver` at the order `order`
+/// on `case` and `grid` and keep the state ([`Frozen`]): the Matsubara
+/// steps of the loop and, for `Solver::Ppsc`, the Matsubara self-energy
+/// computed once more from the solved propagators. No real-time step is
+/// taken: the observables and the rows of the Green's functions are
+/// empty, and [`deviations`] reports the Matsubara component alone.
+pub fn equilibrium(case: &Case, grid: &Grid, solver: Solver, order: usize) -> Frozen {
+    let Relaxed {
+        mut run,
+        hs,
+        matsubara,
+        iterations,
+    } = relax(case, grid, solver, order);
+    let pairs = channels(grid, case);
+    let ints = hybridizations(&pairs, &hs);
+    if matches!(solver, Solver::Ppsc) {
+        run.update_sigma(-1, &ints);
+    }
+    Frozen {
+        case: case.clone(),
+        grid: *grid,
+        solver,
+        order,
+        iterations,
+        hs,
+        ham: hamiltonian(case, grid.nt),
+        pp_mu: run.pp_mu,
+        pp_g: run.pp_g.clone(),
+        pp_sigma: run.pp_sigma.clone(),
+        bath: bath(case, grid),
+        matsubara,
+        observables: Vec::new(),
+        green: [TwoTime::new(&[]), TwoTime::new(&[])],
+    }
+}
+
+/// Run the solver `solver` at the order `order` on `case` and `grid`
+/// and keep its state ([`Frozen`]): the Matsubara steps of the
+/// equilibrium loop, then the real-time steps, the observables and the
+/// rows of the Green's functions of the steps `steps`, as the dimer
+/// benches do; at the end the self-energy of every row is computed once
+/// more from the solved propagators.
+pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[usize]) -> Frozen {
+    let Relaxed {
+        mut run,
+        hs,
+        matsubara,
+        iterations,
+    } = relax(case, grid, solver, order);
+    let pairs = channels(grid, case);
+    let verts = vertices(&hs);
+    let ints = hybridizations(&pairs, &hs);
     run.set_t0();
     for tstp in 0..=(grid.kt as i64) {
         run.pp_step(tstp, &ints);
@@ -505,7 +589,7 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
         order,
         iterations,
         hs,
-        ham,
+        ham: hamiltonian(case, grid.nt),
         pp_mu: run.pp_mu,
         pp_g: run.pp_g.clone(),
         pp_sigma: run.pp_sigma.clone(),

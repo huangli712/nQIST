@@ -1,0 +1,647 @@
+// Project : nQIST
+// File    : src/tci/sigma.rs
+// Purpose : the self-energy of the skeleton diagrams of the hybridization
+//           expansion on a state of propagators, component by component,
+//           in the components nQIST stores.
+
+use std::num::NonZeroUsize;
+
+use kadanoffbaym::complex::Complex;
+use kadanoffbaym::linalg::DenseMat;
+use kadanoffbaym::weights::Integrator;
+
+use super::contour::{Branch, Point};
+use super::forms::{Chain, FormOptions, Stretch, integrate};
+use super::integrand::{Coincident, Line, Skeleton, State, self_energy};
+use super::interp::{Site, Smooth};
+use super::options::TciError;
+
+/// The self-energy of the hybridization expansion on a state of
+/// propagators, in the components nQIST stores.
+pub struct Sigma<'a, 'p, 'l> {
+    /// The state the chains are read on.
+    pub state: &'a State<'p>,
+    /// The hybridization lines.
+    pub lines: &'a [Line<'l>],
+    /// The reader of the lines and the propagators between the grid
+    /// points.
+    pub reader: Smooth,
+    /// The options of the integrals on the unit cube.
+    pub options: FormOptions,
+    /// The steps of the imaginary and of the real grid.
+    pub steps: (f64, f64),
+    /// The Gregory weights of the grid, for the stretches that the rule
+    /// of the grid integrates: those of the window of one step. The rows
+    /// of a wider window reach, over its start-up rows, beyond an
+    /// interval shorter than the window, and a nested integral cannot
+    /// follow them there.
+    pub integrator: Integrator,
+    /// The number of steps within which the rule of the grid replaces
+    /// the interpolation: within that distance of the start of the real
+    /// axis and of the diagonal of the real times, the propagators a
+    /// solver stored leave their smooth continuation (its start-up band),
+    /// and the interpolation of a cube that reaches into the band is not
+    /// accurate.
+    pub layer: usize,
+}
+
+/// The powers of `i`.
+const POWER_OF_I: [Complex; 4] = [
+    Complex::new(1.0, 0.0),
+    Complex::new(0.0, 1.0),
+    Complex::new(-1.0, 0.0),
+    Complex::new(0.0, -1.0),
+];
+
+/// Why the Matsubara component is not built at an order.
+const BEYOND: &str =
+    "the chains of the fourth order and beyond are not built: their factor is not measured";
+/// Why the components on the real times are not built at an order.
+const THIRD: &str = "the greater, the left-mixing and the lesser component are built up to the second order: the factor of the third order is not measured";
+
+/// The component that is built, with the factors that turn the chains of
+/// every order into what nQIST stores. The chains are read in the
+/// primitive convention; the factor of every term was measured against
+/// the native and the XCA kernels: a term of a component between real
+/// points with `b` vertices on the backward branch and `f` on a forward
+/// stretch carries `(-i)^b i^f`, a term of the Matsubara component
+/// `1/i`.
+#[derive(Clone, Copy)]
+enum Stored {
+    /// The Matsubara component: every order, the product of the first
+    /// included, times `1/i`.
+    Matsubara,
+    /// The greater component on the forward branch: the product of the
+    /// first order as it is; a term of the second order with `f` vertices
+    /// on the real stretch times `i^f`.
+    Greater,
+    /// The left-mixing component: the product of the first order as it
+    /// is; a term of the second order with `f` vertices on the real
+    /// stretch times `i^f`.
+    Left,
+    /// The lesser component on the forward branch: the product of the
+    /// first order as it is; a term of the second order with `b` vertices
+    /// on the backward branch and `f` on the forward stretch times
+    /// `(-i)^b i^f`.
+    Lesser,
+}
+
+impl Stored {
+    /// Whether the chains up to the order `order` are built into the
+    /// component.
+    fn check(self, order: NonZeroUsize) -> Result<(), TciError> {
+        for level in 2..=order.get() {
+            self.factor(level, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    /// The factor of the product of the first order.
+    fn first(self) -> Complex {
+        match self {
+            Stored::Matsubara => POWER_OF_I[3],
+            _ => POWER_OF_I[0],
+        }
+    }
+
+    /// The factor of the chains of the order `level`, from the second on,
+    /// with `backward` vertices on the backward branch and `forward` on
+    /// the forward stretch.
+    fn factor(self, level: usize, backward: usize, forward: usize) -> Result<Complex, TciError> {
+        match (self, level) {
+            (Stored::Matsubara, 2..=3) => Ok(POWER_OF_I[3]),
+            (Stored::Greater | Stored::Left, 2) => Ok(POWER_OF_I[forward % 4]),
+            (Stored::Lesser, 2) => Ok(POWER_OF_I[(forward + 3 * backward) % 4]),
+            (Stored::Matsubara, _) => Err(TciError::BadOptions(BEYOND)),
+            (Stored::Greater | Stored::Left | Stored::Lesser, _) => {
+                Err(TciError::BadOptions(THIRD))
+            }
+        }
+    }
+}
+
+/// A stretch of the grid an inner vertex of a chain runs in. A vertex
+/// runs from the vertex before it up to `hi`, the first one of the
+/// stretch from `lo`; with `down` it runs from `lo` up to the vertex
+/// before it instead: the backward branch runs against the times.
+#[derive(Clone, Copy)]
+struct Run {
+    branch: Branch,
+    lo: usize,
+    hi: usize,
+    down: bool,
+}
+
+/// Adds the elements of `value`, times `scale`, to those of `data`.
+fn accumulate(data: &mut [Complex], value: &[Complex], scale: Complex) {
+    for (entry, element) in data.iter_mut().zip(value) {
+        *entry += *element * scale;
+    }
+}
+
+/// The ways `count` vertices in a row lie on `segments` stretches along
+/// the contour: a non-decreasing choice of a stretch for every vertex,
+/// given as the numbers of the stretches.
+fn placements(count: usize, segments: usize) -> Vec<Vec<usize>> {
+    let mut ways = vec![Vec::new()];
+    for _ in 0..count {
+        ways = ways
+            .iter()
+            .flat_map(|way| {
+                (way.last().copied().unwrap_or(0)..segments).map(move |k| {
+                    let mut next = way.clone();
+                    next.push(k);
+                    next
+                })
+            })
+            .collect();
+    }
+    ways
+}
+
+/// The ways the inner vertices of a chain from the imaginary point `m`
+/// to the forward point `n` can share the two stretches: `a` of them on
+/// the imaginary stretch up to `end`, the others on the real stretch
+/// from the origin, each way with the scale of its measure in the units
+/// of the two grids. A stretch without length takes no vertex.
+fn shares(inner: usize, m: usize, end: usize, n: usize, steps: (f64, f64)) -> Vec<(usize, f64)> {
+    (0..=inner)
+        .filter(|&a| (a == 0 || m < end) && (inner - a == 0 || n > 0))
+        .map(|a| (a, steps.0.powi(a as i32) * steps.1.powi((inner - a) as i32)))
+        .collect()
+}
+
+/// A site of the contour.
+fn site(branch: Branch, time: f64) -> Site {
+    Site { branch, time }
+}
+
+/// A point of the imaginary axis.
+fn point(index: usize) -> Point {
+    Point {
+        branch: Branch::Imaginary,
+        index,
+    }
+}
+
+/// A point of the forward branch.
+fn forward_point(index: usize) -> Point {
+    Point {
+        branch: Branch::Forward,
+        index,
+    }
+}
+
+impl Sigma<'_, '_, '_> {
+    /// The chains of the order `order` that end in the sector `out`.
+    fn chains(&self, out: usize, order: usize) -> Vec<Skeleton<'_>> {
+        self_energy(self.state.hs, self.lines, order)
+            .into_iter()
+            .filter(|skeleton| skeleton.out == out)
+            .collect()
+    }
+
+    /// The product of the chains at the two ends of the chain, two
+    /// vertices at one point read with the order `tie`, times `factor`,
+    /// added to the elements of `data`.
+    fn product(
+        &self,
+        chains: &[Skeleton<'_>],
+        ends: &[Point; 2],
+        tie: Coincident,
+        factor: Complex,
+        data: &mut [Complex],
+    ) {
+        for skeleton in chains {
+            let value = skeleton.value(self.state, ends, tie);
+            accumulate(data, value.raw(), factor);
+        }
+    }
+
+    /// The chains of the orders `1..=order` that end in the sector `out`,
+    /// between the two ends `ends`: the product of the first order there,
+    /// two vertices at one point read with the order `tie`, and, for the
+    /// other orders, the sum over what `cubes` gives of the integral on
+    /// each cube, with `forward` of its vertices on the real stretch,
+    /// times its measure and its factor of the component `stored`.
+    fn between(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        ends: &[Point; 2],
+        tie: Coincident,
+        stored: Stored,
+        cubes: &dyn Fn(usize) -> Vec<(Chain, f64, usize, usize)>,
+    ) -> Result<DenseMat, TciError> {
+        let dim = self.state.hs.sectors[out].dim;
+        let mut data = vec![Complex::ZERO; dim * dim];
+        for level in 1..=order.get() {
+            let chains = self.chains(out, level);
+            if chains.is_empty() {
+                continue;
+            }
+            let inner = 2 * level - 2;
+            if inner == 0 {
+                self.product(&chains, ends, tie, stored.first(), &mut data);
+                continue;
+            }
+            for (chain, measure, backward, forward) in cubes(inner) {
+                let scale = stored.factor(level, backward, forward)? * Complex::new(measure, 0.0);
+                for (k, entry) in data.iter_mut().enumerate() {
+                    let (row, col) = (k / dim, k % dim);
+                    // Two vertices at one point are read in the order of
+                    // the chain, with the contour.
+                    let integrand = |sites: &[Site]| -> Complex {
+                        chains
+                            .iter()
+                            .map(|skeleton| {
+                                skeleton
+                                    .read(self.state, &self.reader, sites, Coincident::Later)
+                                    .get(row, col)
+                            })
+                            .fold(Complex::ZERO, |sum, value| sum + value)
+                    };
+                    if let Some(integral) = integrate(&chain, &integrand, &self.options)? {
+                        *entry += integral.value * scale;
+                    }
+                }
+            }
+        }
+        Ok(DenseMat::from_vec(dim, dim, data))
+    }
+
+    /// The same chains by the rule of the grid alone: the product of the
+    /// first order and, for the other orders, the sum over what `runs`
+    /// gives of the nested Gregory integral over the vertices running in
+    /// their stretches, with `backward` of them on the backward branch
+    /// and `forward` on the forward stretch, times its measure and its
+    /// factor of the component `stored`.
+    fn on_the_grid(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        ends: &[Point; 2],
+        tie: Coincident,
+        stored: Stored,
+        runs: &dyn Fn(usize) -> Vec<(Vec<Run>, f64, usize, usize)>,
+    ) -> Result<DenseMat, TciError> {
+        let dim = self.state.hs.sectors[out].dim;
+        let mut data = vec![Complex::ZERO; dim * dim];
+        for level in 1..=order.get() {
+            let chains = self.chains(out, level);
+            if chains.is_empty() {
+                continue;
+            }
+            let inner = 2 * level - 2;
+            if inner == 0 {
+                self.product(&chains, ends, tie, stored.first(), &mut data);
+                continue;
+            }
+            for (stretch, measure, backward, forward) in runs(inner) {
+                let value = self.grid(&chains, ends, &stretch);
+                accumulate(
+                    &mut data,
+                    &value,
+                    stored.factor(level, backward, forward)? * Complex::new(measure, 0.0),
+                );
+            }
+        }
+        Ok(DenseMat::from_vec(dim, dim, data))
+    }
+
+    /// The nested Gregory integral of the chains between the two ends
+    /// `ends`, every inner vertex running in its stretch: the vertex of
+    /// the level `level` runs in `runs[level - 1]`, from the vertex before
+    /// it to the end of the stretch. An interval without length
+    /// contributes nothing.
+    fn grid(&self, chains: &[Skeleton<'_>], ends: &[Point; 2], runs: &[Run]) -> Vec<Complex> {
+        let count = chains[0].ops.len();
+        let mut z = vec![ends[0]; count];
+        z[count - 1] = ends[1];
+        self.run_level(chains, &mut z, runs, 1, runs[0].lo)
+    }
+
+    /// One level of [`Self::grid`]: the vertex `level` runs in its
+    /// stretch from `previous`, the vertex before it.
+    fn run_level(
+        &self,
+        chains: &[Skeleton<'_>],
+        z: &mut [Point],
+        runs: &[Run],
+        level: usize,
+        previous: usize,
+    ) -> Vec<Complex> {
+        let size = self.state.hs.sectors[chains[0].out].dim.pow(2);
+        if level + 1 == z.len() {
+            let mut data = vec![Complex::ZERO; size];
+            for skeleton in chains {
+                // Two vertices at one point are read in the order of the
+                // chain, with the contour.
+                let value = skeleton.value(self.state, z, Coincident::Later);
+                accumulate(&mut data, value.raw(), Complex::ONE);
+            }
+            return data;
+        }
+        let run = &runs[level - 1];
+        // The interval the vertex runs in: from the vertex before it up to
+        // the end of the stretch, or from the start of the stretch up to
+        // the vertex before it when the stretch runs down.
+        let (start, stop) = if run.down {
+            (run.lo, previous)
+        } else {
+            (previous, run.hi)
+        };
+        if start == stop {
+            return vec![Complex::ZERO; size];
+        }
+        let mut total = vec![Complex::ZERO; size];
+        for x in start..=stop {
+            z[level] = Point {
+                branch: run.branch,
+                index: x,
+            };
+            // The first vertex of a stretch starts from the start of the
+            // stretch.
+            let next = runs.get(level).map_or(x, |next| {
+                if next.branch == run.branch {
+                    x
+                } else {
+                    next.lo
+                }
+            });
+            let value = self.run_level(chains, z, runs, level + 1, next);
+            accumulate(
+                &mut total,
+                &value,
+                Complex::new(self.integrator.giw.at(stop - start, x - start), 0.0),
+            );
+        }
+        total
+    }
+
+    /// The Matsubara component of the self-energy of the sector `out` at
+    /// the point `m` of the imaginary axis, as nQIST stores it, summed
+    /// over the orders `1..=order`: the chains from the origin to `I(m)`,
+    /// the product of the first order and the integrals of the others on
+    /// the ordered simplex between the two points, every order times
+    /// `1/i`.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
+    /// the integrals of the orders from the second on.
+    pub fn matsubara(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        m: usize,
+    ) -> Result<DenseMat, TciError> {
+        Stored::Matsubara.check(order)?;
+        let ends = [point(0), point(m)];
+        let dtau = self.steps.0;
+        // Without a stretch there is no simplex to integrate on.
+        self.between(
+            out,
+            order,
+            &ends,
+            Coincident::Later,
+            Stored::Matsubara,
+            &|inner| {
+                if m == 0 {
+                    Vec::new()
+                } else {
+                    vec![(
+                        Chain::along(Stretch::new(Branch::Imaginary, 0.0, m as f64), inner),
+                        dtau.powi(inner as i32),
+                        0,
+                        0,
+                    )]
+                }
+            },
+        )
+    }
+
+    /// The greater component of the self-energy of the sector `out`
+    /// between the forward steps `j <= n`, as nQIST stores it, summed
+    /// over the orders `1..=order`: the chains from `F(j)` to `F(n)`
+    /// along the contour; the chains of the second order enter with a
+    /// minus sign. From the second order on, a stretch within `layer`
+    /// steps is integrated by the rule of the grid and a longer one on
+    /// the unit cube.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the second order, and the errors of
+    /// the integrals.
+    pub fn greater(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        n: usize,
+        j: usize,
+    ) -> Result<DenseMat, TciError> {
+        Stored::Greater.check(order)?;
+        let ends = [forward_point(j), forward_point(n)];
+        let step = self.steps.1;
+        if n.saturating_sub(j) <= self.layer {
+            let runs = |inner: usize| {
+                vec![(
+                    vec![
+                        Run {
+                            branch: Branch::Forward,
+                            lo: j,
+                            hi: n,
+                            down: false,
+                        };
+                        inner
+                    ],
+                    step.powi(inner as i32),
+                    0,
+                    inner,
+                )]
+            };
+            return self.on_the_grid(out, order, &ends, Coincident::Later, Stored::Greater, &runs);
+        }
+        let stretch = Stretch::new(Branch::Forward, j as f64, n as f64);
+        self.between(
+            out,
+            order,
+            &ends,
+            Coincident::Later,
+            Stored::Greater,
+            &|inner| {
+                vec![(
+                    Chain::along(stretch, inner),
+                    step.powi(inner as i32),
+                    0,
+                    inner,
+                )]
+            },
+        )
+    }
+
+    /// The lesser component of the self-energy of the sector `out`
+    /// between the forward steps `j <= n`, as nQIST stores it, summed
+    /// over the orders `1..=order`: the product of the first order, the
+    /// chain read against the contour; from the second order on the chain
+    /// the long way round the contour, from `F(n)` through the backward
+    /// branch, the imaginary axis and the forward stretch up to `F(j)`,
+    /// with the inner vertices on either stretch, and a term with `b`
+    /// vertices on the backward branch and `f` on the forward stretch
+    /// times `(-i)^b i^f`. The rule of the grid integrates it.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the second order.
+    pub fn lesser(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        n: usize,
+        j: usize,
+    ) -> Result<DenseMat, TciError> {
+        Stored::Lesser.check(order)?;
+        // The chain starts at `F(n)` and ends at `F(j)`, the long way
+        // round: the backward branch, the imaginary axis, the forward
+        // stretch. Two vertices at one point take the order of the lesser
+        // component.
+        let ends = [forward_point(n), forward_point(j)];
+        let end = self.state.path.ntau();
+        let steps = self.steps;
+        let runs = |inner: usize| {
+            placements(inner, 3)
+                .into_iter()
+                .map(|way| {
+                    let mut stretch = Vec::with_capacity(inner);
+                    let (mut measure, mut backward, mut forward) = (1.0, 0, 0);
+                    for (k, segment) in way.into_iter().enumerate() {
+                        // The first vertex on the backward branch lies
+                        // anywhere up to `n`, a later one below the vertex
+                        // before it.
+                        let run = match segment {
+                            0 => Run {
+                                branch: Branch::Backward,
+                                lo: 0,
+                                hi: n,
+                                down: k > 0,
+                            },
+                            1 => Run {
+                                branch: Branch::Imaginary,
+                                lo: 0,
+                                hi: end,
+                                down: false,
+                            },
+                            _ => Run {
+                                branch: Branch::Forward,
+                                lo: 0,
+                                hi: j,
+                                down: false,
+                            },
+                        };
+                        measure *= if run.branch.is_real() {
+                            steps.1
+                        } else {
+                            steps.0
+                        };
+                        if run.branch == Branch::Backward {
+                            backward += 1;
+                        }
+                        if run.branch == Branch::Forward {
+                            forward += 1;
+                        }
+                        stretch.push(run);
+                    }
+                    (stretch, measure, backward, forward)
+                })
+                .collect()
+        };
+        self.on_the_grid(
+            out,
+            order,
+            &ends,
+            Coincident::Earlier,
+            Stored::Lesser,
+            &runs,
+        )
+    }
+
+    /// The left-mixing component of the self-energy of the sector `out`
+    /// between the forward step `n` and the imaginary point `m`, as nQIST
+    /// stores it, summed over the orders `1..=order`: the chains from
+    /// `I(m)` to `F(n)`. From the second order on, the inner vertices lie
+    /// on the imaginary stretch up to the end of the axis or on the real
+    /// stretch from the origin, and a term with `f` vertices on the real
+    /// stretch enters times `i^f`; within `layer` steps of the origin the
+    /// rule of the grid integrates them and further on the unit cube.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the second order, and the errors of
+    /// the integrals.
+    pub fn left(
+        &self,
+        out: usize,
+        order: NonZeroUsize,
+        n: usize,
+        m: usize,
+    ) -> Result<DenseMat, TciError> {
+        Stored::Left.check(order)?;
+        let ends = [point(m), forward_point(n)];
+        // Two vertices at the point the two branches share take the order
+        // of the left-mixing component.
+        let end = self.state.path.ntau();
+        let steps = self.steps;
+        if n <= self.layer {
+            let runs = |inner: usize| {
+                shares(inner, m, end, n, steps)
+                    .into_iter()
+                    .map(|(a, measure)| {
+                        let mut runs = vec![
+                            Run {
+                                branch: Branch::Imaginary,
+                                lo: m,
+                                hi: end,
+                                down: false,
+                            };
+                            a
+                        ];
+                        runs.extend(vec![
+                            Run {
+                                branch: Branch::Forward,
+                                lo: 0,
+                                hi: n,
+                                down: false,
+                            };
+                            inner - a
+                        ]);
+                        (runs, measure, 0, inner - a)
+                    })
+                    .collect()
+            };
+            return self.on_the_grid(out, order, &ends, Coincident::Earlier, Stored::Left, &runs);
+        }
+        self.between(
+            out,
+            order,
+            &ends,
+            Coincident::Earlier,
+            Stored::Left,
+            &|inner| {
+                shares(inner, m, end, n, steps)
+                    .into_iter()
+                    .map(|(a, measure)| {
+                        let first = (a, Stretch::new(Branch::Imaginary, m as f64, end as f64));
+                        let second = (inner - a, Stretch::new(Branch::Forward, 0.0, n as f64));
+                        let chain = Chain::across(
+                            site(Branch::Imaginary, m as f64),
+                            first,
+                            second,
+                            site(Branch::Forward, n as f64),
+                        );
+                        (chain, measure, 0, inner - a)
+                    })
+                    .collect()
+            },
+        )
+    }
+}

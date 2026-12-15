@@ -81,8 +81,9 @@ impl TciOptions {
 /// Why an interpolation stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Termination {
-    /// Every two-site slice was decomposed below the tolerance and no
-    /// bond grew in that sweep.
+    /// Every two-site slice was decomposed below the tolerance, no bond
+    /// grew in that sweep, and the interpolation deviates from the
+    /// function by at most twenty tolerances on random full indices.
     Converged,
     /// The sweep limit was reached first.
     MaxSweeps,
