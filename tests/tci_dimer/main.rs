@@ -8,6 +8,7 @@
 
 mod fixture;
 mod form_s;
+mod qtci;
 
 use fixture::{
     BETA, Case, Deviations, Frozen, Grid, bath, case, cases, channels, deviations, equilibrium,
@@ -2510,5 +2511,333 @@ fn every_order_of_the_skeletons_moves_toward_the_independent_references() {
             worst[2] > 1.5 * worst[0],
             "{name}, the second order subtracted: {worst:?}"
         );
+    }
+}
+
+/// A timing experiment, not a test of a criterion: what the rule of the
+/// grid costs on the real times against the cubes, per row and for the
+/// whole real-time propagation, on two grids of the same step. The rows
+/// are timed on the frozen state of the native solver of the second
+/// order, once by the rule of the grid (the `layer` past the last step)
+/// and once through the cubes (the `layer` zero, the path `Sigma` keeps
+/// for the anchors past the layer); the propagation is the one of
+/// [`propagated`], with the Dyson solves and the density matrices of
+/// every step timed alone on the self-energy the last pass left, so that
+/// what is left of the real-time steps is the self-energy rows by the
+/// rule of the grid. The same rows, the start window included, are timed
+/// once more on the frozen state and counted, which gives the cost of a
+/// point of the rule of the grid. Only the cost is measured: the accuracy of the
+/// cubes on the real times next to the diagonal band is another matter,
+/// and no library code is touched.
+#[test]
+#[ignore = "a timing experiment: minutes at the second grid"]
+fn the_cost_of_the_rule_of_the_grid_against_the_cubes_on_the_real_times() {
+    fn best_of_three<T>(mut f: impl FnMut() -> T) -> (f64, T) {
+        let mut best = f64::INFINITY;
+        let mut last = None;
+        for _ in 0..3 {
+            let clock = std::time::Instant::now();
+            let value = f();
+            best = best.min(clock.elapsed().as_secs_f64() * 1.0e3);
+            last = Some(value);
+        }
+        (best, last.unwrap())
+    }
+    fn once<T>(f: impl FnOnce() -> T) -> (f64, T) {
+        let clock = std::time::Instant::now();
+        let value = f();
+        (clock.elapsed().as_secs_f64() * 1.0e3, value)
+    }
+    fn trial<T, E>(f: impl FnOnce() -> Result<T, E>) -> (f64, Option<T>) {
+        let clock = std::time::Instant::now();
+        let value = f();
+        (clock.elapsed().as_secs_f64() * 1.0e3, value.ok())
+    }
+    fn ratio(grid_ms: f64, cube_ms: f64) -> String {
+        if cube_ms > 0.0 {
+            format!("{:.1}", grid_ms / cube_ms)
+        } else {
+            "n/a".to_string()
+        }
+    }
+    fn mark<T>(value: &Option<T>) -> &'static str {
+        if value.is_none() { ", refused" } else { "" }
+    }
+    // The points the nested sums of the rule of the grid visit: the
+    // greater component with both vertices on the stretch from `j` to
+    // `n`; the lesser one over the six placements of two vertices on the
+    // backward branch up to `n`, the imaginary axis and the forward
+    // stretch up to `j`; the left-mixing one with `a` vertices on the
+    // imaginary stretch from `m` and the others on the real stretch from
+    // the origin, `a` from `0` to `2`.
+    fn greater_points(n: usize, j: usize) -> usize {
+        let length = n - j + 1;
+        length * (length + 1) / 2
+    }
+    fn lesser_points(n: usize, j: usize, ntau: usize) -> usize {
+        let (backward, axis, forward) = (n + 1, ntau + 1, j + 1);
+        backward * (backward + 1) / 2
+            + backward * axis
+            + backward * forward
+            + axis * (axis + 1) / 2
+            + axis * forward
+            + forward * (forward + 1) / 2
+    }
+    fn left_points(n: usize, m: usize, ntau: usize) -> usize {
+        let (axis, real) = (ntau - m + 1, n + 1);
+        axis * (axis + 1) / 2 + axis * real + real * (real + 1) / 2
+    }
+    fn step_points(n: usize, ntau: usize) -> usize {
+        (0..=n)
+            .map(|j| greater_points(n, j) + lesser_points(n, j, ntau))
+            .sum::<usize>()
+            + (0..=ntau).map(|m| left_points(n, m, ntau)).sum::<usize>()
+    }
+    // The self-energy of one row the way the solver computes it.
+    fn rows_of(
+        sigma: &nqist::tci::sigma::Sigma<'_, '_, '_>,
+        s: usize,
+        order: std::num::NonZeroUsize,
+        n: usize,
+        ntau: usize,
+    ) {
+        for j in 0..=n {
+            std::hint::black_box(sigma.greater(s, order, n, j).unwrap());
+            std::hint::black_box(sigma.lesser(s, order, n, j).unwrap());
+        }
+        for m in 0..=ntau {
+            std::hint::black_box(sigma.left(s, order, n, m).unwrap());
+        }
+    }
+    let case = named("steady");
+    let order = std::num::NonZeroUsize::new(2).unwrap();
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-6,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_000A,
+    };
+    let small = Grid::small();
+    let mut sink = Complex::ZERO;
+    for (nt, ntau) in [(16usize, 64usize), (32, 128)] {
+        let grid = Grid {
+            nt,
+            ntau,
+            h: small.h,
+            kt: small.kt,
+        };
+        let (native_ms, frozen) = once(|| freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps()));
+        let (lines, state) = primitive(&frozen);
+        let on_the_grid = sigma_of(&lines, &state, &grid, grid.nt + 1);
+        let in_cubes = sigma_of(&lines, &state, &grid, 0);
+        println!(
+            "the cost on the grid nt = {nt}, ntau = {ntau}: the native solver of the second order frozen in {native_ms:.0} ms"
+        );
+        for s in [0usize, 1usize] {
+            for (n, j) in [
+                (grid.nt, grid.nt / 2),
+                (grid.nt, 0),
+                (grid.nt / 2, grid.nt / 4),
+            ] {
+                let points = greater_points(n, j);
+                let (grid_ms, value) =
+                    best_of_three(|| on_the_grid.greater(s, order, n, j).unwrap());
+                sink += value.get(0, 0);
+                let (cube_ms, value) = trial(|| in_cubes.greater(s, order, n, j));
+                sink += value.as_ref().map_or(Complex::ZERO, |v| v.get(0, 0));
+                println!(
+                    "the cost on the grid nt = {nt}, ntau = {ntau}: sector {s}, greater ({n}, {j}): {points} points of the rule of the grid in {grid_ms:.3} ms, the cubes in {cube_ms:.3} ms, the rule of the grid {} times as long{}",
+                    ratio(grid_ms, cube_ms),
+                    mark(&value)
+                );
+            }
+            let (n, j) = (grid.nt, grid.nt / 2);
+            let (grid_ms, value) = best_of_three(|| on_the_grid.lesser(s, order, n, j).unwrap());
+            sink += value.get(0, 0);
+            let (cube_ms, value) = trial(|| in_cubes.lesser(s, order, n, j));
+            sink += value.as_ref().map_or(Complex::ZERO, |v| v.get(0, 0));
+            println!(
+                "the cost on the grid nt = {nt}, ntau = {ntau}: sector {s}, lesser ({n}, {j}): {} points of the rule of the grid in {grid_ms:.3} ms, the cubes in {cube_ms:.3} ms, the rule of the grid {} times as long{}",
+                lesser_points(n, j, grid.ntau),
+                ratio(grid_ms, cube_ms),
+                mark(&value)
+            );
+            for m in [grid.ntau / 2, grid.ntau / 4] {
+                let (grid_ms, value) = best_of_three(|| on_the_grid.left(s, order, n, m).unwrap());
+                sink += value.get(0, 0);
+                let (cube_ms, value) = trial(|| in_cubes.left(s, order, n, m));
+                sink += value.as_ref().map_or(Complex::ZERO, |v| v.get(0, 0));
+                println!(
+                    "the cost on the grid nt = {nt}, ntau = {ntau}: sector {s}, left ({n}, {m}): {} points of the rule of the grid in {grid_ms:.3} ms, the cubes in {cube_ms:.3} ms, the rule of the grid {} times as long{}",
+                    left_points(n, m, grid.ntau),
+                    ratio(grid_ms, cube_ms),
+                    mark(&value)
+                );
+            }
+        }
+        // The whole real-time propagation of the chains.
+        let baths = bath(&case, &grid);
+        let mut run = nqist::solver::ImpuritySolver::with_solver(
+            grid.nt,
+            grid.ntau,
+            BETA,
+            grid.h,
+            grid.kt,
+            Solver::Ppsc,
+            2,
+            frozen.hs.clone(),
+            fixture::hamiltonian(&case, grid.nt),
+        );
+        run.solve_atomic();
+        let run_lines: Vec<Line<'_>> = (0..2)
+            .map(|spin| Line {
+                bath: &baths[spin],
+                ann: frozen.hs.flavor(0, spin, false),
+                cre: frozen.hs.flavor(0, spin, true),
+            })
+            .collect();
+        let (equilibrium_ms, _) = once(|| {
+            nqist::tci::solver::equilibrate(&mut run, &run_lines, order, &options, 1e-9, 200)
+                .unwrap()
+        });
+        let (advance_ms, _) =
+            once(|| nqist::tci::solver::advance(&mut run, &run_lines, order, &options).unwrap());
+        // The Dyson solves with the density matrices of every step alone,
+        // solved again on the self-energy the last pass left.
+        let (dyson_ms, _) = once(|| {
+            for n in 1..=grid.nt {
+                if n > grid.kt {
+                    run.extrapolate_timestep(n as i64 - 1);
+                }
+                run.solve_dyson(n as i64);
+                run.update_density_matrix(n as i64);
+            }
+        });
+        // The self-energy rows of every step the way `advance` computes
+        // them, the start window solving every row of the window at each
+        // of its steps, on the frozen state.
+        let (rows_ms, points) = once(|| {
+            let mut points = 0usize;
+            for s in 0..frozen.hs.ns() {
+                for _ in 0..=grid.kt {
+                    for r in 0..=grid.kt {
+                        if s == 0 {
+                            points += step_points(r, grid.ntau);
+                        }
+                        rows_of(&on_the_grid, s, order, r, grid.ntau);
+                    }
+                }
+                for n in grid.kt + 1..=grid.nt {
+                    if s == 0 {
+                        points += step_points(n, grid.ntau);
+                    }
+                    rows_of(&on_the_grid, s, order, n, grid.ntau);
+                }
+            }
+            points
+        });
+        println!(
+            "the cost on the grid nt = {nt}, ntau = {ntau}: the equilibrium of the chains in {equilibrium_ms:.0} ms; the real-time steps in {advance_ms:.0} ms, the dyson solves with the density matrices of every step alone {dyson_ms:.0} ms, the self-energy rows by the rule of the grid the remaining {:.0} ms; the rows of every sector and every step on the frozen state in {rows_ms:.0} ms over {points} points in each sector, {:.0} ns a point",
+            advance_ms - dyson_ms,
+            rows_ms * 1.0e6 / points as f64
+        );
+    }
+    println!("the cost of the rule of the grid: the sink {sink}");
+}
+
+/// The nested sums of the rule of the grid see, at every point, what
+/// the value of every chain gives there: `Nested`, which keeps the work
+/// behind the vertex that runs, stands for the chains bit for bit, on
+/// the chains of the orders one to three and every assignment of the
+/// vertices to points of the three branches, vertices at one point
+/// included.
+#[test]
+fn the_nested_sums_see_what_the_value_of_every_chain_sees() {
+    let case = named("steady");
+    let grid = Grid::small();
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+    let (lines, state) = primitive(&frozen);
+    let points = [
+        Point {
+            branch: Branch::Forward,
+            index: 0,
+        },
+        Point {
+            branch: Branch::Forward,
+            index: 1,
+        },
+        Point {
+            branch: Branch::Forward,
+            index: grid.nt,
+        },
+        Point {
+            branch: Branch::Imaginary,
+            index: 0,
+        },
+        Point {
+            branch: Branch::Imaginary,
+            index: 1,
+        },
+        Point {
+            branch: Branch::Imaginary,
+            index: grid.ntau,
+        },
+        Point {
+            branch: Branch::Backward,
+            index: grid.nt,
+        },
+        Point {
+            branch: Branch::Backward,
+            index: 3,
+        },
+    ];
+    for order in [1usize, 2, 3] {
+        let chains = nqist::tci::integrand::self_energy(state.hs, &lines, order);
+        for out in 0..state.hs.ns() {
+            let own: Vec<_> = chains
+                .iter()
+                .filter(|skeleton| skeleton.out == out)
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            let size = state.hs.sectors[out].dim.pow(2);
+            let count = own[0].ops.len();
+            let assignments = points.len().pow(count as u32);
+            let mut nested = nqist::tci::integrand::Nested::new(&state, &own);
+            let mut z = vec![points[0]; count];
+            let mut data = vec![Complex::ZERO; size];
+            let mut want = vec![Complex::ZERO; size];
+            for code in 0..assignments {
+                let mut code = code;
+                for site in &mut z {
+                    *site = points[code % points.len()];
+                    code /= points.len();
+                }
+                for level in 0..count - 1 {
+                    nested.enter(level, &z);
+                }
+                nested.point(&z, &mut data);
+                want.fill(Complex::ZERO);
+                for skeleton in &own {
+                    let value = skeleton.value(&state, &z, Coincident::Later);
+                    for (entry, element) in want.iter_mut().zip(value.raw()) {
+                        *entry += *element * Complex::ONE;
+                    }
+                }
+                for (got, want) in data.iter().zip(&want) {
+                    assert_eq!(
+                        (got.re.to_bits(), got.im.to_bits()),
+                        (want.re.to_bits(), want.im.to_bits()),
+                        "the order {order}, the sector {out}, the sites {z:?}"
+                    );
+                }
+            }
+            println!(
+                "the nested sums: the order {order}, the sector {out}: {} chains over {assignments} assignments, bit for bit",
+                own.len()
+            );
+        }
     }
 }

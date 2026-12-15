@@ -217,7 +217,7 @@ pub(crate) fn sigma2<'a>(hs: &HilbertSpace, lines: &[Line<'a>]) -> Vec<Sigma2<'a
                     op4: op4.clone(),
                     lam1: int1.delta,
                     lam2: int2.delta,
-                    prefactor: Complex::I * Complex::I * Complex::new(stat * -1.0, 0.0),
+                    prefactor: Complex::I * Complex::I * Complex::new(-stat, 0.0),
                 });
             }
         }

@@ -821,3 +821,31 @@ fn a_claim_of_convergence_is_checked_away_from_the_pivots() {
         }
     }
 }
+
+// ------------------------------------------- the start of a search on a slice with zeros
+
+#[test]
+fn a_search_on_a_slice_with_one_nonzero_column_keeps_a_pivot() {
+    // Given: a square slice of 64 that is 1 in its last column alone,
+    // and a search without pivots to start from: a column drawn at
+    // random vanishes 63 times out of 64.
+    let n = 64usize;
+    let mut entry = |_i: usize, j: usize| Complex::new(u8::from(j == n - 1) as f64, 0.0);
+    let slice = Slice {
+        shape: Shape { rows: n, cols: n },
+        limits: Limits {
+            tolerance: 1e-12,
+            max_rank: n,
+        },
+        sweeps: 12,
+    };
+    // When: the block rook search runs from a fixed seed.
+    let mut rng = Rng::new(1);
+    let none: [usize; 0] = [];
+    let found = block_rook(slice, &mut entry, (&none, &none), &mut rng);
+    // Then: it does not leave the bond without pivots: the nonzero
+    // column is found and the error is bounded.
+    assert_eq!(found.cols, vec![n - 1], "{found:?}");
+    assert!(!found.rows.is_empty(), "{found:?}");
+    assert!(found.error <= 1e-12, "{:e}", found.error);
+}

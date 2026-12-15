@@ -191,9 +191,18 @@ pub fn block_rook<T: Value>(
 ) -> Found {
     let (m, n) = (slice.shape.rows, slice.shape.cols);
     let mut found = first_pivots(slice.shape, entry, start, rng);
+    // Whether the rounds read every column: they turn to it once the
+    // pivot columns and the random ones beside them vanish with every
+    // row, and do not give the pivots up before the others are read.
+    let mut every = false;
     for _ in 0..slice.sweeps {
         // every row against the pivot columns and as many random ones
-        let extra = found.cols.len().min(n.saturating_sub(found.cols.len()));
+        let room = n.saturating_sub(found.cols.len());
+        let extra = if every {
+            room
+        } else {
+            found.cols.len().min(room)
+        };
         let candidates: Vec<usize> = found
             .cols
             .iter()
@@ -203,6 +212,10 @@ pub fn block_rook<T: Value>(
         let odd = read(m, candidates.len(), slice.limits, &mut |i, c| {
             entry(i, candidates[c])
         });
+        if odd.rows.is_empty() && !every && extra < room {
+            every = true;
+            continue;
+        }
         let bounded = !odd.exhausted;
         let odd = Found {
             rows: odd.rows,
@@ -230,7 +243,8 @@ pub fn block_rook<T: Value>(
 }
 
 /// The pivots to start from: `start` when it is a pair of equal lists,
-/// otherwise the largest entry of a random column.
+/// otherwise the largest entry of a random column. A slice without a row
+/// or a column has no pivots and no bound on its error.
 fn first_pivots<T: Value>(
     shape: Shape,
     entry: &mut dyn FnMut(usize, usize) -> T,
@@ -242,6 +256,13 @@ fn first_pivots<T: Value>(
             rows: start.0.to_vec(),
             cols: start.1.to_vec(),
             error: 0.0,
+        };
+    }
+    if shape.rows == 0 || shape.cols == 0 {
+        return Found {
+            rows: Vec::new(),
+            cols: Vec::new(),
+            error: f64::INFINITY,
         };
     }
     let c = rng.below(shape.cols);

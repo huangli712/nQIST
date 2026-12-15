@@ -11,11 +11,17 @@
 //! real functions, with the rook pivot search. The functions of
 //! tensor4all-rs are counted where they are called, so that its own
 //! global pivot search is part of its count.
+//! The bit-split (quantics) view is compared as well: the same functions
+//! on their binary modes, in the three unfoldings both libraries offer.
 
 use kadanoffbaym::complex::Complex;
-use nqist::tci::{Fit, PivotSearch, Rng, TciOptions, Termination, Value};
+use nqist::tci::{Fit, PivotSearch, QuanticsGrid, Rng, TciOptions, Termination, Unfolding, Value};
 use num_complex::Complex64;
 use std::cell::Cell;
+use tensor4all_quanticstci::{
+    QtciOptions, QuanticsTensorCI2, UnfoldingScheme, pointwise_index_batch,
+    quanticscrossinterpolate_discrete_batch,
+};
 use tensor4all_simplett::prelude::*;
 use tensor4all_tensorci::prelude::*;
 
@@ -341,5 +347,226 @@ fn both_libraries_reach_the_tolerance_on_the_same_complex_function() {
         // Then: both converge to within a factor 20 of the tolerance, the
         // ranks differ by at most two, and the two agree at that level.
         accept("wave", &case, terminated, &reference, &outcome);
+    }
+}
+
+/// Runs the quantics interpolation of tensor4all-rs on a real function
+/// of grid indices, in the unfolding `scheme`, under the settings of
+/// `case`: the interpolation and the calls of the function.
+fn quantics(
+    f: fn(&[usize]) -> f64,
+    dims: &[usize],
+    scheme: UnfoldingScheme,
+    case: &Case,
+) -> (QuanticsTensorCI2<f64>, usize) {
+    let calls = Cell::new(0usize);
+    let counted = |index: &[usize]| {
+        calls.set(calls.get() + 1);
+        f(index)
+    };
+    let (theirs, _, _) = quanticscrossinterpolate_discrete_batch::<f64, _>(
+        dims,
+        pointwise_index_batch(counted),
+        None,
+        QtciOptions {
+            tolerance: case.tolerance,
+            max_bond_dim: Some(MAX_RANK),
+            rng_seed: Some(case.seed),
+            unfolding_scheme: scheme,
+            scale_tolerance: false,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("tensor4all-rs: {e}"));
+    (theirs, calls.get())
+}
+
+/// Interpolates `f` through the bit-split view of `grid` with
+/// `nqist::tci`, and measures both interpolations at the grid indices of
+/// the sample.
+fn split(
+    f: fn(&[usize]) -> f64,
+    grid: &QuanticsGrid,
+    case: &Case,
+    held_out: &[Vec<usize>],
+    theirs: &QuanticsTensorCI2<f64>,
+    calls: usize,
+) -> (Termination, Outcome) {
+    let options = TciOptions {
+        tolerance: case.tolerance,
+        max_rank: MAX_RANK,
+        search: case.search,
+        seed: case.seed,
+        ..Default::default()
+    };
+    let modes = grid.mode_dims();
+    let mine = |modes: &[usize]| grid.decode(modes).map_or(0.0, |physical| f(&physical));
+    let mut fit = Fit::new(&mine, &modes).unwrap_or_else(|e| panic!("{e}"));
+    let (termination, stats) = fit
+        .run(&vec![0; modes.len()], &options)
+        .unwrap_or_else(|e| panic!("nqist::tci: {e}"));
+    let tt = fit
+        .to_tensor_train()
+        .unwrap_or_else(|e| panic!("nqist::tci: {e}"));
+    let mut held = [0.0f64; 2];
+    let mut gap = 0.0f64;
+    for index in held_out {
+        let a = tt.evaluate(&grid.encode(index)).parts();
+        let b = (
+            theirs
+                .evaluate(index)
+                .unwrap_or_else(|e| panic!("tensor4all-rs: {e}")),
+            0.0,
+        );
+        held[0] = held[0].max(apart(a, (f(index), 0.0)));
+        held[1] = held[1].max(apart(b, (f(index), 0.0)));
+        gap = gap.max(apart(a, b));
+    }
+    (
+        termination,
+        Outcome {
+            mine: Comparison {
+                max_rank: tt.max_rank(),
+                evaluations: stats.evaluations,
+                held_out: held[0],
+            },
+            theirs: Comparison {
+                max_rank: theirs.rank(),
+                evaluations: calls,
+                held_out: held[1],
+            },
+            gap,
+        },
+    )
+}
+
+/// Through the bit-split view both libraries reach the tolerance on the
+/// same functions: `nqist::tci` on the binary modes of the grid,
+/// tensor4all-rs by its quantics interpolation, both read back at the
+/// grid indices of a held-out sample, in the three unfoldings.
+#[test]
+fn both_libraries_reach_the_tolerance_through_the_bit_split_view() {
+    // Given: real functions on grids of a power of two a variable, and
+    // the unfoldings as both libraries name them. The Gaussian of the
+    // differences of the indices takes the rank limit at 1e-8 in the
+    // bit-split view, in both libraries alike (about 2e-6 at the rank
+    // 64): at 1e-5 it is a case both reach.
+    let cases: [Function; 3] = [
+        ("cauchy", vec![16; 5], 1e-6, cauchy),
+        ("cauchy", vec![64; 3], 1e-6, cauchy),
+        ("gauss", vec![128; 3], 1e-5, gauss),
+    ];
+    let unfoldings = [
+        (Unfolding::Grouped, UnfoldingScheme::Grouped, "grouped"),
+        (
+            Unfolding::Interleaved,
+            UnfoldingScheme::Interleaved,
+            "interleaved",
+        ),
+        (Unfolding::Fused, UnfoldingScheme::Fused, "fused"),
+    ];
+    for (name, dims, tolerance, f) in cases {
+        let bits = dims[0].ilog2() as usize;
+        for (mine, theirs, label) in unfoldings {
+            let grid = QuanticsGrid::new(&dims, &vec![bits; dims.len()], mine)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let modes = grid.mode_dims();
+            let case = Case {
+                dims: dims.clone(),
+                tolerance,
+                search: PivotSearch::Full,
+                seed: 7,
+            };
+            let held_out = sample(&dims, 400, 11);
+            // When: both libraries interpolate the function on its modes.
+            let (reference, calls) = quantics(f, &dims, theirs, &case);
+            let (terminated, outcome) = split(f, &grid, &case, &held_out, &reference, calls);
+            println!(
+                "{name:7} {label:11} modes {:?} tolerance {:e}: nqist {terminated:?} rank {} in {} calls, held out {:e}; tensor4all rank {} in {} calls, held out {:e}; apart by {:e}",
+                modes,
+                tolerance,
+                outcome.mine.max_rank,
+                outcome.mine.evaluations,
+                outcome.mine.held_out,
+                outcome.theirs.max_rank,
+                outcome.theirs.evaluations,
+                outcome.theirs.held_out,
+                outcome.gap
+            );
+            // Then: both stand within a factor 20 of the tolerance on the
+            // sample and agree with each other at that level. How the
+            // interpolation of nqist ended is printed, not required: on
+            // the binary modes the error estimates at the pivots see
+            // little of the error.
+            assert!(
+                outcome.mine.held_out < 20.0 * tolerance,
+                "nqist {name} {label}: held out {:e}",
+                outcome.mine.held_out
+            );
+            assert!(
+                outcome.theirs.held_out < 20.0 * tolerance,
+                "tensor4all {name} {label}: held out {:e}",
+                outcome.theirs.held_out
+            );
+            assert!(
+                outcome.gap < 40.0 * tolerance,
+                "{name} {label}: apart by {:e}",
+                outcome.gap
+            );
+        }
+    }
+}
+
+/// A single frequency on a uniform grid is of rank one through the
+/// bit-split view, whatever the unfolding and the number of bits: a
+/// check of the view and of the interpolation on a function whose
+/// quantics rank is known.
+#[test]
+fn a_single_frequency_is_of_rank_one_through_the_bit_split_view() {
+    // Given: exp(i w (t_i + t_j)) on grids of 2^bits points of step h.
+    let (h, w) = (0.05, 1.7);
+    for bits in [3usize, 6, 9] {
+        for unfolding in [Unfolding::Grouped, Unfolding::Interleaved, Unfolding::Fused] {
+            let dims = vec![1 << bits; 2];
+            let grid = QuanticsGrid::new(&dims, &[bits, bits], unfolding)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let modes = grid.mode_dims();
+            let phase = |index: &[usize]| w * h * index.iter().map(|&i| i as f64).sum::<f64>();
+            let f = |modes: &[usize]| Complex::from_polar(1.0, phase(&grid.decode(modes).unwrap()));
+            let options = TciOptions {
+                tolerance: 1e-12,
+                max_rank: 4,
+                search: PivotSearch::Full,
+                seed: 1,
+                ..Default::default()
+            };
+            // When: the function is interpolated on its modes.
+            let mut fit = Fit::new(&f, &modes).unwrap_or_else(|e| panic!("{e}"));
+            let (terminated, _) = fit
+                .run(&vec![0; modes.len()], &options)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let tt = fit.to_tensor_train().unwrap_or_else(|e| panic!("{e}"));
+            let mut worst = 0.0f64;
+            for index in sample(&dims, 1000, 3) {
+                let got = tt.evaluate(&grid.encode(&index));
+                let want = Complex::from_polar(1.0, phase(&index));
+                worst = worst.max(apart(got.parts(), want.parts()));
+            }
+            println!(
+                "the frequency on 2^{bits} points, {unfolding:?}: rank {}, held out {worst:e}",
+                tt.max_rank()
+            );
+            // Then: rank one, to the roundoff.
+            assert_eq!(
+                terminated,
+                Termination::Converged,
+                "{unfolding:?}, {bits} bits"
+            );
+            assert_eq!(tt.max_rank(), 1, "{unfolding:?}, {bits} bits");
+            assert!(
+                worst < 1e-12,
+                "{unfolding:?}, {bits} bits: held out {worst:e}"
+            );
+        }
     }
 }

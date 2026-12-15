@@ -36,7 +36,9 @@
 //! The value at the grid points of the contour is [`Skeleton::value`]
 //! and [`Ring::value`]; [`Skeleton::read`] and [`Ring::read`] take any
 //! [`Reader`] of the lines instead, one that reads between the points
-//! included (`super::interp::Smooth`).
+//! included (`super::interp::Smooth`). Along the nested sums of the
+//! rule of the grid, [`Nested`] gives the values of the chains with the
+//! work behind the vertex that runs kept from one point to the next.
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
@@ -574,4 +576,226 @@ fn block<R: Reader>(
         }
     }
     out
+}
+
+/// A matrix by its row-major elements and its number of columns.
+#[derive(Clone, Copy)]
+struct Flat<'a> {
+    elements: &'a [Complex],
+    cols: usize,
+}
+
+/// `left · right` into `out`, element by element the operations of
+/// `DenseMat::mat_mul` in its order: a zero element of the left factor
+/// takes no product, as it does not there.
+fn multiply(out: &mut [Complex], left: Flat<'_>, right: Flat<'_>) {
+    let (k, m) = (left.cols, right.cols);
+    let n = left.elements.len() / k;
+    out[..n * m].fill(Complex::ZERO);
+    if n == 1 && k == 1 && m == 1 {
+        out[0] = left.elements[0] * right.elements[0];
+        return;
+    }
+    for i in 0..n {
+        for p in 0..k {
+            let a = left.elements[i * k + p];
+            if a == Complex::ZERO {
+                continue;
+            }
+            for (j, b) in right.elements[p * m..(p + 1) * m].iter().enumerate() {
+                out[i * m + j] += a * *b;
+            }
+        }
+    }
+}
+
+/// What a level of [`Nested`] holds for every chain.
+struct Level {
+    /// The product of the operators and the segments up to the vertex
+    /// of the level: the operator of the start alone at the level `0`.
+    products: Vec<Vec<Complex>>,
+    /// The block of the segment that leads to the vertex of the level,
+    /// and that block times the product of the level before: empty at
+    /// the level `0`.
+    blocks: Vec<Vec<Complex>>,
+    extended: Vec<Vec<Complex>>,
+}
+
+/// The chains of one sector along the nested sums of the rule of the
+/// grid: at every point what [`Skeleton::value`] gives for every chain,
+/// the same operations in the same order, with the work behind the
+/// vertex that runs kept from one point to the next. The chains run
+/// from their start, the level `0`, through their inner vertices, the
+/// levels `1..`, to their end, the last level. [`Self::enter`] sets the
+/// vertex of a level, the vertices of the levels before it being set:
+/// it reads the segment that leads to it, extends to it the product of
+/// the operators and the segments before, and takes the bath factor of
+/// every line whose two ends are set from then on. [`Self::point`] sets
+/// the end and gives the sum of the values of the chains in a buffer.
+/// Nothing is allocated after [`Self::new`].
+pub struct Nested<'a, 'p> {
+    /// The state the chains are read on.
+    state: &'a State<'p>,
+    /// The grid points of its contour.
+    grid: OnGrid,
+    /// The chains, every one with as many vertices as the first.
+    chains: &'a [&'a Skeleton<'a>],
+    /// The levels, from the start of the chains to their end.
+    levels: Vec<Level>,
+    /// The bath factor of every line of every chain, [`None`] until its
+    /// two ends are set.
+    baths: Vec<Vec<Option<Complex>>>,
+    /// The level that sets the last end of every line of every chain.
+    settled: Vec<Vec<usize>>,
+}
+
+impl<'a, 'p> Nested<'a, 'p> {
+    /// The chains of one sector on `state`, in the order their values
+    /// are added.
+    pub fn new(state: &'a State<'p>, chains: &'a [&'a Skeleton<'a>]) -> Self {
+        assert!(!chains.is_empty(), "Nested::new: a chain at least");
+        let hs = state.hs;
+        let count = chains[0].ops.len();
+        let (mut products, mut blocks, mut extended) = (Vec::new(), Vec::new(), Vec::new());
+        for chain in chains {
+            assert_eq!(
+                chain.ops.len(),
+                count,
+                "Nested::new: chains with as many vertices as the first"
+            );
+            assert_eq!(
+                chain.out, chains[0].out,
+                "Nested::new: chains of one sector"
+            );
+            assert_eq!(
+                chain.ops[0].ncols(),
+                hs.sectors[chain.out].dim,
+                "Nested::new: the operator of the start opens onto the sector"
+            );
+            products.push(chain.ops[0].raw().to_vec());
+            blocks.push(Vec::new());
+            extended.push(Vec::new());
+        }
+        let mut levels = vec![Level {
+            products,
+            blocks,
+            extended,
+        }];
+        for level in 1..count {
+            let (mut products, mut blocks, mut extended) = (Vec::new(), Vec::new(), Vec::new());
+            for chain in chains {
+                let (out, rows, dim) = (
+                    hs.sectors[chain.out].dim,
+                    chain.ops[level].nrows(),
+                    hs.sectors[chain.gs[level - 1]].dim,
+                );
+                products.push(vec![Complex::ZERO; rows * out]);
+                blocks.push(vec![Complex::ZERO; dim * dim]);
+                extended.push(vec![Complex::ZERO; dim * out]);
+            }
+            levels.push(Level {
+                products,
+                blocks,
+                extended,
+            });
+        }
+        let baths = chains
+            .iter()
+            .map(|chain| vec![None; chain.lines.len()])
+            .collect();
+        let settled = chains
+            .iter()
+            .map(|chain| {
+                chain
+                    .lines
+                    .iter()
+                    .map(|chord| {
+                        let (first, last) =
+                            (chord.comes.min(chord.leaves), chord.comes.max(chord.leaves));
+                        // The end of the chains is set from the start.
+                        if last < count - 1 { last } else { first }
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            state,
+            grid: OnGrid::new(state.path),
+            chains,
+            levels,
+            baths,
+            settled,
+        }
+    }
+
+    /// The vertex of the level `level` set at `z[level]`, the vertices
+    /// of the levels before set too.
+    pub fn enter(&mut self, level: usize, z: &[Point]) {
+        let reader = self.grid;
+        let hs = self.state.hs;
+        for (k, chain) in self.chains.iter().enumerate() {
+            for (l, chord) in chain.lines.iter().enumerate() {
+                if self.settled[k][l] == level {
+                    self.baths[k][l] = Some(bath(&reader, chord, z, Coincident::Later, &|w| w));
+                }
+            }
+            if level == 0 {
+                continue;
+            }
+            let sector = chain.gs[level - 1];
+            let (dim, a, b) = (hs.sectors[sector].dim, z[level], z[level - 1]);
+            let later = order(&reader, Coincident::Later, a, b, level, level - 1);
+            let propagator = self.state.propagators[sector];
+            let (before, at) = self.levels.split_at_mut(level);
+            let here = &mut at[0];
+            let block = &mut here.blocks[k];
+            for row in 0..dim {
+                for col in 0..dim {
+                    block[row * dim + col] =
+                        reader.ordered(propagator, Element { row, col }, a, b, later);
+                }
+            }
+            let out = hs.sectors[chain.out].dim;
+            multiply(
+                &mut here.extended[k],
+                Flat {
+                    elements: block.as_slice(),
+                    cols: dim,
+                },
+                Flat {
+                    elements: &before[level - 1].products[k],
+                    cols: out,
+                },
+            );
+            multiply(
+                &mut here.products[k],
+                Flat {
+                    elements: chain.ops[level].raw(),
+                    cols: chain.ops[level].ncols(),
+                },
+                Flat {
+                    elements: &here.extended[k],
+                    cols: out,
+                },
+            );
+        }
+    }
+
+    /// The end of the chains set at the last of `z`, the inner vertices
+    /// of `z` set by [`Self::enter`]: the sum of the values of the
+    /// chains in `data`.
+    pub fn point(&mut self, z: &[Point], data: &mut [Complex]) {
+        let last = self.levels.len() - 1;
+        self.enter(last, z);
+        data.fill(Complex::ZERO);
+        for (k, chain) in self.chains.iter().enumerate() {
+            let mut factor = chain.prefactor;
+            for bath in &self.baths[k] {
+                factor *= bath.expect("Nested::point: the level of every line entered");
+            }
+            for (entry, element) in data.iter_mut().zip(&self.levels[last].products[k]) {
+                *entry += factor * *element * Complex::ONE;
+            }
+        }
+    }
 }

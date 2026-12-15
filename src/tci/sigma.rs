@@ -11,7 +11,7 @@ use kadanoffbaym::linalg::DenseMat;
 
 use super::contour::{Branch, Point};
 use super::forms::{Chain, FormOptions, Stretch, integrate};
-use super::integrand::{Coincident, Line, Skeleton, State, self_energy};
+use super::integrand::{Coincident, Line, Nested, Skeleton, State, self_energy};
 use super::interp::{Site, Smooth};
 use super::options::TciError;
 use super::weights::Weights;
@@ -294,8 +294,10 @@ impl Sigma<'_, '_, '_> {
                 self.product(&chains, ends, tie, stored.first(), &mut data);
                 continue;
             }
+            let held: Vec<&Skeleton<'_>> = chains.iter().collect();
+            let mut nested = Nested::new(self.state, &held);
             for (stretch, measure, backward, forward) in runs(inner) {
-                let value = self.grid(&chains, ends, &stretch);
+                let value = self.grid(&mut nested, ends, &stretch, dim * dim);
                 accumulate(
                     &mut data,
                     &value,
@@ -310,35 +312,46 @@ impl Sigma<'_, '_, '_> {
     /// `ends`, every inner vertex running in its stretch: the vertex of
     /// the level `level` runs in `runs[level - 1]`, from the vertex before
     /// it to the end of the stretch. An interval without length
-    /// contributes nothing.
-    fn grid(&self, chains: &[Skeleton<'_>], ends: &[Point; 2], runs: &[Run]) -> Vec<Complex> {
-        let count = chains[0].ops.len();
-        let mut z = vec![ends[0]; count];
-        z[count - 1] = ends[1];
-        self.run_level(chains, &mut z, runs, 1, runs[0].lo)
+    /// contributes nothing. The work behind the vertex of every level is
+    /// kept in `nested` from one point to the next.
+    fn grid(
+        &self,
+        nested: &mut Nested<'_, '_>,
+        ends: &[Point; 2],
+        runs: &[Run],
+        size: usize,
+    ) -> Vec<Complex> {
+        let mut z = vec![ends[0]; runs.len() + 2];
+        z[runs.len() + 1] = ends[1];
+        // The sum of every level.
+        let mut buffers: Vec<Vec<Complex>> = (0..=runs.len())
+            .map(|_| vec![Complex::ZERO; size])
+            .collect();
+        nested.enter(0, &z);
+        self.run_level(nested, &mut z, runs, 1, runs[0].lo, &mut buffers);
+        std::mem::take(&mut buffers[0])
     }
 
     /// One level of [`Self::grid`]: the vertex `level` runs in its
-    /// stretch from `previous`, the vertex before it.
+    /// stretch from `previous`, the vertex before it; its sum lands in
+    /// the first of `buffers`, the sums of the levels within in the ones
+    /// after.
     fn run_level(
         &self,
-        chains: &[Skeleton<'_>],
+        nested: &mut Nested<'_, '_>,
         z: &mut [Point],
         runs: &[Run],
         level: usize,
         previous: usize,
-    ) -> Vec<Complex> {
-        let size = self.state.hs.sectors[chains[0].out].dim.pow(2);
+        buffers: &mut [Vec<Complex>],
+    ) {
+        let (here, deeper) = buffers.split_at_mut(1);
         if level + 1 == z.len() {
-            let mut data = vec![Complex::ZERO; size];
-            for skeleton in chains {
-                // Two vertices at one point are read in the order of the
-                // chain, with the contour.
-                let value = skeleton.value(self.state, z, Coincident::Later);
-                accumulate(&mut data, value.raw(), Complex::ONE);
-            }
-            return data;
+            nested.point(z, &mut here[0]);
+            return;
         }
+        let total = &mut here[0];
+        total.fill(Complex::ZERO);
         let run = &runs[level - 1];
         // The interval the vertex runs in: from the vertex before it up to
         // the end of the stretch, or from the start of the stretch up to
@@ -349,9 +362,8 @@ impl Sigma<'_, '_, '_> {
             (previous, run.hi)
         };
         if start == stop {
-            return vec![Complex::ZERO; size];
+            return;
         }
-        let mut total = vec![Complex::ZERO; size];
         for x in start..=stop {
             z[level] = Point {
                 branch: run.branch,
@@ -366,14 +378,14 @@ impl Sigma<'_, '_, '_> {
                     next.lo
                 }
             });
-            let value = self.run_level(chains, z, runs, level + 1, next);
+            nested.enter(level, z);
+            self.run_level(nested, z, runs, level + 1, next, deeper);
             accumulate(
-                &mut total,
-                &value,
+                total,
+                &deeper[0],
                 Complex::new(self.weights.at(stop - start, x - start), 0.0),
             );
         }
-        total
     }
 
     /// The Matsubara component of the self-energy of the sector `out` at
