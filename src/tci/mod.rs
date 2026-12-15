@@ -41,6 +41,8 @@
 //! * [`tt`] - the tensor train: evaluation and weighted sums;
 //! * [`options`] - options, statistics, termination and errors;
 //! * [`quantics`] - the bit-split (quantics) view of a function.
+//! * [`weights`] - the Gregory weights of the rule of the grid, without
+//!   the start-up rows.
 
 pub mod bath;
 pub mod contour;
@@ -60,6 +62,7 @@ pub mod sigma;
 pub mod solver;
 pub mod tt;
 pub mod value;
+pub mod weights;
 
 pub use cross::{Found, Limits, PrrLu, Shape, Slice, block_rook, cross_residual, prr_lu};
 pub use fit::Fit;

@@ -391,7 +391,7 @@ impl Skeleton<'_> {
         );
         let mut factor = self.prefactor;
         for chord in &self.lines {
-            factor *= bath(reader, chord, z, tie);
+            factor *= bath(reader, chord, z, tie, &|w| w);
         }
         // The chain from its start: `op_0`, then the propagator and the
         // operator of every further vertex.
@@ -431,14 +431,22 @@ impl Ring<'_> {
     /// over its sector of the ring with its prefactor, the bath factor
     /// of every line and the propagator of every segment. Two vertices
     /// at different points are ordered as they lie on the contour, two
-    /// at one point by their positions in the ring as `tie` says. The
-    /// propagator that closes the ring therefore runs around the end of
-    /// the contour between two vertices at one point, the long way round
-    /// where every other propagator is the short one. A ring at
-    /// coincident external vertices is the greater component for
-    /// [`Coincident::Later`] and the lesser one for
-    /// [`Coincident::Earlier`]; on the imaginary axis the Matsubara
-    /// component at `0` takes [`Coincident::Later`].
+    /// at one point by their positions in the ring as `tie` says, the
+    /// positions counted from where the contour order of the sites
+    /// starts: the site that lies behind its predecessor in the ring.
+    /// When the vertex creation is the earlier one of the two external
+    /// vertices, as for the greater component, the propagator that
+    /// closes the ring runs around the end of the contour between two
+    /// vertices at one point, the long way round where every other
+    /// propagator is the short one; when it is the later one, as for
+    /// the lesser component, the closing propagator is the short one
+    /// and the one that leaves the vertex creation runs around the end.
+    /// A ring at one point between its external vertices is the
+    /// greater component for [`Coincident::Later`] and the lesser one
+    /// for [`Coincident::Earlier`], which counts the positions from
+    /// the vertex annihilation there and orders the vertices at one
+    /// point as [`Coincident::Later`] does; on the imaginary axis the
+    /// Matsubara component at `0` takes [`Coincident::Later`].
     pub fn read<R: Reader>(
         &self,
         state: &State<'_>,
@@ -452,9 +460,30 @@ impl Ring<'_> {
             n,
             "Ring::read: a site for every vertex of the ring"
         );
+        // Where the contour order of the sites starts, in the order of the
+        // ring: at the site behind its predecessor; else at the vertex
+        // creation, or at the vertex annihilation for a ring at one point
+        // between its external vertices that `tie` makes the lesser
+        // component. From there the vertices at one point are ordered as
+        // for [`Coincident::Later`].
+        let mut start = 0;
+        for w in 1..n {
+            if reader.later(z[w - 1], z[w]) {
+                start = w;
+            }
+        }
+        let tie = if tie == Coincident::Earlier && reader.same(z[self.p], z[0]) {
+            if start == 0 {
+                start = self.p;
+            }
+            Coincident::Later
+        } else {
+            tie
+        };
+        let rank = |w: usize| (w + n - start) % n;
         let mut factor = self.prefactor;
         for chord in &self.lines {
-            factor *= bath(reader, chord, z, tie);
+            factor *= bath(reader, chord, z, tie, &rank);
         }
         // The ring from the vertex creation: `op_0`, then the propagator
         // and the operator of every further vertex, up to the propagator
@@ -470,7 +499,7 @@ impl Ring<'_> {
                 state.hs.sectors[sector].dim,
                 a,
                 b,
-                order(reader, tie, a, b, next, w),
+                order(reader, tie, a, b, rank(next), rank(w)),
             );
             product = d.mat_mul(&product);
             if w + 1 < n {
@@ -484,7 +513,9 @@ impl Ring<'_> {
 
 /// Whether the vertex at `a` is not earlier than the one at `b`: the
 /// vertices of a skeleton at one point are ordered as `tie` says by
-/// their positions `pa` and `pb` in it.
+/// their numbers `pa` and `pb` in it, the positions for a chain and the
+/// positions counted from where the contour order of the sites starts
+/// for a ring.
 fn order<R: Reader>(
     reader: &R,
     tie: Coincident,
@@ -501,10 +532,24 @@ fn order<R: Reader>(
 }
 
 /// The bath function of a line at the vertex where the electron comes
-/// back and at the one where it leaves.
-fn bath<R: Reader>(reader: &R, chord: &Chord<'_>, z: &[R::Site], tie: Coincident) -> Complex {
+/// back and at the one where it leaves; `rank` numbers the vertices as
+/// [`order`] takes them.
+fn bath<R: Reader>(
+    reader: &R,
+    chord: &Chord<'_>,
+    z: &[R::Site],
+    tie: Coincident,
+    rank: &dyn Fn(usize) -> usize,
+) -> Complex {
     let (comes, leaves) = (z[chord.comes], z[chord.leaves]);
-    let later = order(reader, tie, comes, leaves, chord.comes, chord.leaves);
+    let later = order(
+        reader,
+        tie,
+        comes,
+        leaves,
+        rank(chord.comes),
+        rank(chord.leaves),
+    );
     reader.ordered(chord.line.bath, Element::SCALAR, comes, leaves, later)
 }
 

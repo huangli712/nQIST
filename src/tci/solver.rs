@@ -7,7 +7,6 @@ use std::num::NonZeroUsize;
 
 use kadanoffbaym::linalg::DenseMat;
 use kadanoffbaym::types::MATSUBARA;
-use kadanoffbaym::weights::Integrator;
 
 use super::contour::{Path, Stored};
 use super::forms::FormOptions;
@@ -15,6 +14,7 @@ use super::integrand::{Line, State};
 use super::interp::Smooth;
 use super::options::TciError;
 use super::sigma::Sigma;
+use super::weights::Weights;
 use crate::solver::ImpuritySolver;
 
 /// Why the Matsubara loop stopped before the propagators settled.
@@ -92,9 +92,11 @@ pub fn equilibrate(
 /// the self-energy of every row of it; every later step extrapolates the
 /// propagators to its row first, as the steps of nQIST do. The self-energy
 /// of a row is the greater, the lesser and the left-mixing component by
-/// [`Sigma`], in the convention nQIST stores; a stretch within `layer`
-/// steps of the diagonal and of the origin is integrated by the rule of
-/// the grid, the others on the unit cube.
+/// [`Sigma`], in the convention nQIST stores, the orders beyond the first
+/// by the rule of the grid on every stretch of the real times: the
+/// interpolation of a cube reads the rows up to half its stencil beyond
+/// the last time of its stretch, rows that a step has not solved yet,
+/// while the rule of the grid reads the solved rows alone.
 ///
 /// # Errors
 ///
@@ -104,12 +106,11 @@ pub fn advance(
     lines: &[Line<'_>],
     order: NonZeroUsize,
     options: &FormOptions,
-    layer: usize,
 ) -> Result<(), TciError> {
     solver.set_t0();
     let (start, end) = (solver.kt as i64, solver.nt as i64);
     for n in 0..=start {
-        let rows = rows(solver, lines, order, options, 0, start as usize, layer)?;
+        let rows = rows(solver, lines, order, options, 0, start as usize)?;
         write_rows(solver, 0, rows);
         solver.solve_dyson(n);
         for done in 0..=n {
@@ -118,7 +119,7 @@ pub fn advance(
     }
     for n in start + 1..=end {
         solver.extrapolate_timestep(n - 1);
-        let rows = rows(solver, lines, order, options, n as usize, n as usize, layer)?;
+        let rows = rows(solver, lines, order, options, n as usize, n as usize)?;
         write_rows(solver, n as usize, rows);
         solver.solve_dyson(n);
         solver.update_density_matrix(n);
@@ -160,7 +161,9 @@ fn write_rows(solver: &mut ImpuritySolver, first: usize, rows: Vec<Vec<Row>>) {
 }
 
 /// The rows `first..=last` of every sector on the propagators of `solver`,
-/// by [`Sigma::greater`], [`Sigma::lesser`] and [`Sigma::left`].
+/// by [`Sigma::greater`], [`Sigma::lesser`] and [`Sigma::left`], the
+/// orders beyond the first by the rule of the grid on every stretch of the
+/// real times.
 fn rows(
     solver: &ImpuritySolver,
     lines: &[Line<'_>],
@@ -168,10 +171,11 @@ fn rows(
     options: &FormOptions,
     first: usize,
     last: usize,
-    layer: usize,
 ) -> Result<Vec<Vec<Row>>, TciError> {
     let ntau = solver.ntau;
-    with_chains(solver, lines, options, layer, |sigma| {
+    // The rule of the grid on every stretch of the real times, the
+    // interpolation being off the reach of a step.
+    with_chains(solver, lines, options, solver.nt + 1, |sigma| {
         (0..solver.hs.ns())
             .map(|s| {
                 (first..=last)
@@ -246,10 +250,9 @@ fn with_chains<'s, 'l, T>(
             seed: options.seed,
         },
         steps: (solver.beta / ntau as f64, solver.h),
-        // The weights of the window of one step: the rows of a wider
-        // window reach beyond an interval shorter than it, where a
-        // nested integral cannot follow them.
-        integrator: Integrator::new(1),
+        // The rule of the grid of the window of the solver, over every
+        // interval of the two axes, without the start-up rows.
+        weights: Weights::new(solver.kt, nt.max(ntau)),
         layer,
     };
     use_them(&sigma)

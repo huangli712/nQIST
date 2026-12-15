@@ -40,4 +40,5 @@ gates=(
     "ipt_quench|ipt_quench_gates|1 min (the IPT quench gates against the literature benchmark)"
     "tci_dimer|the_xca_series_through_order3_stands_against_the_exact_references|10 s (the frozen states of Solver::Xca at the orders 1 to 3 on the small grid of the TCI dimer bench, the chain evaluator at the order 3, against ED)"
     "tci_dimer|the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one|15 s (the equilibrium loop of the chains at the second order against the native OCA and the XCA engine)"
+    "tci_dimer|the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_references|23 s (the real-time steps of the chains at the second order against the native OCA, the exact references and the XCA engine)"
 )

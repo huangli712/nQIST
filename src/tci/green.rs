@@ -6,11 +6,11 @@
 use std::num::NonZeroUsize;
 
 use kadanoffbaym::complex::Complex;
-use kadanoffbaym::weights::Integrator;
 
 use super::contour::{Branch, Point};
 use super::integrand::{Coincident, Line, Pair, Ring, State, green};
 use super::options::TciError;
+use super::weights::Weights;
 
 /// The factor that turns the rings, read in the primitive convention,
 /// into the Green's function nQIST stores: `1/i`.
@@ -20,7 +20,7 @@ const STORED: Complex = Complex::new(0.0, -1.0);
 const BEYOND: &str = "the rings of the third order and beyond are not integrated at an anchor";
 /// Why the rings of an order are not integrated between two real times.
 const ON_THE_REAL_TIMES: &str =
-    "the rings of the second order and beyond are not integrated between two real times";
+    "the rings of the third order and beyond are not integrated between two real times";
 
 /// The Green's functions of pairs of impurity operators on a state of
 /// propagators, in the components nQIST stores.
@@ -32,11 +32,9 @@ pub struct Green<'a, 'p, 'l> {
     /// The pairs whose Green's functions are built, by the index `pair`
     /// of the methods.
     pub pairs: Vec<Pair>,
-    /// The Gregory weights of the grid, for the rule of the grid: those
-    /// of the window of one step. The rows of a wider window reach, over
-    /// its start-up rows, beyond an interval shorter than the window, and
-    /// a nested integral cannot follow them there.
-    pub integrator: Integrator,
+    /// The weights of the rule of the grid, without the start-up rows:
+    /// the window of the solver.
+    pub weights: Weights,
     /// The steps of the imaginary and of the real grid.
     pub steps: (f64, f64),
 }
@@ -53,6 +51,14 @@ fn point(index: usize) -> Point {
 fn forward(index: usize) -> Point {
     Point {
         branch: Branch::Forward,
+        index,
+    }
+}
+
+/// A point of the backward branch.
+fn backward(index: usize) -> Point {
+    Point {
+        branch: Branch::Backward,
         index,
     }
 }
@@ -132,20 +138,24 @@ impl Green<'_, '_, '_> {
         let mut total = Complex::ZERO;
         for x in previous..=hi {
             z[w] = point(x);
-            let weight = Complex::new(self.integrator.giw.at(hi - previous, x - previous), 0.0);
+            let weight = Complex::new(self.weights.at(hi - previous, x - previous), 0.0);
             total += self.level(ring, z, m, end, w + 1, x) * weight;
         }
         total
     }
 
     /// The greater component of the Green's function of the pair `pair`
-    /// between the forward steps `j <= n`, as nQIST stores it: at the first
-    /// order the closure of NCA, the ring read at the two points with the
-    /// vertex creation at `F(j)`.
+    /// between the forward steps `j <= n`, as nQIST stores it, summed over
+    /// the orders `1..=order`: the first order is the closure of NCA, the
+    /// ring read at the two points with the vertex creation at `F(j)`; the
+    /// second one is integrated by the rule of the grid with its vertex in
+    /// front of the vertex annihilation from `F(j)` up to `F(n)`, the
+    /// vertex behind it on the backward branch, on the imaginary axis or
+    /// from the origin up to `F(j)`.
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the first order.
+    /// [`TciError::BadOptions`] beyond the second order.
     pub fn greater(
         &self,
         pair: usize,
@@ -153,24 +163,32 @@ impl Green<'_, '_, '_> {
         n: usize,
         j: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 1 {
+        if order.get() > 2 {
             return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
         }
-        let rings = green(self.state.hs, &self.pairs, self.lines, 1);
-        Ok(rings
-            .iter()
-            .filter(|ring| ring.vertex == pair)
-            .map(|ring| ring.value(self.state, &[forward(j), forward(n)], Coincident::Later))
-            .fold(Complex::ZERO, |sum, value| sum + value))
+        let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
+        let mut data = Complex::ZERO;
+        for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
+            data += ring.value(self.state, &[forward(j), forward(n)], Coincident::Later);
+        }
+        if order.get() == 2 {
+            for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
+                data += self.real(ring, n, j, true);
+            }
+        }
+        Ok(data)
     }
 
     /// The lesser component between the same steps, as nQIST stores it:
-    /// at the first order the closure of NCA, the ring read against the
-    /// contour with the vertex creation at `F(n)`.
+    /// the first order is the closure of NCA, the ring read against the
+    /// contour with the vertex creation at `F(n)`; the second one is
+    /// integrated by the rule of the grid with the vertex behind the
+    /// vertex annihilation from `F(j)` up to `F(n)` and the vertex in
+    /// front of it where [`Self::greater`] has the one behind it.
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the first order.
+    /// [`TciError::BadOptions`] beyond the second order.
     pub fn lesser(
         &self,
         pair: usize,
@@ -178,14 +196,70 @@ impl Green<'_, '_, '_> {
         n: usize,
         j: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 1 {
+        if order.get() > 2 {
             return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
         }
-        let rings = green(self.state.hs, &self.pairs, self.lines, 1);
-        Ok(rings
-            .iter()
-            .filter(|ring| ring.vertex == pair)
-            .map(|ring| ring.value(self.state, &[forward(n), forward(j)], Coincident::Earlier))
-            .fold(Complex::ZERO, |sum, value| sum + value))
+        let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
+        let mut data = Complex::ZERO;
+        for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
+            data += ring.value(self.state, &[forward(n), forward(j)], Coincident::Earlier);
+        }
+        if order.get() == 2 {
+            for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
+                data += self.real(ring, n, j, false);
+            }
+        }
+        Ok(data)
+    }
+
+    /// The second order of `ring` between the forward steps `j <= n`, as
+    /// nQIST stores it: the vertex creation at `F(j)` and the vertex
+    /// annihilation at `F(n)` for the greater component, the other way
+    /// round for the lesser one; the vertex in front of the vertex
+    /// annihilation runs from the other external vertex up to it, the one
+    /// behind it on the backward branch from the origin up to the vertex
+    /// annihilation, on the imaginary axis, or from the origin up to the
+    /// other external vertex. The stretches carry the measures of their
+    /// steps and, measured against the native kernel, the weights `1`, `i`
+    /// and `-1`. The rule of the grid is the nested integral of
+    /// [`Self::grid`] over these stretches, an interval without length
+    /// contributing nothing.
+    fn real(&self, ring: &Ring<'_>, n: usize, j: usize, greater: bool) -> Complex {
+        let (dtau, h) = self.steps;
+        let end = self.state.path.ntau();
+        // A ring of the lesser component at one point between its external
+        // vertices is the lesser one for `Coincident::Earlier`.
+        let tie = if greater || j < n {
+            Coincident::Later
+        } else {
+            Coincident::Earlier
+        };
+        let value = |front: usize, behind: Point| {
+            let z = if greater {
+                [forward(j), forward(front), forward(n), behind]
+            } else {
+                [forward(n), behind, forward(j), forward(front)]
+            };
+            ring.value(self.state, &z, tie)
+        };
+        let mut total = Complex::ZERO;
+        for front in j..=n {
+            let outer = Complex::new(self.weights.at(n - j, front - j) * h, 0.0);
+            let mut inner = Complex::ZERO;
+            for x in 0..=n {
+                let weight = Complex::new(self.weights.at(n, x) * h, 0.0);
+                inner += weight * value(front, backward(x));
+            }
+            for mu in 0..=end {
+                let weight = Complex::new(0.0, self.weights.at(end, mu) * dtau);
+                inner += weight * value(front, point(mu));
+            }
+            for x in 0..=j {
+                let weight = Complex::new(self.weights.at(j, x) * h, 0.0);
+                inner -= weight * value(front, forward(x));
+            }
+            total += outer * inner;
+        }
+        total
     }
 }

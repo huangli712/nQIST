@@ -8,13 +8,13 @@ use std::num::NonZeroUsize;
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
-use kadanoffbaym::weights::Integrator;
 
 use super::contour::{Branch, Point};
 use super::forms::{Chain, FormOptions, Stretch, integrate};
 use super::integrand::{Coincident, Line, Skeleton, State, self_energy};
 use super::interp::{Site, Smooth};
 use super::options::TciError;
+use super::weights::Weights;
 
 /// The self-energy of the hybridization expansion on a state of
 /// propagators, in the components nQIST stores.
@@ -30,12 +30,9 @@ pub struct Sigma<'a, 'p, 'l> {
     pub options: FormOptions,
     /// The steps of the imaginary and of the real grid.
     pub steps: (f64, f64),
-    /// The Gregory weights of the grid, for the stretches that the rule
-    /// of the grid integrates: those of the window of one step. The rows
-    /// of a wider window reach, over its start-up rows, beyond an
-    /// interval shorter than the window, and a nested integral cannot
-    /// follow them there.
-    pub integrator: Integrator,
+    /// The weights of the rule of the grid, for the stretches it
+    /// integrates, without the start-up rows: the window of the solver.
+    pub weights: Weights,
     /// The number of steps within which the rule of the grid replaces
     /// the interpolation: within that distance of the start of the real
     /// axis and of the diagonal of the real times, the propagators a
@@ -373,7 +370,7 @@ impl Sigma<'_, '_, '_> {
             accumulate(
                 &mut total,
                 &value,
-                Complex::new(self.integrator.giw.at(stop - start, x - start), 0.0),
+                Complex::new(self.weights.at(stop - start, x - start), 0.0),
             );
         }
         total

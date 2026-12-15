@@ -1236,7 +1236,7 @@ fn the_matsubara_self_energy_is_the_one_of_the_xca_engine() {
                 seed: 0x5EED_0003,
             },
             steps: (BETA / grid.ntau as f64, grid.h),
-            integrator: Integrator::new(grid.kt as i64),
+            weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
             layer: 4,
         };
         for s in 0..frozen.hs.ns() {
@@ -1297,7 +1297,7 @@ fn sigma_of<'a, 'p, 'l>(
             seed: 0x5EED_0004,
         },
         steps: (BETA / grid.ntau as f64, grid.h),
-        integrator: Integrator::new(grid.kt as i64),
+        weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
         layer,
     }
 }
@@ -1544,10 +1544,8 @@ fn green_of<'a, 'p, 'l>(
                 cre: state.hs.flavor(0, spin, true),
             })
             .collect(),
-        // The weights of the window of one step: the rows of a wider
-        // window reach beyond an interval shorter than it, where a
-        // nested integral cannot follow them.
-        integrator: Integrator::new(1),
+        // The weights of the rule of the grid, the window of the solver.
+        weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
         steps: (BETA / grid.ntau as f64, grid.h),
     }
 }
@@ -1676,8 +1674,8 @@ fn the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one() {
     // anchor. The loop converges to the state of the XCA engine at the
     // second order to the tolerance of the integrals, and to the native
     // OCA to the difference of its quadratures. Measured (release): 8
-    // iterations; against the native OCA `4.2e-6`, against the engine
-    // `4.9e-6`, the two `9.7e-7` apart.
+    // iterations; against the native OCA `3.8e-6`, against the engine
+    // `4.8e-6`, the two `9.7e-7` apart.
     let case = named("steady");
     let grid = Grid::small();
     let options = nqist::tci::forms::FormOptions {
@@ -1708,7 +1706,6 @@ fn propagated(
     order: usize,
     options: &nqist::tci::forms::FormOptions,
     tolerance: f64,
-    layer: usize,
 ) -> (f64, f64, f64, f64, f64) {
     let native = freeze(case, grid, Solver::Ppsc, order, &grid.steps());
     let baths = bath(case, grid);
@@ -1733,7 +1730,7 @@ fn propagated(
         .collect();
     let order = std::num::NonZeroUsize::new(order).unwrap();
     nqist::tci::solver::equilibrate(&mut run, &lines, order, options, tolerance, 200).unwrap();
-    nqist::tci::solver::advance(&mut run, &lines, order, options, layer).unwrap();
+    nqist::tci::solver::advance(&mut run, &lines, order, options).unwrap();
     let mut worst = [0.0f64; 5];
     for (mine, theirs) in run.pp_g.iter().zip(&native.pp_g) {
         for (a, b) in [
@@ -1823,7 +1820,7 @@ fn the_real_time_steps_of_the_chains_are_the_native_ones_at_the_first_order() {
     };
     for name in ["steady", "switch"] {
         let (propagators, greens, anticommutator, observables, drift) =
-            propagated(&named(name), &grid, 1, &options, 1e-12, 4);
+            propagated(&named(name), &grid, 1, &options, 1e-12);
         println!(
             "{name}: the propagators {propagators:.3e}, the green's functions {greens:.3e}, the equal-time anticommutator {anticommutator:.3e} against the sector weights off one by {drift:.3e}, the observables {observables:.3e}"
         );
@@ -1838,18 +1835,16 @@ fn the_real_time_steps_of_the_chains_are_the_native_ones_at_the_first_order() {
 }
 
 #[test]
-#[ignore = "release: the real-time steps of the chains at the second order, minutes; registered in scripts/heavy_gates.list"]
+#[ignore = "release: the real-time steps of the chains at the second order, 23 s; registered in scripts/heavy_gates.list"]
 fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_references() {
-    // At the second order the self-energy of a row is the greater and the
-    // left-mixing component by Form S integrals (by the rule of the grid
-    // next to the diagonal and to the origin) and the lesser one by the
-    // rule of the grid. The state of the chains is compared with the
-    // frozen state of the native OCA: the propagators and the
-    // observables. The Green's functions of the chains on the real times
-    // are, for want of the rings of the second order between two real
-    // times, the kernels of nQIST on the propagators of the chains; with
-    // them the state of the chains stands against the exact references
-    // next to the first-order state, the native OCA and the XCA engine.
+    // At the second order the self-energy of a row is the greater, the
+    // lesser and the left-mixing component by the rule of the grid. The
+    // state of the chains is compared with the frozen state of the
+    // native OCA: the propagators and the
+    // observables. The Green's functions of the chains are its rings on
+    // their propagators; with them the state of the chains stands against
+    // the exact references next to the first-order state, the native OCA
+    // and the XCA engine.
     let case = named("steady");
     let grid = Grid::small();
     let order = std::num::NonZeroUsize::new(2).unwrap();
@@ -1887,7 +1882,7 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
     let iterations =
         nqist::tci::solver::equilibrate(&mut run, &lines, order, &options, 1e-10, 200).unwrap();
     let clock = std::time::Instant::now();
-    nqist::tci::solver::advance(&mut run, &lines, order, &options, 4).unwrap();
+    nqist::tci::solver::advance(&mut run, &lines, order, &options).unwrap();
     let seconds = clock.elapsed().as_secs_f32();
     // The propagators and the observables against the native OCA.
     let mut propagators = 0.0f64;
@@ -1922,30 +1917,8 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
             e_int: obs.e_int,
         });
     }
-    // The Green's functions on the stored rows by the kernels of nQIST.
-    let verts = fixture::vertices(&run.hs);
-    let pairs = channels(&grid, &case);
-    let ints = fixture::hybridizations(&pairs, &run.hs);
-    let steps = grid.steps();
-    let mut green = [
-        fixture::TwoTime::new(&steps),
-        fixture::TwoTime::new(&steps),
-    ];
-    let mut rows = 0.0f64;
-    for (k, &n) in steps.iter().enumerate() {
-        let gf = run.get_spgf(&verts, n as i64, &ints);
-        for spin in 0..2 {
-            for j in 0..=n {
-                let ret = gf[spin].ret.raw_block_at(n as i64, j as i64)[0];
-                let less = gf[spin].less.raw_block_at(j as i64, n as i64)[0];
-                green[spin].store(k, j, ret, less);
-                rows = rows
-                    .max(size(ret - native.green[spin].ret(k)[j]))
-                    .max(size(less - native.green[spin].less(k)[j]));
-            }
-        }
-    }
-    // The Matsubara component of the chains by their own rings.
+    // The Green's functions of the chains on the stored rows and on the
+    // Matsubara axis by their rings.
     let state = State {
         hs: &run.hs,
         propagators: (0..run.hs.ns())
@@ -1954,6 +1927,22 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
         path: grid.path(),
     };
     let rings = green_of(&lines, &state, &grid);
+    let steps = grid.steps();
+    let mut green = [fixture::TwoTime::new(&steps), fixture::TwoTime::new(&steps)];
+    let mut rows = 0.0f64;
+    for (k, &n) in steps.iter().enumerate() {
+        for (spin, rows_of) in green.iter_mut().enumerate() {
+            for j in 0..=n {
+                // `G^R(n, j) = G^>(n, j) + G^<(j, n)^*`.
+                let less = rings.lesser(spin, order, n, j).unwrap();
+                let ret = rings.greater(spin, order, n, j).unwrap() + less.conj();
+                rows_of.store(k, j, ret, less);
+                rows = rows
+                    .max(size(ret - native.green[spin].ret(k)[j]))
+                    .max(size(less - native.green[spin].less(k)[j]));
+            }
+        }
+    }
     let mut matsubara = Vec::new();
     for spin in 0..2 {
         let mut axis = Vec::new();
@@ -1997,15 +1986,529 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
         xca.realtime,
         xca.drift
     );
-    assert!(propagators < 1e-2, "the propagators against the native oca: {propagators:e}");
-    assert!(observables < 1e-3, "the observables against the native oca: {observables:e}");
-    assert!(rows < 1e-2, "the green's functions against the native oca: {rows:e}");
+    // Measured on the steady dimer: the propagators 5.5e-6, the
+    // observables 4.9e-7 and the green's functions 1.086e-5 against the
+    // native OCA; against the exact references the chains 2.172e-3,
+    // 5.095e-3 and 5.4e-7, the native NCA 2.321e-2, 4.008e-2 and 1.1e-7,
+    // the native OCA 2.172e-3, 5.095e-3 and 1.3e-7, the XCA engine
+    // 2.172e-3, 5.094e-3 and 1.3e-7: the chains have the accuracy of the
+    // order 2 against the exact solution.
+    assert!(
+        propagators < 5e-5,
+        "the propagators against the native oca: {propagators:e}"
+    );
+    assert!(
+        observables < 1e-5,
+        "the observables against the native oca: {observables:e}"
+    );
+    assert!(
+        rows < 1e-4,
+        "the green's functions against the native oca: {rows:e}"
+    );
     assert!(
         mine.realtime < first.realtime / 2.0,
         "the chains at the second order in real time {mine:?} against the first order {first:?}"
     );
     assert!(
-        mine.realtime < 2.0 * theirs.realtime,
+        mine.realtime < 1.1 * theirs.realtime,
         "the chains at the second order in real time {mine:?} against the native oca {theirs:?}"
     );
+    assert!(
+        mine.matsubara < 1.01 * theirs.matsubara,
+        "the chains at the second order on the imaginary axis {mine:?} against the native oca {theirs:?}"
+    );
+    assert!(
+        mine.drift < 1e-5,
+        "the drift of the observables of the chains: {mine:?}"
+    );
+}
+
+#[test]
+fn the_rule_of_the_grid_is_the_second_order_self_energy_on_every_row() {
+    // With the adaptive window the rule of the grid gives the second-order
+    // self-energy of a real-time state on every row, next to the diagonal
+    // and in the start window included. The real-time steps of the chains
+    // take it alone: the interpolation of a cube reads rows beyond the
+    // last time of its stretch, rows a step has not solved yet.
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+    let (lines, state) = primitive(&frozen);
+    // Everything by the rule of the grid.
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let order = std::num::NonZeroUsize::new(2).unwrap();
+    let band = |distance: usize| {
+        [1, 4, 8, usize::MAX]
+            .iter()
+            .position(|&edge| distance <= edge)
+            .unwrap()
+    };
+    let mut worst = [[0.0f64; 4]; 3];
+    let mut largest = [[0.0f64; 4]; 3];
+    for s in 0..frozen.hs.ns() {
+        let stored: &dyn Stored = &frozen.pp_sigma[s];
+        for n in 0..=grid.nt {
+            for j in 0..=n {
+                let b = band(n - j);
+                let above = stored.greater(Element::SCALAR, n, j);
+                let below = stored.lesser(Element::SCALAR, j, n);
+                worst[0][b] = worst[0][b].max(size(
+                    sigma.greater(s, order, n, j).unwrap().get(0, 0) - above,
+                ));
+                worst[1][b] = worst[1][b].max(size(
+                    sigma.lesser(s, order, n, j).unwrap().get(0, 0) - below,
+                ));
+                largest[0][b] = largest[0][b].max(size(above));
+                largest[1][b] = largest[1][b].max(size(below));
+            }
+            let b = band(n);
+            for m in 0..=grid.ntau {
+                let mixed = stored.left(Element::SCALAR, n, m);
+                worst[2][b] =
+                    worst[2][b].max(size(sigma.left(s, order, n, m).unwrap().get(0, 0) - mixed));
+                largest[2][b] = largest[2][b].max(size(mixed));
+            }
+        }
+    }
+    let worst_of = |c: usize| worst[c].iter().copied().fold(0.0f64, f64::max);
+    let largest_of = |c: usize| largest[c].iter().copied().fold(0.0f64, f64::max);
+    println!(
+        "the second-order self-energy by the rule of the grid against the native one on every row: the greater {:.3e}, the lesser {:.3e}, the left mixing {:.3e}; the largest stored {:.3e} {:.3e} {:.3e}",
+        worst_of(0),
+        worst_of(1),
+        worst_of(2),
+        largest_of(0),
+        largest_of(1),
+        largest_of(2)
+    );
+    // Measured: 3.8e-7, 1.5e-4 and 1.4e-6, the lesser one next to the
+    // diagonal, where the stored propagators leave their smooth
+    // continuation.
+    assert!(worst_of(0) < 1e-5, "the greater {:e}", worst_of(0));
+    assert!(worst_of(1) < 1e-3, "the lesser {:e}", worst_of(1));
+    assert!(worst_of(2) < 1e-4, "the left mixing {:e}", worst_of(2));
+}
+
+/// The rows of the Green's function at the second order, built from the
+/// rings on the state of the native solver of that order, against the rows
+/// that solver stores. Away from the start-up band of the rule of the
+/// grid the weights are the native regular rows and the rings are the
+/// native ones; inside it the polynomial rows of the adaptive window,
+/// which never reach beyond their interval, and the native start-up rows
+/// are two discretizations of one integral: measured there, the steady
+/// case 9.6e-7 and 1.4e-6, the switch one 5.8e-5 and 8.6e-5.
+#[test]
+fn the_second_order_rings_between_two_real_times_are_the_native_rows() {
+    let grid = Grid::small();
+    for name in ["steady", "switch"] {
+        let case = named(name);
+        let native = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+        let (lines, state) = primitive(&native);
+        let rings = green_of(&lines, &state, &grid);
+        let order = std::num::NonZeroUsize::new(2).unwrap();
+        // Inside the band and away from it: the lesser, the greater.
+        let mut worst = [[0.0f64; 2]; 2];
+        for (k, &n) in grid.steps().iter().enumerate() {
+            for spin in 0..2 {
+                for j in 0..=n {
+                    let lesser = rings.lesser(spin, order, n, j).unwrap();
+                    let greater = rings.greater(spin, order, n, j).unwrap();
+                    let ret = native.green[spin].ret(k)[j];
+                    let less = native.green[spin].less(k)[j];
+                    // Inside the band `0`, away from it `1`.
+                    let band = usize::from(n - j >= grid.kt && j >= grid.kt);
+                    worst[0][band] = worst[0][band].max(size(lesser - less));
+                    if j < n {
+                        worst[1][band] = worst[1][band].max(size(greater - (ret - less.conj())));
+                    }
+                }
+            }
+        }
+        println!(
+            "{name}: the lesser away from the band {:.3e}, inside it {:.3e}; the greater away from the band {:.3e}, inside it {:.3e}",
+            worst[0][1], worst[0][0], worst[1][1], worst[1][0]
+        );
+        assert!(
+            worst[0][1] < 1e-9,
+            "{name}: the lesser away from the band: {:.3e}",
+            worst[0][1]
+        );
+        assert!(
+            worst[1][1] < 1e-9,
+            "{name}: the greater away from the band: {:.3e}",
+            worst[1][1]
+        );
+        assert!(
+            worst[0][0] < 1e-3,
+            "{name}: the lesser inside the band: {:.3e}",
+            worst[0][0]
+        );
+        assert!(
+            worst[1][0] < 1e-3,
+            "{name}: the greater inside the band: {:.3e}",
+            worst[1][0]
+        );
+    }
+}
+
+/// The junction gate: where the real times meet the imaginary axis the
+/// values of the skeletons obey the identities the components nQIST
+/// stores obey. The left-mixing self-energy at the origin is the
+/// Matsubara one at the end of the axis, up to the exchange sign,
+/// `Sigma^|(0, m) = i xi_s Sigma^M(beta - tau_m)`; the Green's function
+/// at the origin is the Matsubara one at the two ends, `G^>(0, 0) =
+/// i G^M(0)` and `G^<(0, 0) = -i G^M(beta)`. The identities are sharp:
+/// the other end of the axis, the exchange sign left out and the other
+/// order of the coincident vertices miss them by the whole size of the
+/// value.
+#[test]
+fn the_skeleton_values_meet_the_imaginary_axis_at_the_junctions() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+    let (lines, state) = primitive(&frozen);
+    // The rule of the grid on every stretch of the left mixing.
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let rings = green_of(&lines, &state, &grid);
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    // Per order: the identity, the other end of the axis, the exchange
+    // sign left out; and the largest left mixing.
+    let mut sigma_worst = [[0.0f64; 3]; 2];
+    let mut left_largest = 0.0f64;
+    for s in 0..frozen.hs.ns() {
+        let sign = Complex::new(frozen.pp_g[s].sign.as_i64() as f64, 0.0);
+        for m in (0..=grid.ntau).step_by(8) {
+            for k in 1..=2usize {
+                let left = sigma.left(s, order(k), 0, m).unwrap().get(0, 0);
+                let end = sigma
+                    .matsubara(s, order(k), grid.ntau - m)
+                    .unwrap()
+                    .get(0, 0);
+                let origin = sigma.matsubara(s, order(k), m).unwrap().get(0, 0);
+                let gaps = [
+                    size(left - Complex::I * sign * end),
+                    size(left - Complex::I * sign * origin),
+                    size(left - Complex::I * end),
+                ];
+                for (worst, gap) in sigma_worst[k - 1].iter_mut().zip(gaps) {
+                    *worst = worst.max(gap);
+                }
+                left_largest = left_largest.max(size(left));
+            }
+        }
+    }
+    // The Green's function at the origin: the identities and, the order
+    // of the coincident vertices swapped, the lesser component against
+    // the start and the greater one against the end of the axis.
+    let mut green_worst = [[0.0f64; 2]; 2];
+    let mut green_largest = 0.0f64;
+    for spin in 0..2 {
+        for k in 1..=2usize {
+            let greater = rings.greater(spin, order(k), 0, 0).unwrap();
+            let lesser = rings.lesser(spin, order(k), 0, 0).unwrap();
+            let start = Complex::I * rings.matsubara(spin, order(k), 0).unwrap();
+            let end = -Complex::I * rings.matsubara(spin, order(k), grid.ntau).unwrap();
+            green_worst[k - 1][0] = green_worst[k - 1][0]
+                .max(size(greater - start))
+                .max(size(lesser - end));
+            green_worst[k - 1][1] = green_worst[k - 1][1]
+                .max(size(lesser - start))
+                .max(size(greater - end));
+            green_largest = green_largest.max(size(greater)).max(size(lesser));
+        }
+    }
+    println!(
+        "the junctions: the left mixing at the origin against i xi times the Matsubara component at the end of the axis {:.3e} at the order 1 and {:.3e} at the order 2, the largest {:.3e}; the other end of the axis {:.3e} / {:.3e}, the exchange sign left out {:.3e} / {:.3e}; the green's function at the origin {:.3e} / {:.3e}, the largest {:.3e}, the coincident vertices swapped {:.3e} / {:.3e}",
+        sigma_worst[0][0],
+        sigma_worst[1][0],
+        left_largest,
+        sigma_worst[0][1],
+        sigma_worst[1][1],
+        sigma_worst[0][2],
+        sigma_worst[1][2],
+        green_worst[0][0],
+        green_worst[1][0],
+        green_largest,
+        green_worst[0][1],
+        green_worst[1][1]
+    );
+    // Measured on the steady dimer: the left mixing 1.3e-12 at the order
+    // 1, a product, and 6.1e-8 at the order 2, the rule of the grid
+    // against the cube, the largest 0.248; the other end of the axis
+    // 0.247 / 0.247, the exchange sign left out 0.496 / 0.496, twice the
+    // value; the Green's function 1.3e-11, the largest 0.671, the
+    // vertices swapped 1.000, the anticommutator.
+    assert!(
+        sigma_worst[0][0] < 1e-10,
+        "the order 1: {:?}",
+        sigma_worst[0]
+    );
+    assert!(
+        sigma_worst[1][0] < 1e-6,
+        "the order 2: {:?}",
+        sigma_worst[1]
+    );
+    for k in 0..2 {
+        assert!(
+            sigma_worst[k][1] > 0.5 * left_largest && sigma_worst[k][2] > 0.5 * left_largest,
+            "the order {}: the violations {:?} against the largest {left_largest:e}",
+            k + 1,
+            sigma_worst[k]
+        );
+        assert!(
+            green_worst[k][0] < 1e-9,
+            "the order {}: the green's function {:?}",
+            k + 1,
+            green_worst[k]
+        );
+        assert!(
+            green_worst[k][1] > 0.5 * green_largest,
+            "the order {}: the swapped {:?} against the largest {green_largest:e}",
+            k + 1,
+            green_worst[k]
+        );
+    }
+}
+
+/// The causal gate: a real-time step reads no row above its time. With
+/// every entry the propagators store above the step `n` replaced by
+/// garbage, the self-energy of the row `n` and the Green's function of
+/// the row `n` are the ones of the intact state, digit for digit: the
+/// rule of the grid reads the solved rows alone. The interpolation of a
+/// cube takes half its stencil from the rows above the last time of its
+/// stretch; on the same poisoned state its reading of a point below `n`
+/// moves by the garbage, which is how the gate tells a reader that
+/// reaches into the future.
+#[test]
+fn a_real_time_step_reads_no_row_above_its_time() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+    let (lines, state) = primitive(&frozen);
+    let order = std::num::NonZeroUsize::new(2).unwrap();
+    let n = grid.nt / 2;
+    // The rule of the grid on every stretch.
+    let intact = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let rings = green_of(&lines, &state, &grid);
+    // The propagators with every entry above the step `n` poisoned.
+    let garbage = Complex::new(1.0e3, -2.0e3);
+    let mut poisoned = frozen.pp_g.clone();
+    for g in &mut poisoned {
+        for t in (n as i64 + 1)..=(grid.nt as i64) {
+            for j in 0..=t {
+                for z in g.ret.raw_block_at_mut(t, j) {
+                    *z = garbage;
+                }
+                for z in g.less.raw_block_at_mut(j, t) {
+                    *z = garbage;
+                }
+            }
+            for m in 0..=(grid.ntau as i64) {
+                for z in g.lmix.raw_block_at_mut(t, m) {
+                    *z = garbage;
+                }
+            }
+        }
+    }
+    let poisoned_state = State {
+        hs: &frozen.hs,
+        propagators: (0..frozen.hs.ns())
+            .map(|s| &poisoned[s] as &dyn Stored)
+            .collect(),
+        path: grid.path(),
+    };
+    let poisoned_sigma = sigma_of(&lines, &poisoned_state, &grid, grid.nt + 1);
+    let poisoned_rings = green_of(&lines, &poisoned_state, &grid);
+    let mut worst = 0.0f64;
+    for s in 0..frozen.hs.ns() {
+        for j in 0..=n {
+            worst = worst
+                .max(size(
+                    intact.greater(s, order, n, j).unwrap().get(0, 0)
+                        - poisoned_sigma.greater(s, order, n, j).unwrap().get(0, 0),
+                ))
+                .max(size(
+                    intact.lesser(s, order, n, j).unwrap().get(0, 0)
+                        - poisoned_sigma.lesser(s, order, n, j).unwrap().get(0, 0),
+                ));
+        }
+        for m in 0..=grid.ntau {
+            worst = worst.max(size(
+                intact.left(s, order, n, m).unwrap().get(0, 0)
+                    - poisoned_sigma.left(s, order, n, m).unwrap().get(0, 0),
+            ));
+        }
+    }
+    for spin in 0..2 {
+        for j in 0..=n {
+            worst = worst
+                .max(size(
+                    rings.greater(spin, order, n, j).unwrap()
+                        - poisoned_rings.greater(spin, order, n, j).unwrap(),
+                ))
+                .max(size(
+                    rings.lesser(spin, order, n, j).unwrap()
+                        - poisoned_rings.lesser(spin, order, n, j).unwrap(),
+                ));
+        }
+    }
+    // The violation: the reading of the degree 16 at a time below `n`
+    // takes half its stencil from the rows above `n`.
+    let pairs: Vec<Pair> = (0..2)
+        .map(|spin| Pair {
+            ann: frozen.hs.flavor(0, spin, false),
+            cre: frozen.hs.flavor(0, spin, true),
+        })
+        .collect();
+    let interpolated = |state: &State<'_>| {
+        let smooth = Smooth::new(state.path, 16);
+        let sites = [
+            Site {
+                branch: Branch::Forward,
+                time: n as f64 - 0.7,
+            },
+            Site {
+                branch: Branch::Forward,
+                time: n as f64,
+            },
+        ];
+        green(&frozen.hs, &pairs, &lines, 1)
+            .iter()
+            .filter(|ring| ring.vertex == 0)
+            .map(|ring| ring.read(state, &smooth, &sites, Coincident::Later))
+            .fold(Complex::ZERO, |sum, value| sum + value)
+    };
+    let moved = size(interpolated(&state) - interpolated(&poisoned_state));
+    println!(
+        "the causal gate: with every entry above the step {n} poisoned, the self-energy and the green's function of the row move by {worst:e}; the reading of the degree 16 at a time below it by {moved:.3e}"
+    );
+    // Measured on the steady dimer: the row does not move at all, the
+    // reading of the degree 16 moves by 1.6e2.
+    assert_eq!(worst, 0.0, "a quantity of the row {n} reads a row above it");
+    assert!(
+        moved > 10.0,
+        "the interpolation did not read the poisoned rows: {moved:e}"
+    );
+}
+
+/// The sign gate: every order of the skeletons moves the result toward
+/// an independent reference on one and the same propagators, and a
+/// flipped sign of the second order is rejected. On the equilibrium
+/// state of the XCA engine at the second order the self-energy of the
+/// chains on the Matsubara axis stands against the self-energy the
+/// engine writes back and the Green's function of the rings against the
+/// one of the engine; on the real-time state of the native solver of the
+/// second order one row of the Green's function away from the start-up
+/// band stands against the row it stores. With the second order
+/// subtracted instead of added the deviations grow past the ones of the
+/// first order.
+#[test]
+fn every_order_of_the_skeletons_moves_toward_the_independent_references() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
+    let twice = Complex::new(2.0, 0.0);
+    // The chains and the rings on the equilibrium state of the engine.
+    let engine = equilibrium(&case, &grid, Solver::Xca, 2);
+    let (lines, state) = primitive(&engine);
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let rings = green_of(&lines, &state, &grid);
+    // Per quantity: the first order, the second one, the second one
+    // subtracted from the first.
+    let mut sigma_worst = [0.0f64; 3];
+    let mut green_worst = [0.0f64; 3];
+    for s in 0..engine.hs.ns() {
+        let stored: &dyn Stored = &engine.pp_sigma[s];
+        for m in (0..=grid.ntau).step_by(8) {
+            let one = sigma.matsubara(s, order(1), m).unwrap().get(0, 0);
+            let two = sigma.matsubara(s, order(2), m).unwrap().get(0, 0);
+            let reference = stored.matsubara(Element::SCALAR, m);
+            let deviations = [
+                one - reference,
+                two - reference,
+                twice * one - two - reference,
+            ];
+            for (worst, deviation) in sigma_worst.iter_mut().zip(deviations) {
+                *worst = worst.max(size(deviation));
+            }
+        }
+    }
+    for spin in 0..2 {
+        for m in 0..=grid.ntau {
+            let one = rings.matsubara(spin, order(1), m).unwrap();
+            let two = rings.matsubara(spin, order(2), m).unwrap();
+            let reference = Complex::new(engine.matsubara[spin][m], 0.0);
+            let deviations = [
+                one - reference,
+                two - reference,
+                twice * one - two - reference,
+            ];
+            for (worst, deviation) in green_worst.iter_mut().zip(deviations) {
+                *worst = worst.max(size(deviation));
+            }
+        }
+    }
+    // One row of the Green's function away from the start-up band on the
+    // real-time state of the native solver: the greater and the lesser
+    // component.
+    let native = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
+    let (lines, state) = primitive(&native);
+    let rings = green_of(&lines, &state, &grid);
+    let steps = grid.steps();
+    let (k, n) = (steps.len() - 1, grid.nt);
+    let j = n / 2;
+    let mut rows_worst = [0.0f64; 3];
+    for spin in 0..2 {
+        let less = native.green[spin].less(k)[j];
+        let stored = [native.green[spin].ret(k)[j] - less.conj(), less];
+        for (component, &reference) in stored.iter().enumerate() {
+            let read = |level: usize| {
+                if component == 0 {
+                    rings.greater(spin, order(level), n, j).unwrap()
+                } else {
+                    rings.lesser(spin, order(level), n, j).unwrap()
+                }
+            };
+            let (one, two) = (read(1), read(2));
+            let deviations = [
+                one - reference,
+                two - reference,
+                twice * one - two - reference,
+            ];
+            for (worst, deviation) in rows_worst.iter_mut().zip(deviations) {
+                *worst = worst.max(size(deviation));
+            }
+        }
+    }
+    println!(
+        "the signs, the first order / the second one / the second one subtracted: the self-energy {:.3e} / {:.3e} / {:.3e}, the green's function {:.3e} / {:.3e} / {:.3e}, one row between two real times {:.3e} / {:.3e} / {:.3e}",
+        sigma_worst[0],
+        sigma_worst[1],
+        sigma_worst[2],
+        green_worst[0],
+        green_worst[1],
+        green_worst[2],
+        rows_worst[0],
+        rows_worst[1],
+        rows_worst[2]
+    );
+    // Measured on the steady dimer, the first order / the second one /
+    // the second one subtracted: the self-energy 7.8e-3 / 7.2e-11 /
+    // 1.6e-2, the Green's function 2.1e-2 / 3.8e-6 / 4.1e-2, one row
+    // 2.0e-2 / 1.9e-12 / 3.9e-2: the second order subtracted leaves
+    // twice the deviation of the first one.
+    for (name, worst, limit, share) in [
+        ("the self-energy", &sigma_worst, 1e-9f64, 1e-6),
+        ("the green's function", &green_worst, 1e-5, 1e-3),
+        ("one row between two real times", &rows_worst, 1e-10, 1e-6),
+    ] {
+        assert!(
+            worst[1] < limit && worst[1] < share * worst[0],
+            "{name}: {worst:?}"
+        );
+        assert!(
+            worst[2] > 1.5 * worst[0],
+            "{name}, the second order subtracted: {worst:?}"
+        );
+    }
 }
