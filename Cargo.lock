@@ -564,7 +564,6 @@ dependencies = [
  "kadanoffbaym",
  "num-complex",
  "tensor4all-core",
- "tensor4all-quanticstci",
  "tensor4all-simplett",
  "tensor4all-tensorci",
 ]
@@ -712,14 +711,6 @@ dependencies = [
  "libm",
  "num-traits",
  "pulp",
-]
-
-[[package]]
-name = "quanticsgrids"
-version = "0.2.0"
-source = "git+https://github.com/tensor4all/quanticsgrids-rs?rev=8214b72#8214b72aef2cc42167226c0b8e43ef14eba44a6f"
-dependencies = [
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1461,25 +1452,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensor4all-quanticstci"
-version = "0.3.0"
-source = "git+https://github.com/tensor4all/tensor4all-rs?rev=6fc0230697181b6f7c6f140fce3da7d9fd343c02#6fc0230697181b6f7c6f140fce3da7d9fd343c02"
-dependencies = [
- "anyhow",
- "num-complex",
- "num-traits",
- "quanticsgrids",
- "rand",
- "rand_chacha",
- "tensor4all-core",
- "tensor4all-simplett",
- "tensor4all-tensorbackend",
- "tensor4all-treetci",
- "tensor4all-treetn",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "tensor4all-simplett"
 version = "0.3.0"
 source = "git+https://github.com/tensor4all/tensor4all-rs?rev=6fc0230697181b6f7c6f140fce3da7d9fd343c02#6fc0230697181b6f7c6f140fce3da7d9fd343c02"
@@ -1528,43 +1500,6 @@ dependencies = [
  "num-traits",
  "rand",
  "rand_chacha",
- "rustc-hash",
- "tensor4all-core",
- "tensor4all-simplett",
- "tensor4all-tensorbackend",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tensor4all-treetci"
-version = "0.3.0"
-source = "git+https://github.com/tensor4all/tensor4all-rs?rev=6fc0230697181b6f7c6f140fce3da7d9fd343c02#6fc0230697181b6f7c6f140fce3da7d9fd343c02"
-dependencies = [
- "anyhow",
- "num-complex",
- "petgraph",
- "rand",
- "rand_chacha",
- "tenferro-linalg",
- "tenferro-tensor",
- "tensor4all-core",
- "tensor4all-tensorbackend",
- "tensor4all-treetn",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tensor4all-treetn"
-version = "0.3.0"
-source = "git+https://github.com/tensor4all/tensor4all-rs?rev=6fc0230697181b6f7c6f140fce3da7d9fd343c02#6fc0230697181b6f7c6f140fce3da7d9fd343c02"
-dependencies = [
- "anyhow",
- "dyn-clone",
- "num-complex",
- "petgraph",
- "rand",
- "rand_chacha",
- "rayon",
  "rustc-hash",
  "tensor4all-core",
  "tensor4all-simplett",

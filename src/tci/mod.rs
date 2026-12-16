@@ -3,7 +3,6 @@
 // Purpose : the TCI/QTCI impurity solver, its numerical core first: the
 //           tensor cross interpolation of a function of several indices
 //           (TCI2 of Núñez Fernández et al., arXiv:2407.02454) and its
-//           quantics (bit-split) variant.
 //
 //! The TCI/QTCI impurity solver of nQIST: an impurity solver independent
 //! of NCA/OCA, IPT and XCA that evaluates the skeleton diagrams of the
@@ -23,6 +22,8 @@
 //!   propagators, component by component;
 //! * [`green`] - the Green's function of the skeleton rings on a state
 //!   of propagators, anchor by anchor;
+//! * [`impurity`] - the steps of the impurity solver of nQIST behind
+//!   `Solver::Tci`: the chains and the rings where its kernels stand;
 //! * [`solver`] - the equilibrium loop of the chains on the impurity
 //!   solver of nQIST;
 //! * [`interp`] - the lines of the skeletons read between the grid
@@ -40,7 +41,6 @@
 //!   pivots and the tensor train of a fit;
 //! * [`tt`] - the tensor train: evaluation and weighted sums;
 //! * [`options`] - options, statistics, termination and errors;
-//! * [`quantics`] - the bit-split (quantics) view of a function.
 //! * [`weights`] - the Gregory weights of the rule of the grid, without
 //!   the start-up rows.
 
@@ -51,12 +51,12 @@ pub mod cross;
 pub mod fit;
 pub mod forms;
 pub mod green;
+pub mod impurity;
 pub mod integrand;
 pub mod interp;
 mod lu;
 mod nest;
 pub mod options;
-pub mod quantics;
 pub mod rng;
 pub mod sigma;
 pub mod solver;
@@ -67,7 +67,6 @@ pub mod weights;
 pub use cross::{Found, Limits, PrrLu, Shape, Slice, block_rook, cross_residual, prr_lu};
 pub use fit::Fit;
 pub use options::{PivotSearch, TciError, TciOptions, TciStats, Termination};
-pub use quantics::{GridError, QuanticsGrid, Unfolding};
 pub use rng::Rng;
 pub use tt::{CoreError, TensorTrain};
 pub use value::Value;

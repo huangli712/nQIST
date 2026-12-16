@@ -121,15 +121,16 @@ impl TomlTable {
         }
     }
 
-    /// Read the solver family of a case: `solver = "ppsc"` or
-    /// `solver = "xca"`; an absent key is `"ppsc"`.
+    /// Read the solver family of a case: `solver = "ppsc"`,
+    /// `solver = "xca"` or `solver = "tci"`; an absent key is `"ppsc"`.
     pub fn get_solver(&self, key: &str) -> Result<Solver, String> {
         match self.get(key) {
             None => Ok(Solver::Ppsc),
             Some(Value::Str(s)) if s == "ppsc" => Ok(Solver::Ppsc),
             Some(Value::Str(s)) if s == "xca" => Ok(Solver::Xca),
+            Some(Value::Str(s)) if s == "tci" => Ok(Solver::Tci),
             Some(Value::Str(s)) => Err(format!(
-                "key '{key}': expected \"ppsc\" or \"xca\", got \"{s}\""
+                "key '{key}': expected \"ppsc\", \"xca\" or \"tci\", got \"{s}\""
             )),
             Some(_) => Err(self.want(key, "a string")),
         }
@@ -378,13 +379,13 @@ pub struct CaseConfig {
     pub errmax: f64,
     pub iter_rtime: usize,
     pub kt: usize,
-    /// Solver family of the case (`solver = "ppsc"`, the default, or
-    /// `solver = "xca"`) with its settings (`xca_*`, see
-    /// [`XcaSettings::from_doc`]).
+    /// Solver family of the case (`solver = "ppsc"`, the default,
+    /// `solver = "xca"` or `solver = "tci"`) with its settings (`xca_*`,
+    /// see [`XcaSettings::from_doc`]).
     pub solver: Solver,
     pub xca: XcaSettings,
     /// Expansion order of the solver family: `Ppsc` 1 = NCA, 2 = OCA;
-    /// `Xca` any order >= 1.
+    /// `Xca` any order >= 1; `Tci` 1 and 2.
     pub order: usize,
     /// OpenMP thread count of the C++ code; kept for input fidelity,
     /// the Rust solver is sequential.

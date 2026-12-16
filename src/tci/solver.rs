@@ -21,7 +21,7 @@ use crate::solver::ImpuritySolver;
 const UNSETTLED: &str = "the equilibrium loop of the chains did not settle within its iterations";
 
 /// The self-energy of one row of a sector, as it goes into `pp_sigma`.
-struct Row {
+pub(crate) struct Row {
     /// The greater component `Sigma^>(n, j)` for `j = 0..=n`.
     greater: Vec<DenseMat>,
     /// The lesser component `Sigma^<(n, j)` for `j = 0..=n`.
@@ -130,7 +130,7 @@ pub fn advance(
 /// Writes the rows `first..` of every sector into `pp_sigma`: the greater
 /// component into `ret(n, j)`, the lesser one into `less(j, n)` and the
 /// left-mixing one into `lmix(n, m)`.
-fn write_rows(solver: &mut ImpuritySolver, first: usize, rows: Vec<Vec<Row>>) {
+pub(crate) fn write_rows(solver: &mut ImpuritySolver, first: usize, rows: Vec<Vec<Row>>) {
     for (s, sector) in rows.into_iter().enumerate() {
         for (k, row) in sector.into_iter().enumerate() {
             let n = (first + k) as i64;
@@ -164,7 +164,7 @@ fn write_rows(solver: &mut ImpuritySolver, first: usize, rows: Vec<Vec<Row>>) {
 /// by [`Sigma::greater`], [`Sigma::lesser`] and [`Sigma::left`], the
 /// orders beyond the first by the rule of the grid on every stretch of the
 /// real times.
-fn rows(
+pub(crate) fn rows(
     solver: &ImpuritySolver,
     lines: &[Line<'_>],
     order: NonZeroUsize,
@@ -200,7 +200,7 @@ fn rows(
 
 /// The self-energy of every sector on every point of the imaginary axis
 /// on the propagators of `solver`, as [`Sigma::matsubara`] gives it.
-fn self_energies(
+pub(crate) fn self_energies(
     solver: &ImpuritySolver,
     lines: &[Line<'_>],
     order: NonZeroUsize,

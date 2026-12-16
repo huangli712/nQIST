@@ -61,15 +61,21 @@ fn position(site: Site, nt: usize) -> f64 {
 /// others zero.
 fn stencil(x: f64, n: usize, p: usize) -> (usize, Vec<f64>) {
     let start = (x as usize).saturating_sub(p / 2).min(n - p);
-    let weights = (0..=p)
+    (start, lagrange(x, start, p))
+}
+
+/// The weights of the Lagrange polynomial of the degree `p` through the
+/// nodes `start..=start + p` at `x`: the weight of every node. A node gets
+/// the weight one there and the others zero.
+pub(crate) fn lagrange(x: f64, start: usize, p: usize) -> Vec<f64> {
+    (0..=p)
         .map(|i| {
             (0..=p)
                 .filter(|&j| j != i)
                 .map(|j| (x - (start + j) as f64) / (i as f64 - j as f64))
                 .product()
         })
-        .collect();
-    (start, weights)
+        .collect()
 }
 
 /// The local Lagrange interpolation of the degree `p` on `0..=n` at `x`

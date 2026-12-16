@@ -86,15 +86,21 @@ pub enum Solver {
     /// XCA backbone: in equilibrium the sum of crossing orders
     /// `m = 1..=order` on the DLR basis ([`crate::xca`] through
     /// [`crate::xca::bridge`]); order 1 reproduces NCA and order 2 OCA
-    /// up to the discretization of the imaginary-time grid, orders
-    /// >= 3 add the crossing topologies. Real-time steps take the
-    /// real-time kernels of `xca` at orders 1 and 2 and its chain evaluator
+    /// up to the discretization of the imaginary-time grid, orders >= 3
+    /// add the crossing topologies. Real-time steps take the real-time
+    /// kernels of `xca` at orders 1 and 2 and its chain evaluator
     /// (`crate::xca::chain`) at the orders >= 3.
     Xca,
     /// IPT (weak-coupling second-order sunset on the Bethe lattice).
     /// Select it through [`crate::ipt::IptSolver`], not through
     /// [`ImpuritySolver`]; only `order = 2` is implemented today.
     Ipt,
+    /// TCI ([`crate::tci`]): the self-energy by the chains and the
+    /// Green's functions by the rings of the skeleton expansion of the
+    /// hybridization on the stored propagators, the orders 1 and 2 on
+    /// every component; the options of its integrals in
+    /// [`ImpuritySolver::tci_options`]. No boson bath yet.
+    Tci,
 }
 
 pub struct ImpuritySolver {
@@ -158,6 +164,11 @@ pub struct ImpuritySolver {
     /// The engine behind `Solver::Xca` ([`crate::xca::bridge::Engine`]),
     /// built by the constructors for that solver; `None` otherwise.
     pub xca: Option<crate::xca::bridge::Engine>,
+    /// The options of the integrals of `Solver::Tci` ([`crate::tci`]):
+    /// the Matsubara self-energy of the orders beyond the first by the
+    /// integrals of Form S at every anchor; the real-time rows by the
+    /// rule of the grid take no options.
+    pub tci_options: crate::tci::forms::FormOptions,
     pub nt: usize,
     pub ntau: usize,
     pub beta: f64,
@@ -169,7 +180,7 @@ pub struct ImpuritySolver {
     /// [`Solver::Ppsc`] accepts 1 (NCA) and 2 (OCA); [`Solver::Xca`]
     /// accepts any order >= 1 (1 = XCA(1), the NCA equivalent, 2 =
     /// XCA(1)+XCA(2), the OCA equivalent, >= 3 = with the crossing
-    /// topologies).
+    /// topologies); [`Solver::Tci`] accepts 1 and 2.
     pub order: usize,
     pub hs: HilbertSpace,
     pub ham: LocalHamiltonian,
@@ -268,6 +279,13 @@ impl ImpuritySolver {
             rho,
             pp_mu: 0.0,
             boson: None,
+            tci_options: crate::tci::forms::FormOptions {
+                sites: 32,
+                tolerance: 1e-6,
+                search: crate::tci::PivotSearch::BlockRook,
+                checks: 200,
+                seed: 0x5EED_0008,
+            },
         };
         solver.update_hamiltonian();
         solver.build_xca_engine();
@@ -279,19 +297,23 @@ impl ImpuritySolver {
     /// - `Solver::Ppsc` (PPSC-like native kernels): `order` 1 = NCA,
     ///   2 = NCA + OCA.
     /// - `Solver::Xca`: `order` 1 = XCA(1) (NCA equivalent), 2 =
-    /// XCA(1)+XCA(2) (OCA equivalent), >= 3 = the full XCA series
-    /// truncated at `order`. In equilibrium (the Matsubara step of
-    /// [`Self::pp_step`]) every order is solved by the DLR engine
-    /// ([`crate::xca::bridge::Engine`]) and the orders `1` and `2` agree
-    /// with NCA and OCA up to the discretization of the grid. Real-time
-    /// steps: orders 1 and 2 take the real-time kernels of `xca` through the
-    /// two-time separable lines of the bath components (no
-    /// time-translation invariance needed); orders >= 3 the chain
-    /// evaluator `xca::chain` (blocks on the states of the sectors,
-    /// single- and multi-band models; fermionic and bosonic bath
-    /// lines), which reads every
-    /// propagator and bath line as
-    /// stored too.
+    ///   XCA(1)+XCA(2) (OCA equivalent), >= 3 = the full XCA series
+    ///   truncated at `order`. In equilibrium (the Matsubara step of
+    ///   [`Self::pp_step`]) every order is solved by the DLR engine
+    ///   ([`crate::xca::bridge::Engine`]) and the orders `1` and `2` agree
+    ///   with NCA and OCA up to the discretization of the grid. Real-time
+    ///   steps: orders 1 and 2 take the real-time kernels of `xca` through the
+    ///   two-time separable lines of the bath components (no
+    ///   time-translation invariance needed); orders >= 3 the chain
+    ///   evaluator `xca::chain` (blocks on the states of the sectors,
+    ///   single- and multi-band models; fermionic and bosonic bath
+    ///   lines), which reads every
+    ///   propagator and bath line as
+    ///   stored too.
+    /// - `Solver::Tci`: `order` 1 or 2, the chains and the rings of
+    ///   [`crate::tci`] on the stored propagators; the Matsubara steps by
+    ///   the integrals of Form S ([`Self::tci_options`]), the real-time
+    ///   rows by the rule of the grid.
     pub fn with_solver(
         nt: usize,
         ntau: usize,
@@ -309,6 +331,10 @@ impl ImpuritySolver {
                 "PPSC solver supports order 1 (NCA) and 2 (OCA)"
             ),
             Solver::Xca => assert!(order >= 1, "XCA solver needs order >= 1"),
+            Solver::Tci => assert!(
+                order == 1 || order == 2,
+                "TCI solver supports the orders 1 and 2"
+            ),
             Solver::Ipt => {
                 panic!("the IPT solver is a separate type: use ipt::IptSolver::with_solver")
             }
@@ -471,7 +497,7 @@ impl ImpuritySolver {
             for m in 0..=self.ntau {
                 let f = Complex::new((dlam * dtau * m as f64).exp(), 0.0);
                 for z in self.pp_g[s].mat.block_mut(m) {
-                    *z = *z * f;
+                    *z *= f;
                 }
             }
         }
@@ -544,8 +570,8 @@ impl ImpuritySolver {
     /// Refresh the pseudo-particle self-energies at `tstp` (blueprint
     /// `update_sigma`): Matsubara axis or real-time kernels, dispatched
     /// on `tstp`; the real-time kernels are the NCA/OCA ones under
-    /// `Solver::Ppsc` and [`Self::set_sigma_tstp_xca`] under
-    /// `Solver::Xca`.
+    /// `Solver::Ppsc`, [`Self::set_sigma_tstp_xca`] under `Solver::Xca`
+    /// and the chains under `Solver::Tci` ([`crate::tci::impurity`]).
     pub fn update_sigma(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
         if tstp == MATSUBARA {
             match self.solver {
@@ -569,9 +595,14 @@ impl ImpuritySolver {
                         "Solver::Xca: the Matsubara self-energy is the self-consistent solution of `pp_step`; `update_sigma` has no Matsubara step for it"
                     );
                 }
+                Solver::Tci => crate::tci::impurity::update_sigma(self, tstp, pp_ints),
                 Solver::Ipt => panic!("ImpuritySolver cannot run the IPT solver"),
             }
         } else {
+            if self.solver == Solver::Tci {
+                crate::tci::impurity::update_sigma(self, tstp, pp_ints);
+                return;
+            }
             if matches!(self.solver, Solver::Xca) {
                 self.check_real_time_grid();
                 self.set_sigma_tstp_xca(tstp, pp_ints);
@@ -671,6 +702,7 @@ impl ImpuritySolver {
                     .green_on_grid(verts)
                     .unwrap_or_else(|e| panic!("Solver::Xca: {e}"))
             }
+            Solver::Tci => crate::tci::impurity::green_matsubara(self, verts, pp_ints),
             Solver::Ipt => panic!("ImpuritySolver cannot run the IPT solver"),
         }
     }
@@ -678,7 +710,7 @@ impl ImpuritySolver {
     /// Real-time single-particle Green's functions per GF vertex at
     /// `tstp >= 0` (blueprint `get_spgf`): the NCA/OCA kernels under
     /// `Solver::Ppsc`, the real-time kernels of `xca` under `Solver::Xca`
-    /// ([`Self::get_spgf_xca`]).
+    /// ([`Self::get_spgf_xca`]) and the rings under `Solver::Tci`.
     pub fn get_spgf(
         &self,
         verts: &[GfVertex],
@@ -695,6 +727,9 @@ impl ImpuritySolver {
             self.nt as f64 * self.h,
             self.beta,
         );
+        if self.solver == Solver::Tci {
+            return crate::tci::impurity::green_time_step(self, verts, tstp, pp_ints);
+        }
         if matches!(self.solver, Solver::Xca) {
             self.check_real_time_grid();
             return self.get_spgf_xca(&contour, verts, tstp, pp_ints);
@@ -760,21 +795,12 @@ impl ImpuritySolver {
             return;
         }
         let k = n.min(self.kt as i64).min(5);
-        assert!(
-            n >= k && n + 1 <= self.nt as i64,
-            "extrapolate_timestep: range"
-        );
+        assert!(n >= k && n < self.nt as i64, "extrapolate_timestep: range");
         let p = extrapolation_weights(&Integrator::new(k));
         for s in 0..self.hs.ns() {
             extrapolate_ppgf_row(n, k, &p, &mut self.pp_g[s]);
         }
     }
-
-    /// One pseudo-particle sweep over the window (blueprint
-    /// `pp_step`): for a start-window step `0 <= tstp <= kt` the
-    /// window `0..=kt` is solved in one shot, otherwise the single
-    /// step `tstp`. Returns the `dens, pp_mu = ...` line on the
-    /// Matsubara axis, `None` otherwise.
 
     #[allow(dead_code)]
     fn debug_sigma_finite_pub(&self, tstp: i64, tag: &str) {
@@ -811,6 +837,11 @@ impl ImpuritySolver {
         }
     }
 
+    /// One pseudo-particle sweep over the window (blueprint
+    /// `pp_step`): for a start-window step `0 <= tstp <= kt` the
+    /// window `0..=kt` is solved in one shot, otherwise the single
+    /// step `tstp`. Returns the `dens, pp_mu = ...` line on the
+    /// Matsubara axis, `None` otherwise.
     pub fn pp_step(&mut self, tstp: i64, pp_ints: &[Hybridization]) -> Option<String> {
         let _timed = crate::progress::Timed::new("solver", format!("pp_step(tstp={tstp})"));
         if tstp == MATSUBARA && self.solver == Solver::Xca {

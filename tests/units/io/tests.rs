@@ -228,9 +228,15 @@ fn case_config_solver_and_xca_settings() {
             auto_w_max: true,
         }
     );
+    // TCI is selected the same way (the options of its integrals stay the
+    // defaults of the solver)
+    let cfg = CaseConfig::from_str(&format!("{BENCH_CASE}solver = \"tci\"\n")).expect("config");
+    assert_eq!(cfg.solver, Solver::Tci);
+    assert_eq!(cfg.order, 1);
     // strict: an unknown solver or a non-string is an error
     let e = CaseConfig::from_str(&format!("{BENCH_CASE}solver = \"ipt\"\n")).unwrap_err();
     assert!(e.contains("ppsc") && e.contains("ipt"), "{e}");
+    assert!(e.contains("tci"), "the error names the new family: {e}");
     let e = CaseConfig::from_str(&format!("{BENCH_CASE}solver = 1\n")).unwrap_err();
     assert!(e.contains("solver"), "{e}");
     // the normalization scheme: named values, strict otherwise

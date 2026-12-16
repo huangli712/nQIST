@@ -347,6 +347,13 @@ pub struct TwoTime {
     /// The lesser entry `G^<(j, n)` in the same order: the earlier
     /// time first, as KadanoffBaym stores the component.
     less: Vec<Complex>,
+    /// `G^|(n, m)` for each stored `n` and `m = 0..=ntau`, the
+    /// left-mixing component as KadanoffBaym stores it. The rows are
+    /// empty unless they were built with [`Self::new_mixed`].
+    left: Vec<Complex>,
+    /// The number of the points of the imaginary axis that a row of
+    /// `left` covers.
+    ntau: usize,
 }
 
 impl TwoTime {
@@ -363,7 +370,18 @@ impl TwoTime {
             offsets,
             ret: vec![Complex::ZERO; len],
             less: vec![Complex::ZERO; len],
+            left: Vec::new(),
+            ntau: 0,
         }
+    }
+
+    /// The empty rows of the steps `steps`, the left-mixing component
+    /// of each row over the points `0..=ntau` of the imaginary axis.
+    pub fn new_mixed(steps: &[usize], ntau: usize) -> Self {
+        let mut rows = Self::new(steps);
+        rows.left = vec![Complex::ZERO; steps.len() * (ntau + 1)];
+        rows.ntau = ntau;
+        rows
     }
 
     /// The number of stored rows.
@@ -393,6 +411,18 @@ impl TwoTime {
         let at = self.offsets[k] + j;
         self.ret[at] = ret;
         self.less[at] = less;
+    }
+
+    /// The left-mixing row `G^|(n, m)`, `m = 0..=ntau`, of the stored
+    /// step `n`.
+    pub fn left(&self, k: usize) -> &[Complex] {
+        let width = self.ntau + 1;
+        &self.left[k * width..(k + 1) * width]
+    }
+
+    /// Stores the entry `G^|(n, m)` of the stored step `k` at `m`.
+    pub fn store_left(&mut self, k: usize, m: usize, value: Complex) {
+        self.left[k * (self.ntau + 1) + m] = value;
     }
 }
 
@@ -488,10 +518,11 @@ fn relax(case: &Case, grid: &Grid, solver: Solver, order: usize) -> Relaxed {
 
 /// Run the equilibrium loop of the solver `solver` at the order `order`
 /// on `case` and `grid` and keep the state ([`Frozen`]): the Matsubara
-/// steps of the loop and, for `Solver::Ppsc`, the Matsubara self-energy
-/// computed once more from the solved propagators. No real-time step is
-/// taken: the observables and the rows of the Green's functions are
-/// empty, and [`deviations`] reports the Matsubara component alone.
+/// steps of the loop and, for `Solver::Ppsc` and `Solver::Tci`, the
+/// Matsubara self-energy computed once more from the solved propagators.
+/// No real-time step is taken: the observables and the rows of the
+/// Green's functions are empty, and [`deviations`] reports the Matsubara
+/// component alone.
 pub fn equilibrium(case: &Case, grid: &Grid, solver: Solver, order: usize) -> Frozen {
     let Relaxed {
         mut run,
@@ -501,7 +532,7 @@ pub fn equilibrium(case: &Case, grid: &Grid, solver: Solver, order: usize) -> Fr
     } = relax(case, grid, solver, order);
     let pairs = channels(grid, case);
     let ints = hybridizations(&pairs, &hs);
-    if matches!(solver, Solver::Ppsc) {
+    if matches!(solver, Solver::Ppsc | Solver::Tci) {
         run.update_sigma(-1, &ints);
     }
     Frozen {
@@ -551,7 +582,7 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
     // that step. The Matsubara self-energy of `Solver::Xca` is the
     // solution of its engine, written back together with the
     // propagators.
-    if matches!(solver, Solver::Ppsc) {
+    if matches!(solver, Solver::Ppsc | Solver::Tci) {
         run.update_sigma(-1, &ints);
     }
     for tstp in 0..=(grid.nt as i64) {
@@ -568,7 +599,10 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
             e_int: obs.e_int,
         });
     }
-    let mut green = [TwoTime::new(steps), TwoTime::new(steps)];
+    let mut green = [
+        TwoTime::new_mixed(steps, grid.ntau),
+        TwoTime::new_mixed(steps, grid.ntau),
+    ];
     for (k, &n) in steps.iter().enumerate() {
         let gf = run.get_spgf(&verts, n as i64, &ints);
         for mode in 0..2 {
@@ -579,6 +613,9 @@ pub fn freeze(case: &Case, grid: &Grid, solver: Solver, order: usize, steps: &[u
                     gf[mode].ret.raw_block_at(n as i64, j as i64)[0],
                     gf[mode].less.raw_block_at(j as i64, n as i64)[0],
                 );
+            }
+            for m in 0..=grid.ntau {
+                green[mode].store_left(k, m, gf[mode].lmix.raw_block_at(0, m as i64)[0]);
             }
         }
     }

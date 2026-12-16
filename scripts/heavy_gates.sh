@@ -61,6 +61,12 @@
 #   - tci_dimer::the_xca_series_through_order3_stands_against_the_exact_references (~10 s: the frozen states of Solver::Xca at the orders 1 to 3 on the small grid of the TCI dimer bench, the chain evaluator at the order 3, against the exact diagonalization)
 #   - tci_dimer::the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one (~15 s: the equilibrium loop of the chains at the second order on the small grid of the TCI dimer bench, against the native OCA and the XCA engine)
 #   - tci_dimer::the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_references (~23 s: the real-time steps of the chains at the second order on the small grid of the TCI dimer bench, against the native OCA, the exact references and the XCA engine)
+#   - tci_dimer::the_second_order_rings_are_the_native_left_mixing_rows (~2 s: the left-mixing rows of the Green's function of the rings at the second order against the native rows)
+#   - tci_dimer::the_tci_family_at_the_second_order_is_the_native_oca_through_the_steps_of_nqist (~40 s: Solver::Tci at the second order through the steps of nQIST against the native OCA on the small grid of the TCI dimer bench)
+#   - tci_dimer::the_tci_family_in_the_dmft_loop_of_nqist_at_the_second_order_is_the_native_oca_run (~65 s: Solver::Tci at the second order through the DMFT loop of nQIST against the native OCA on the small grid of the TCI dimer bench)
+#   - tci_dimer::the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one (~40 s: the self-energy of the third order by the rule of the grid against the XCA engine on a frozen real-time state of the third order)
+#   - tci_dimer::the_rings_of_the_green_function_stand_with_the_native_kernel_on_the_bath_of_the_loop (~3 s: the rows of the Green's function of the rings at the second order against the native kernel on the inputs of the DMFT loop of nQIST, from the start window on)
+#   - tci_dimer::the_third_order_self_energy_on_the_unit_cube_is_the_xca_one (~130 s: the self-energy of the third order on the unit cube against the XCA engine on a frozen real-time state of the third order)
 #
 # The six *_oca_matches_reference gates compare the native multi-band OCA
 # solver with the C++ PPSC programs built with the statistics-sign patch

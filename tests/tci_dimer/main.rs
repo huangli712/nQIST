@@ -8,7 +8,6 @@
 
 mod fixture;
 mod form_s;
-mod qtci;
 
 use fixture::{
     BETA, Case, Deviations, Frozen, Grid, bath, case, cases, channels, deviations, equilibrium,
@@ -1450,9 +1449,12 @@ fn the_second_order_self_energy_on_the_real_times_converges_with_the_grid() {
 fn the_components_nqist_stores_are_built_where_their_factors_are_measured() {
     // The factor that turns the chains of an order into the component
     // nQIST stores is measured against the native and the XCA kernels
-    // for the Matsubara component up to the third order and for the
-    // greater, the left-mixing and the lesser component up to the
-    // second. Everywhere else the answer is an error, never a guess.
+    // up to the third order: on the Matsubara axis, and on the real
+    // times by the rule of the grid and on the unit cube (the stretch of
+    // sixteen steps here goes that way). Beyond what is measured the
+    // answer is an error, never a guess. The third order on the unit
+    // cube is not asked for here: it costs seconds per entry and has
+    // its own gate.
     let grid = Grid {
         kt: 1,
         ..Grid::small()
@@ -1467,15 +1469,22 @@ fn the_components_nqist_stores_are_built_where_their_factors_are_measured() {
     assert!(sigma.lesser(0, order(2), n, 0).is_ok());
     for refused in [
         sigma.matsubara(0, order(4), m).map(|_| ()),
-        sigma.greater(0, order(3), n, 0).map(|_| ()),
-        sigma.left(0, order(3), n, m).map(|_| ()),
-        sigma.lesser(0, order(3), n, 0).map(|_| ()),
+        sigma.greater(0, order(4), n, 0).map(|_| ()),
+        sigma.left(0, order(4), n, m).map(|_| ()),
+        sigma.lesser(0, order(4), n, 0).map(|_| ()),
     ] {
         assert!(
             matches!(refused, Err(nqist::tci::TciError::BadOptions(_))),
             "{refused:?}"
         );
     }
+    // By the rule of the grid the third order on the real times is built.
+    let on_the_grid = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    assert!(
+        on_the_grid
+            .greater(0, order(3), grid.nt, grid.nt - 1)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -1545,8 +1554,10 @@ fn green_of<'a, 'p, 'l>(
                 cre: state.hs.flavor(0, spin, true),
             })
             .collect(),
-        // The weights of the rule of the grid, the window of the solver.
+        // The weights of the rule of the grid, the window of the solver,
+        // and the rows of the reference kernel over the short intervals.
         weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
+        start: nqist::tci::weights::StartUp::new(grid.kt),
         steps: (BETA / grid.ntau as f64, grid.h),
     }
 }
@@ -2046,6 +2057,7 @@ fn the_rule_of_the_grid_is_the_second_order_self_energy_on_every_row() {
     };
     let mut worst = [[0.0f64; 4]; 3];
     let mut largest = [[0.0f64; 4]; 3];
+    let mut equal = [0.0f64; 2];
     for s in 0..frozen.hs.ns() {
         let stored: &dyn Stored = &frozen.pp_sigma[s];
         for n in 0..=grid.nt {
@@ -2061,6 +2073,14 @@ fn the_rule_of_the_grid_is_the_second_order_self_energy_on_every_row() {
                 ));
                 largest[0][b] = largest[0][b].max(size(above));
                 largest[1][b] = largest[1][b].max(size(below));
+                if j == n {
+                    equal[0] = equal[0].max(size(
+                        sigma.greater(s, order, n, j).unwrap().get(0, 0) - above,
+                    ));
+                    equal[1] = equal[1].max(size(
+                        sigma.lesser(s, order, n, j).unwrap().get(0, 0) - below,
+                    ));
+                }
             }
             let b = band(n);
             for m in 0..=grid.ntau {
@@ -2074,30 +2094,38 @@ fn the_rule_of_the_grid_is_the_second_order_self_energy_on_every_row() {
     let worst_of = |c: usize| worst[c].iter().copied().fold(0.0f64, f64::max);
     let largest_of = |c: usize| largest[c].iter().copied().fold(0.0f64, f64::max);
     println!(
-        "the second-order self-energy by the rule of the grid against the native one on every row: the greater {:.3e}, the lesser {:.3e}, the left mixing {:.3e}; the largest stored {:.3e} {:.3e} {:.3e}",
+        "the second-order self-energy by the rule of the grid against the native one on every row: the greater {:.3e}, the lesser {:.3e}, the left mixing {:.3e}; at equal times the greater {:.3e}, the lesser {:.3e}; the largest stored {:.3e} {:.3e} {:.3e}",
         worst_of(0),
         worst_of(1),
         worst_of(2),
+        equal[0],
+        equal[1],
         largest_of(0),
         largest_of(1),
         largest_of(2)
     );
-    // Measured: 3.8e-7, 1.5e-4 and 1.4e-6, the lesser one next to the
-    // diagonal, where the stored propagators leave their smooth
-    // continuation.
+    // Measured: 3.8e-7, 2.2e-7 and 1.4e-6, at equal times 4e-12 and
+    // 1.1e-7. The vertices of a chain that runs against the contour, the
+    // lesser self-energy, are ordered at one point of the real axis as
+    // `Nested::in_order` says; in the order of their positions its entry
+    // at equal times was 1.5e-4, the whole difference of the lesser one.
     assert!(worst_of(0) < 1e-5, "the greater {:e}", worst_of(0));
-    assert!(worst_of(1) < 1e-3, "the lesser {:e}", worst_of(1));
+    assert!(worst_of(1) < 1e-5, "the lesser {:e}", worst_of(1));
     assert!(worst_of(2) < 1e-4, "the left mixing {:e}", worst_of(2));
+    assert!(equal[1] < 1e-5, "the lesser at equal times {:e}", equal[1]);
 }
 
 /// The rows of the Green's function at the second order, built from the
 /// rings on the state of the native solver of that order, against the rows
 /// that solver stores. Away from the start-up band of the rule of the
 /// grid the weights are the native regular rows and the rings are the
-/// native ones; inside it the polynomial rows of the adaptive window,
-/// which never reach beyond their interval, and the native start-up rows
-/// are two discretizations of one integral: measured there, the steady
-/// case 9.6e-7 and 1.4e-6, the switch one 5.8e-5 and 8.6e-5.
+/// native ones; inside it the rings are integrated as the reference
+/// kernel integrates them, by the start-up rows, whose nodes reach up to
+/// the window, every factor read as that kernel reads it. Measured in
+/// the default layer: away from the band 2.8e-12 at most, inside it the
+/// steady case 1.9e-12 and 3.2e-12, the switch one 2.2e-12 and 3.6e-12
+/// (by the polynomial rows of the window over the nodes of each stretch
+/// alone, 9.6e-7 and 1.4e-6, 5.8e-5 and 8.6e-5).
 #[test]
 fn the_second_order_rings_between_two_real_times_are_the_native_rows() {
     let grid = Grid::small();
@@ -2140,12 +2168,12 @@ fn the_second_order_rings_between_two_real_times_are_the_native_rows() {
             worst[1][1]
         );
         assert!(
-            worst[0][0] < 1e-3,
+            worst[0][0] < 1e-10,
             "{name}: the lesser inside the band: {:.3e}",
             worst[0][0]
         );
         assert!(
-            worst[1][0] < 1e-3,
+            worst[1][0] < 1e-10,
             "{name}: the greater inside the band: {:.3e}",
             worst[1][0]
         );
@@ -2834,10 +2862,1133 @@ fn the_nested_sums_see_what_the_value_of_every_chain_sees() {
                     );
                 }
             }
+            if order == 1 {
+                // The chain against the contour, the lesser self-energy:
+                // its start is the latest of its vertices named on the
+                // forward branch. The rule of the grid keeps the order of
+                // the positions at a point of the imaginary axis and for a
+                // pair named on both branches at the turning point, where
+                // `value` takes `Coincident::Earlier` as the tie of the
+                // positions: such pairs are left out.
+                let mut against =
+                    nqist::tci::integrand::Nested::new(&state, &own).in_order(Coincident::Earlier);
+                let real = |branch: Branch| branch != Branch::Imaginary;
+                let mut compared = 0usize;
+                for code in 0..assignments {
+                    let mut code = code;
+                    for site in &mut z {
+                        *site = points[code % points.len()];
+                        code /= points.len();
+                    }
+                    let differs = z[0].index == z[1].index
+                        && ((z[0].branch == z[1].branch && !real(z[0].branch))
+                            || (real(z[0].branch)
+                                && real(z[1].branch)
+                                && z[0].branch != z[1].branch
+                                && (z[0].index == 0 || z[0].index == grid.nt)));
+                    if differs {
+                        continue;
+                    }
+                    compared += 1;
+                    against.enter(0, &z);
+                    against.point(&z, &mut data);
+                    want.fill(Complex::ZERO);
+                    for skeleton in &own {
+                        let value = skeleton.value(&state, &z, Coincident::Earlier);
+                        for (entry, element) in want.iter_mut().zip(value.raw()) {
+                            *entry += *element * Complex::ONE;
+                        }
+                    }
+                    for (got, want) in data.iter().zip(&want) {
+                        assert_eq!(
+                            (got.re.to_bits(), got.im.to_bits()),
+                            (want.re.to_bits(), want.im.to_bits()),
+                            "the chain against the contour, the sector {out}, the sites {z:?}"
+                        );
+                    }
+                }
+                println!(
+                    "the chain against the contour: {compared} of {assignments} assignments of the sector {out} agree bit for bit"
+                );
+            }
             println!(
                 "the nested sums: the order {order}, the sector {out}: {} chains over {assignments} assignments, bit for bit",
                 own.len()
             );
         }
+    }
+}
+
+/// The left-mixing rows of the Green's function at the second order,
+/// built from the rings on the state of the native solver of that order,
+/// against the rows that solver stores: the second order is the
+/// conjugate of the rings at the mirrored point of the imaginary axis,
+/// the real vertex in front of the vertex annihilation and the vertex
+/// creation on the backward branch. Away from the start-up bands of the
+/// two axes the weights are the native regular rows and the rings are
+/// the native ones: measured 2.0e-12 and 2.8e-12, the round-off of the
+/// two summations. Inside them the rings are integrated as the reference
+/// kernel integrates them, the start-up row over the real stretch, whose
+/// nodes reach up to the window, `kt` sub-intervals of a short imaginary
+/// stretch and the boundary convolution of the window: measured there
+/// 3.2e-12 and 3.6e-12 (by the polynomial rows over the nodes of each
+/// stretch alone, 3.8e-6). At the origin
+/// `G^|(0, k) = -i G^M(ntau - k)` to 8.6e-12; the other sign misses the
+/// identity by the whole size of the value.
+#[test]
+#[ignore = "release: the left-mixing rows of the Green's function at the second order at every point of the imaginary axis, 2 s; registered in scripts/heavy_gates.list"]
+fn the_second_order_rings_are_the_native_left_mixing_rows() {
+    let grid = Grid::small();
+    // The steps of the grid, the origin in front.
+    let mut steps = [0; 4];
+    steps[1..].copy_from_slice(&grid.steps());
+    for name in ["steady", "switch"] {
+        let case = named(name);
+        let native = freeze(&case, &grid, Solver::Ppsc, 2, &steps);
+        let (lines, state) = primitive(&native);
+        let rings = green_of(&lines, &state, &grid);
+        let order = std::num::NonZeroUsize::new(2).unwrap();
+        // The orders beyond the second are refused.
+        assert!(
+            rings
+                .left(0, std::num::NonZeroUsize::new(3).unwrap(), 0, 0)
+                .is_err()
+        );
+        // Inside the bands and away from them; and at the origin the
+        // distance of the left mixing from `-i` and from `i` times the
+        // Matsubara component at the mirrored point.
+        let mut worst = [0.0f64; 2];
+        let mut contact = [0.0f64; 2];
+        let mut largest = 0.0f64;
+        for (k, &n) in steps.iter().enumerate() {
+            for spin in 0..2 {
+                for m in 0..=grid.ntau {
+                    let left = rings.left(spin, order, n, m).unwrap();
+                    let stored = native.green[spin].left(k)[m];
+                    // Away from the bands: the real step and both
+                    // stretches of the imaginary axis long enough.
+                    let band =
+                        usize::from(n >= grid.kt && m >= grid.kt && grid.ntau - m >= grid.kt);
+                    worst[band] = worst[band].max(size(left - stored));
+                    largest = largest.max(size(stored));
+                    if n == 0 && m >= grid.kt && grid.ntau - m >= grid.kt {
+                        let matsubara = rings.matsubara(spin, order, grid.ntau - m).unwrap();
+                        contact[0] = contact[0].max(size(left + Complex::I * matsubara));
+                        contact[1] = contact[1].max(size(left - Complex::I * matsubara));
+                    }
+                }
+            }
+        }
+        println!(
+            "{name}: the left mixing away from the bands {:.3e}, inside them {:.3e}, against rows of {:.3e}; at the origin against -i times the Matsubara component {:.3e}, against i times it {:.3e}",
+            worst[1], worst[0], largest, contact[0], contact[1]
+        );
+        assert!(
+            worst[1] < 1e-11,
+            "{name}: the left mixing away from the bands: {:.3e}",
+            worst[1]
+        );
+        assert!(
+            worst[0] < 1e-10,
+            "{name}: the left mixing inside the bands: {:.3e}",
+            worst[0]
+        );
+        assert!(
+            contact[0] < 1e-11,
+            "{name}: the contact at the origin: {:.3e}",
+            contact[0]
+        );
+        assert!(
+            contact[1] > 0.1,
+            "{name}: the contact at the origin with the other sign: {:.3e}",
+            contact[1]
+        );
+    }
+}
+
+/// The largest distance of two slices of complex numbers.
+fn distance_of(x: &[Complex], y: &[Complex]) -> f64 {
+    x.iter()
+        .zip(y)
+        .map(|(a, b)| size(*a - *b))
+        .fold(0.0f64, f64::max)
+}
+
+/// The largest deviations between two frozen states of one case on one
+/// grid: the propagators on every row and point, the self-energies there,
+/// the rows of the Green's functions of `steps`, and the observables.
+fn gaps_between(a: &Frozen, b: &Frozen, steps: &[usize]) -> [f64; 4] {
+    let (nt, ntau) = (a.grid.nt as i64, a.grid.ntau as i64);
+    let mut worst = [0.0f64; 4];
+    let families = [(&a.pp_g, &b.pp_g), (&a.pp_sigma, &b.pp_sigma)];
+    for (kind, (one, two)) in families.into_iter().enumerate() {
+        for (x, y) in one.iter().zip(two) {
+            for m in 0..=ntau {
+                worst[kind] = worst[kind].max(distance_of(
+                    x.mat.block(m as usize),
+                    y.mat.block(m as usize),
+                ));
+            }
+            for n in 0..=nt {
+                for j in 0..=n {
+                    worst[kind] = worst[kind]
+                        .max(distance_of(
+                            x.ret.raw_block_at(n, j),
+                            y.ret.raw_block_at(n, j),
+                        ))
+                        .max(distance_of(
+                            x.less.raw_block_at(j, n),
+                            y.less.raw_block_at(j, n),
+                        ));
+                }
+                for m in 0..=ntau {
+                    worst[kind] = worst[kind].max(distance_of(
+                        x.lmix.raw_block_at(n, m),
+                        y.lmix.raw_block_at(n, m),
+                    ));
+                }
+            }
+        }
+    }
+    for spin in 0..2 {
+        for k in 0..steps.len() {
+            worst[2] = worst[2]
+                .max(distance_of(a.green[spin].ret(k), b.green[spin].ret(k)))
+                .max(distance_of(a.green[spin].less(k), b.green[spin].less(k)))
+                .max(distance_of(a.green[spin].left(k), b.green[spin].left(k)));
+        }
+    }
+    for (x, y) in a.observables.iter().zip(&b.observables) {
+        for d in [
+            x.n_up - y.n_up,
+            x.n_dn - y.n_dn,
+            x.docc - y.docc,
+            x.e_int - y.e_int,
+        ] {
+            worst[3] = worst[3].max(d.abs());
+        }
+    }
+    worst
+}
+
+const THROUGH_NQIST: [&str; 4] = [
+    "the propagators",
+    "the self-energies",
+    "the rows of the Green's functions",
+    "the observables",
+];
+
+/// The limits of gate B per quantity, above the measured deviations by a
+/// factor of three at least: measured on the release build `2.5e-7`,
+/// `1.4e-6`, `1.7e-7` and `2.0e-7` on the steady case, `6.4e-6`, `2.1e-5`,
+/// `1.5e-5` and `2.3e-5` on the switch case (for the rows of the Green's
+/// functions `3.7e-6` and `8.2e-5` before the rings took the start-up rows
+/// of the reference kernel).
+const WITHIN_DISCRETIZATION: [f64; 4] = [2e-5, 7e-5, 5e-5, 8e-5];
+
+/// Gate A of the TCI family: `Solver::Tci` at the first order, driven by
+/// the steps of nQIST (`pp_step`, `get_spgf`) through the equilibrium
+/// loop, the start window and the real-time steps, is the native NCA: the
+/// chains and the rings of the first order are the products of the
+/// propagators, and the Dyson equation, the normalization and the density
+/// matrix are the ones of nQIST. Measured (release): at most 2.4e-14 on
+/// the four quantities, seven Matsubara steps as the native loop.
+#[test]
+fn the_tci_family_at_the_first_order_is_the_native_nca_through_the_steps_of_nqist() {
+    let grid = Grid::small();
+    let steps = grid.steps();
+    for name in ["steady", "switch"] {
+        let case = named(name);
+        let native = freeze(&case, &grid, Solver::Ppsc, 1, &steps);
+        let tci = freeze(&case, &grid, Solver::Tci, 1, &steps);
+        let gap = gaps_between(&tci, &native, &steps);
+        println!(
+            "{name}: Solver::Tci at the first order against the native NCA: the propagators {:.3e}, the self-energies {:.3e}, the rows of the Green's functions {:.3e}, the observables {:.3e}; {} and {} iterations",
+            gap[0], gap[1], gap[2], gap[3], tci.iterations, native.iterations
+        );
+        for (what, gap) in THROUGH_NQIST.iter().zip(gap.iter()) {
+            assert!(
+                *gap < 1e-12,
+                "{name}: {what} of Solver::Tci against the native NCA: {:.3e}",
+                gap
+            );
+        }
+    }
+}
+
+/// Gate B of the TCI family: `Solver::Tci` at the second order, driven by
+/// the steps of nQIST like gate A, is the native OCA up to the
+/// discretizations: the Matsubara self-energy by the integrals of Form S
+/// and the real-time rows by the rule of the grid against the native
+/// kernels, with the start-up bands where the two rules differ. Measured
+/// (release): the steady case 2.5e-7, 1.4e-6, 3.7e-6 and 2.0e-7, the
+/// switch one 6.4e-6, 2.1e-5, 8.2e-5 and 2.3e-5 (the self-energy is
+/// compared on every row); seven Matsubara steps as the native loop. The
+/// bath lines at equal times are the ones of the native kernels (`equal_time`
+/// for the chains of the first order, `Nested::in_order` for the others);
+/// with the components at the point the self-energy stood 1.5e-4 and
+/// 3.0e-4 away.
+#[test]
+#[ignore = "release: Solver::Tci at the second order through the equilibrium loop, the start window and the real-time steps against the native OCA, 40 s; registered in scripts/heavy_gates.list"]
+fn the_tci_family_at_the_second_order_is_the_native_oca_through_the_steps_of_nqist() {
+    let grid = Grid::small();
+    let steps = grid.steps();
+    for name in ["steady", "switch"] {
+        let case = named(name);
+        let native = freeze(&case, &grid, Solver::Ppsc, 2, &steps);
+        let tci = freeze(&case, &grid, Solver::Tci, 2, &steps);
+        let gap = gaps_between(&tci, &native, &steps);
+        println!(
+            "{name}: Solver::Tci at the second order against the native OCA: the propagators {:.3e}, the self-energies {:.3e}, the rows of the Green's functions {:.3e}, the observables {:.3e}; {} and {} iterations",
+            gap[0], gap[1], gap[2], gap[3], tci.iterations, native.iterations
+        );
+        for ((what, gap), limit) in THROUGH_NQIST
+            .iter()
+            .zip(gap.iter())
+            .zip(WITHIN_DISCRETIZATION.iter())
+        {
+            assert!(
+                *gap < *limit,
+                "{name}: {what} of Solver::Tci against the native OCA: {:.3e}",
+                gap
+            );
+        }
+    }
+}
+
+/// The grid of the DMFT quench of gate C: the small grid of the TCI dimer
+/// bench, `(nt, ntau, h, kt)`.
+const DMFT_GRID: (usize, usize, f64, usize) = (16, 64, 0.05, 5);
+
+/// The state of one DMFT quench of the single-band Hubbard model on the
+/// Bethe lattice at the end of its real-time stage: the interaction quench
+/// `U = 3.0 -> 3.5` of the benchmark case `quench_u35` at half filling and
+/// `beta = 5`, through the drivers of nQIST.
+struct Dmft {
+    /// The Matsubara steps of the equilibrium loop and whether it settled.
+    steps: usize,
+    settled: bool,
+    /// The local Green's function, the hybridization and its backward
+    /// channel.
+    gloc: kadanoffbaym::types::ContourGreen,
+    delta: kadanoffbaym::types::ContourGreen,
+    delta_cc: kadanoffbaym::types::ContourGreen,
+    /// The propagators per sector.
+    pp_g: Vec<kadanoffbaym::types::PseudoGreen>,
+    /// The observables `[n_up, n_dn, docc, e_int]` of every real-time step.
+    observables: Vec<[f64; 4]>,
+}
+
+/// The DMFT quench with the solver family `solver` at the order `order`:
+/// the equilibrium loop, the start window and the real-time steps of nQIST
+/// (the linear mixing 0.5 and the criterion 1e-8 of the benchmark case,
+/// two iterations per real-time step).
+fn dmft_quench(solver: Solver, order: usize) -> Dmft {
+    let (nt, ntau, h, kt) = DMFT_GRID;
+    let hs = nqist::hilbert::build(1, nqist::hilbert::SectorClass::SpinResolved);
+    // The interaction before and after the quench: `u[0]` is the value of
+    // the equilibrium.
+    let mut u = vec![3.5; nt + 2];
+    u[0] = 3.0;
+    let eps = vec![0.0; nt + 2];
+    let mut run = nqist::solver::ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        5.0,
+        h,
+        kt,
+        solver,
+        order,
+        hs,
+        nqist::hamilton::LocalHamiltonian::SingleBand {
+            mu: 0.0,
+            u,
+            eps_up: eps.clone(),
+            eps_do: eps,
+        },
+    );
+    let (log, mut gloc, mut delta, mut delta_cc) =
+        nqist::dmft::run_equilibrium(&mut run, 0.5, 1e-8, 100);
+    let (steps, settled) = (log.iter_lines.len(), log.converged);
+    let _start =
+        nqist::dmft::run_start_window(&mut run, &mut gloc, &mut delta, &mut delta_cc, 1e-8, 100);
+    let mut observables = Vec::new();
+    let _lines = nqist::dmft::run_realtime(
+        &mut run,
+        &mut gloc,
+        &mut delta,
+        &mut delta_cc,
+        2,
+        (kt + 1) as i64,
+        nt as i64,
+        |tstp, run, _, _| {
+            let obs = nqist::observable::update_exp_vals(run, tstp);
+            observables.push([obs.n_up, obs.n_dn, obs.docc, obs.e_int]);
+        },
+    );
+    Dmft {
+        steps,
+        settled,
+        gloc,
+        delta,
+        delta_cc,
+        pp_g: run.pp_g.clone(),
+        observables,
+    }
+}
+
+/// The largest distance of two contour Green's functions on every
+/// Matsubara point and on every row of the real times.
+fn distance_of_greens(
+    a: &kadanoffbaym::types::ContourGreen,
+    b: &kadanoffbaym::types::ContourGreen,
+) -> f64 {
+    let (nt, ntau) = (DMFT_GRID.0 as i64, DMFT_GRID.1 as i64);
+    let mut worst = 0.0f64;
+    for m in 0..=ntau {
+        worst = worst.max(distance_of(
+            a.mat.block(m as usize),
+            b.mat.block(m as usize),
+        ));
+    }
+    for n in 0..=nt {
+        for j in 0..=n {
+            worst = worst
+                .max(distance_of(
+                    a.ret.raw_block_at(n, j),
+                    b.ret.raw_block_at(n, j),
+                ))
+                .max(distance_of(
+                    a.less.raw_block_at(j, n),
+                    b.less.raw_block_at(j, n),
+                ));
+        }
+        for m in 0..=ntau {
+            worst = worst.max(distance_of(
+                a.lmix.raw_block_at(n, m),
+                b.lmix.raw_block_at(n, m),
+            ));
+        }
+    }
+    worst
+}
+
+/// The largest distance of the propagators of two solvers on every
+/// Matsubara point and on every row of the real times.
+fn distance_of_propagators(
+    a: &[kadanoffbaym::types::PseudoGreen],
+    b: &[kadanoffbaym::types::PseudoGreen],
+) -> f64 {
+    let (nt, ntau) = (DMFT_GRID.0 as i64, DMFT_GRID.1 as i64);
+    let mut worst = 0.0f64;
+    for (x, y) in a.iter().zip(b) {
+        for m in 0..=ntau {
+            worst = worst.max(distance_of(
+                x.mat.block(m as usize),
+                y.mat.block(m as usize),
+            ));
+        }
+        for n in 0..=nt {
+            for j in 0..=n {
+                worst = worst
+                    .max(distance_of(
+                        x.ret.raw_block_at(n, j),
+                        y.ret.raw_block_at(n, j),
+                    ))
+                    .max(distance_of(
+                        x.less.raw_block_at(j, n),
+                        y.less.raw_block_at(j, n),
+                    ));
+            }
+            for m in 0..=ntau {
+                worst = worst.max(distance_of(
+                    x.lmix.raw_block_at(n, m),
+                    y.lmix.raw_block_at(n, m),
+                ));
+            }
+        }
+    }
+    worst
+}
+
+/// What gate C compares, in the order of [`dmft_gap`].
+const THROUGH_DMFT: [&str; 5] = [
+    "Gloc",
+    "Delta",
+    "Delta_cc",
+    "the propagators",
+    "the observables",
+];
+
+/// The largest deviations between two DMFT quenches of one case, in the
+/// order of [`THROUGH_DMFT`].
+fn dmft_gap(a: &Dmft, b: &Dmft) -> [f64; 5] {
+    let observables = a
+        .observables
+        .iter()
+        .zip(&b.observables)
+        .map(|(x, y)| {
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f64, f64::max)
+        })
+        .fold(0.0f64, f64::max);
+    [
+        distance_of_greens(&a.gloc, &b.gloc),
+        distance_of_greens(&a.delta, &b.delta),
+        distance_of_greens(&a.delta_cc, &b.delta_cc),
+        distance_of_propagators(&a.pp_g, &b.pp_g),
+        observables,
+    ]
+}
+
+/// Gate C of the TCI family at the first order: `Solver::Tci` inside the
+/// DMFT loop of nQIST (`run_equilibrium`, `run_start_window`,
+/// `run_realtime`; the code of the loop untouched) is the native NCA run
+/// of the same loop: the same Matsubara steps, then the local Green's
+/// function, the hybridization and the observables equal to the machine
+/// precision.
+#[test]
+fn the_tci_family_in_the_dmft_loop_of_nqist_at_the_first_order_is_the_native_nca_run() {
+    let native = dmft_quench(Solver::Ppsc, 1);
+    let tci = dmft_quench(Solver::Tci, 1);
+    let gap = dmft_gap(&tci, &native);
+    println!(
+        "Solver::Tci at the first order in the DMFT loop against the native NCA run: {} and {} Matsubara steps, settled {} and {}; {}",
+        tci.steps,
+        native.steps,
+        tci.settled,
+        native.settled,
+        THROUGH_DMFT
+            .iter()
+            .zip(gap.iter())
+            .map(|(what, gap)| format!("{what} {gap:.3e}"))
+            .collect::<Vec<String>>()
+            .join(", ")
+    );
+    assert!(native.settled, "the native run did not settle");
+    assert_eq!((tci.steps, tci.settled), (native.steps, native.settled));
+    for (what, gap) in THROUGH_DMFT.iter().zip(gap.iter()) {
+        assert!(
+            *gap < 1e-12,
+            "{what} of Solver::Tci against the native NCA run: {:.3e}",
+            gap
+        );
+    }
+}
+
+/// The limits of gate C at the second order per quantity of
+/// [`THROUGH_DMFT`], above the measured deviations by a factor of four at
+/// least: measured on the release build `3.4e-5` for the local Green's
+/// function and the two baths, the deviation the Matsubara stage leaves,
+/// `5.9e-6` for the propagators and `4.9e-6` for the observables (`1.3e-4`
+/// and `1.4e-4` before the rings took the rows of the reference kernel).
+const WITHIN_DMFT: [f64; 5] = [1.5e-4, 1.5e-4, 1.5e-4, 3e-5, 2.5e-5];
+
+/// Gate C of the TCI family at the second order: `Solver::Tci` inside the
+/// DMFT loop of nQIST is the native OCA run of the same loop up to the
+/// discretizations of the kernels; the NCA run is not its reference.
+/// Measured (release): Gloc, Delta and Delta_cc 4.5e-5, 4.5e-5 and 4.7e-5,
+/// the propagators 1.3e-4, the observables 1.4e-4; the NCA run 1.5e-1 away
+/// in Gloc.
+#[test]
+#[ignore = "release: Solver::Tci at the second order through the DMFT loop of nQIST against the native OCA, 65 s; registered in scripts/heavy_gates.list"]
+fn the_tci_family_in_the_dmft_loop_of_nqist_at_the_second_order_is_the_native_oca_run() {
+    let native = dmft_quench(Solver::Ppsc, 2);
+    let tci = dmft_quench(Solver::Tci, 2);
+    let gap = dmft_gap(&tci, &native);
+    let wrong = dmft_gap(&tci, &dmft_quench(Solver::Ppsc, 1));
+    println!(
+        "Solver::Tci at the second order in the DMFT loop against the native OCA run: {} and {} Matsubara steps, settled {} and {}; {}; against the native NCA run: {}",
+        tci.steps,
+        native.steps,
+        tci.settled,
+        native.settled,
+        THROUGH_DMFT
+            .iter()
+            .zip(gap.iter())
+            .map(|(what, gap)| format!("{what} {gap:.3e}"))
+            .collect::<Vec<String>>()
+            .join(", "),
+        THROUGH_DMFT
+            .iter()
+            .zip(wrong.iter())
+            .map(|(what, gap)| format!("{what} {gap:.3e}"))
+            .collect::<Vec<String>>()
+            .join(", ")
+    );
+    assert!(native.settled, "the native run did not settle");
+    assert_eq!((tci.steps, tci.settled), (native.steps, native.settled));
+    for ((what, gap), limit) in THROUGH_DMFT.iter().zip(gap.iter()).zip(WITHIN_DMFT.iter()) {
+        assert!(
+            *gap < *limit,
+            "{what} of Solver::Tci against the native OCA run: {:.3e}",
+            gap
+        );
+    }
+    assert!(
+        wrong[0] > 1e-2,
+        "Gloc of Solver::Tci at the second order against the NCA run: {:.3e}",
+        wrong[0]
+    );
+}
+
+/// The self-energy of the third order by the rule of the grid against the
+/// XCA engine on a frozen real-time state of the third order: the
+/// third-order term of the chains (`order 3` minus `order 2` of the same
+/// rule) against the third-order term the engine stores (its rows minus
+/// `order 2` of the chains on the same propagators), component by
+/// component and class of entries: off the start-up bands, next to the
+/// diagonal or at the far end of the imaginary axis, an end in the first
+/// steps, at equal times. Measured (release): the greater component
+/// 3.9e-8, 3.8e-7, 3.6e-8 and 4e-12 apart of terms 1.6e-5, 2.8e-7,
+/// 5.4e-5 and 0; the lesser one 6.3e-8, 6.2e-8, 2.6e-7 and 6.1e-8 of
+/// 9.1e-4, 9.0e-4, 9.3e-4 and 9.0e-4; the left mixing 8.1e-8, 1.5e-7 and
+/// 1.5e-7 of 2.2e-4, 5.5e-5 and 2.0e-4. The greater component next to
+/// the diagonal carries no information on the third order: at the
+/// distance of one step the chains give at most 4e-9 while the
+/// subtraction leaves up to 3.8e-7 on the side of the engine, as large as
+/// the difference of the two rules inside the band at the second order.
+/// A factor of the third order off by `i`, `-1` or `-i` would stand at
+/// least 1.4 times the term apart. The fourth order is still refused.
+#[test]
+#[ignore = "release: the third order by the rule of the grid on a frozen XCA state, 40 s; registered in scripts/heavy_gates.list"]
+fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &[]);
+    let (lines, state) = primitive(&frozen);
+    // Everything by the rule of the grid.
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let (second, third, fourth) = (
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroUsize::new(3).unwrap(),
+        std::num::NonZeroUsize::new(4).unwrap(),
+    );
+    // The fourth order is still refused on the real times.
+    for refused in [
+        sigma.greater(0, fourth, 16, 10).is_err(),
+        sigma.lesser(0, fourth, 16, 10).is_err(),
+        sigma.left(0, fourth, 10, 32).is_err(),
+    ] {
+        assert!(refused, "the fourth order is built on the real times");
+    }
+    // The classes of entries.
+    const OFF: usize = 0;
+    const NEAR: usize = 1;
+    const EARLY: usize = 2;
+    const EQUAL: usize = 3;
+    const CLASSES: [&str; 4] = [
+        "off the band",
+        "next to the diagonal or at the far end of the axis",
+        "an end in the first steps",
+        "at equal times",
+    ];
+    const COMPONENTS: [&str; 3] = ["the greater", "the lesser", "the left mixing"];
+    // Per component and class: the limit of the distance of the two
+    // third-order terms and the smallest term a class must show (0:
+    // none); the left-mixing component has no entry at equal times.
+    const WITHIN: [[[f64; 2]; 4]; 3] = [
+        [[2e-7, 1e-5], [2e-6, 0.0], [2e-7, 1e-5], [1e-9, 0.0]],
+        [[3e-7, 5e-4], [3e-7, 5e-4], [1e-6, 5e-4], [3e-7, 5e-4]],
+        [[4e-7, 1e-4], [7e-7, 1e-5], [7e-7, 1e-4], [0.0, 0.0]],
+    ];
+    let (kt, ntau) = (grid.kt, grid.ntau);
+    let on_the_real = |n: usize, j: usize| {
+        if n == j {
+            EQUAL
+        } else if j < kt {
+            EARLY
+        } else if n - j < kt {
+            NEAR
+        } else {
+            OFF
+        }
+    };
+    let on_the_axis = |n: usize, m: usize| {
+        if n < kt {
+            EARLY
+        } else if ntau - m < kt {
+            NEAR
+        } else {
+            OFF
+        }
+    };
+    // Per component and class: the largest third-order term and the
+    // largest distance of the two.
+    let mut seen = [[[0.0f64; 2]; 4]; 3];
+    let mut see = |component: usize, class: usize, mine: Complex, theirs: Complex| {
+        seen[component][class][0] = seen[component][class][0].max(size(mine));
+        seen[component][class][1] = seen[component][class][1].max(size(mine - theirs));
+    };
+    for s in 0..frozen.hs.ns() {
+        let stored: &dyn Stored = &frozen.pp_sigma[s];
+        for (n, j) in [
+            (16usize, 5usize),
+            (16, 10),
+            (10, 5),
+            (16, 15),
+            (16, 12),
+            (16, 1),
+            (16, 16),
+        ] {
+            let (above, chains_second, chains_third) = (
+                stored.greater(Element::SCALAR, n, j),
+                sigma.greater(s, second, n, j).unwrap().get(0, 0),
+                sigma.greater(s, third, n, j).unwrap().get(0, 0),
+            );
+            let (mine, theirs) = (chains_third - chains_second, above - chains_second);
+            let class = on_the_real(n, j);
+            println!(
+                "the greater component, the sector {s}, ({n}, {j}), the class {class}: the chains {mine}, the engine {theirs}"
+            );
+            see(0, class, mine, theirs);
+        }
+        for (n, j) in [(16usize, 10usize), (16, 15), (16, 1), (16, 16)] {
+            let (below, chains_second, chains_third) = (
+                stored.lesser(Element::SCALAR, j, n),
+                sigma.lesser(s, second, n, j).unwrap().get(0, 0),
+                sigma.lesser(s, third, n, j).unwrap().get(0, 0),
+            );
+            let (mine, theirs) = (chains_third - chains_second, below - chains_second);
+            let class = on_the_real(n, j);
+            println!(
+                "the lesser component, the sector {s}, ({n}, {j}), the class {class}: the chains {mine}, the engine {theirs}"
+            );
+            see(1, class, mine, theirs);
+        }
+        for (n, m) in [
+            (10usize, 32usize),
+            (10, 56),
+            (16, 60),
+            (3, 32),
+            (3, 60),
+            (0, 32),
+        ] {
+            let (mixed, chains_second, chains_third) = (
+                stored.left(Element::SCALAR, n, m),
+                sigma.left(s, second, n, m).unwrap().get(0, 0),
+                sigma.left(s, third, n, m).unwrap().get(0, 0),
+            );
+            let (mine, theirs) = (chains_third - chains_second, mixed - chains_second);
+            let class = on_the_axis(n, m);
+            println!(
+                "the left-mixing component, the sector {s}, ({n}, {m}), the class {class}: the chains {mine}, the engine {theirs}"
+            );
+            see(2, class, mine, theirs);
+        }
+    }
+    for (component, what) in COMPONENTS.into_iter().enumerate() {
+        for (class, where_) in CLASSES.into_iter().enumerate() {
+            // `seen` keeps the largest term first, the distance after.
+            let [largest, apart] = seen[component][class];
+            println!("{what} component, {where_}: {apart:.3e} apart of {largest:.3e}");
+            if (component, class) == (2, EQUAL) {
+                continue;
+            }
+            let [limit, least] = WITHIN[component][class];
+            assert!(
+                largest >= least,
+                "{what} component, {where_}: the third-order term {largest:.3e} is below {least:.1e}"
+            );
+            assert!(
+                apart < limit,
+                "{what} component, {where_}: {apart:.3e} apart, the limit {limit:.1e}"
+            );
+        }
+    }
+}
+
+/// The rows of the Green's function by the rings of the TCI against the
+/// native kernel, on the inputs the loop hands them, from the start
+/// window on. In the start window: the rows of the steps `0..=kt` after
+/// the first iteration, by the body of `run_start_window`, the bath
+/// advanced by the rows of the native kernel, and on the inputs its last
+/// iteration leaves. In the real-time steps: after the first iteration of
+/// every step, with the row of the bath still zero and the propagators
+/// just solved on a zero row of the self-energy, and after the last one,
+/// with the row written. The entries lie off the band, near the diagonal,
+/// with an end in the first steps of the grid, or at equal times; the
+/// left-mixing row stands apart. Measured on the release build: the rows
+/// of the start window within 2.2e-16 of the native kernel after the
+/// first iteration and within 1.1e-9 on the inputs its last iteration
+/// leaves; over the steps 6 to 12 of `DMFT_GRID` the retarded and the
+/// lesser entries within 3.8e-9 in every class, at equal times to 1e-16;
+/// the left-mixing row within 1.9e-9, the round-off of the summations,
+/// once the rings integrate the short stretches of the imaginary axis as
+/// the reference kernel does (by the rows of the grid alone, 2.7e-5).
+#[test]
+#[ignore = "release: the rows of the Green's function of the rings at the second order against the native kernel on the inputs of the DMFT loop of nQIST, from the start window on, 3 s; registered in scripts/heavy_gates.list"]
+fn the_rings_of_the_green_function_stand_with_the_native_kernel_on_the_bath_of_the_loop() {
+    let (nt, ntau, h, kt) = DMFT_GRID;
+    let (first, band) = ((kt + 1) as i64, kt as i64);
+    let build = |solver: Solver, order: usize| -> nqist::solver::ImpuritySolver {
+        let hs = nqist::hilbert::build(1, nqist::hilbert::SectorClass::SpinResolved);
+        let mut u = vec![3.5; nt + 2];
+        u[0] = 3.0;
+        let eps = vec![0.0; nt + 2];
+        nqist::solver::ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            5.0,
+            h,
+            kt,
+            solver,
+            order,
+            hs,
+            nqist::hamilton::LocalHamiltonian::SingleBand {
+                mu: 0.0,
+                u,
+                eps_up: eps.clone(),
+                eps_do: eps,
+            },
+        )
+    };
+
+    fn show(z: Complex) -> String {
+        format!("({:+.6e}, {:+.6e})", z.re, z.im)
+    }
+
+    // One iteration of a real-time step of `run_realtime`.
+    fn iterate(
+        run: &mut nqist::solver::ImpuritySolver,
+        gloc: &mut kadanoffbaym::types::ContourGreen,
+        delta: &mut kadanoffbaym::types::ContourGreen,
+        delta_cc: &mut kadanoffbaym::types::ContourGreen,
+        tstp: i64,
+    ) {
+        let pp_ints = nqist::dmft::get_pp_ints(delta, delta_cc, run);
+        run.pp_step(tstp, &pp_ints);
+        let verts = nqist::dmft::get_gf_verts(run);
+        let gf = run.get_spgf(&verts, tstp, &pp_ints);
+        nqist::dmft::set_gloc_row(gloc, &gf[0]);
+        let ts = kadanoffbaym::storage::timestep_at(gloc, tstp);
+        kadanoffbaym::storage::set_timestep_at(delta, &ts);
+        nqist::dmft::set_bwd_from_fwd_tstp(tstp, delta_cc, delta);
+    }
+
+    // The rows at `n` by the native kernel and by the rings of the TCI,
+    // on the same propagators and the same bath.
+    fn rows(
+        n: i64,
+        run: &nqist::solver::ImpuritySolver,
+        delta: &kadanoffbaym::types::ContourGreen,
+        delta_cc: &kadanoffbaym::types::ContourGreen,
+        build: &dyn Fn(Solver, usize) -> nqist::solver::ImpuritySolver,
+    ) -> [kadanoffbaym::types::GreenTimeStep; 2] {
+        let mut out = Vec::new();
+        for family in [Solver::Ppsc, Solver::Tci] {
+            let mut solver = build(family, 2);
+            solver.pp_g = run.pp_g.clone();
+            let verts = nqist::dmft::get_gf_verts(&solver);
+            let pp_ints = nqist::dmft::get_pp_ints(delta, delta_cc, &solver);
+            out.push(solver.get_spgf(&verts, n, &pp_ints).remove(0));
+        }
+        [out.remove(0), out.remove(0)]
+    }
+
+    // The largest distance of two rows per class of entries, the retarded
+    // and the lesser one pooled, and where it lies: off the band, near
+    // the diagonal, with an end in the first steps, at equal times, and
+    // of the left-mixing row.
+    fn gaps(
+        a: &kadanoffbaym::types::GreenTimeStep,
+        b: &kadanoffbaym::types::GreenTimeStep,
+        band: i64,
+    ) -> ([f64; 5], [String; 5]) {
+        let n = a.tstp as i64;
+        let mut worst = [0.0f64; 5];
+        let mut place = std::array::from_fn(|_| String::new());
+        let mut see = |class: usize, kind: &str, at: i64, p: Complex, q: Complex| {
+            if size(p - q) > worst[class] {
+                worst[class] = size(p - q);
+                place[class] = format!("{kind} at {at}: {} against {}", show(p), show(q));
+            }
+        };
+        for j in 0..=n {
+            let class = if j == n {
+                3
+            } else if j < band {
+                2
+            } else if n - j < band {
+                1
+            } else {
+                0
+            };
+            let i = a.ret.idx(n, j);
+            see(class, "ret", j, a.ret.block(i)[0], b.ret.block(i)[0]);
+            let i = a.less.idx(j, n);
+            see(class, "less", j, a.less.block(i)[0], b.less.block(i)[0]);
+        }
+        for m in 0..=a.ntau as i64 {
+            see(
+                4,
+                "lmix",
+                m,
+                a.lmix.raw_block_at(0, m)[0],
+                b.lmix.raw_block_at(0, m)[0],
+            );
+        }
+        (worst, place)
+    }
+
+    let mut run = build(Solver::Ppsc, 2);
+    let out = nqist::dmft::run_equilibrium(&mut run, 0.5, 1e-8, 100);
+    let (mut gloc, mut delta, mut delta_cc) = (out.1, out.2, out.3);
+    let mut held = build(Solver::Ppsc, 2);
+    let (last, rounds) = (2 * kt as i64 + 2, 4);
+    let (mut worst, mut place): ([f64; 5], [String; 5]) = (
+        std::array::from_fn(|_| 0.0),
+        std::array::from_fn(|_| String::new()),
+    );
+    let mut note = |what: &str,
+                    a: &kadanoffbaym::types::GreenTimeStep,
+                    b: &kadanoffbaym::types::GreenTimeStep| {
+        let (seen, where_) = gaps(a, b, band);
+        println!(
+            "{what}: off the band {:.3e}; near the diagonal {:.3e}; an end in the first steps {:.3e}; at equal times {:.3e}; the left-mixing row {:.3e}",
+            seen[0], seen[1], seen[2], seen[3], seen[4]
+        );
+        for k in 0..5 {
+            if seen[k] > worst[k] {
+                worst[k] = seen[k];
+                place[k] = format!("{what}: {}", where_[k]);
+            }
+        }
+    };
+    // The first iteration of the start window, by the body of
+    // `run_start_window`: the rows of the self-energy up to `kt` on the bath
+    // of the equilibrium, then the rows of every step up to `kt` on the
+    // same propagators, the bath advanced by the rows of the native kernel.
+    run.set_t0();
+    {
+        let pp_ints = nqist::dmft::get_pp_ints(&delta, &delta_cc, &run);
+        run.pp_step(band, &pp_ints);
+    }
+    held.pp_g = run.pp_g.clone();
+    let verts = nqist::dmft::get_gf_verts(&run);
+    for n in 0..=band {
+        let pair = rows(n, &held, &delta, &delta_cc, &build);
+        note(
+            &format!("the start window, the step {n}, the first iteration"),
+            &pair[0],
+            &pair[1],
+        );
+        let gf = {
+            let pp_ints = nqist::dmft::get_pp_ints(&delta, &delta_cc, &run);
+            run.get_spgf(&verts, n, &pp_ints).remove(0)
+        };
+        nqist::dmft::set_gloc_row(&mut gloc, &gf);
+        let ts = kadanoffbaym::storage::timestep_at(&gloc, n);
+        kadanoffbaym::storage::set_timestep_at(&mut delta, &ts);
+        nqist::dmft::set_bwd_from_fwd_tstp(n, &mut delta_cc, &delta);
+    }
+    let _ =
+        nqist::dmft::run_start_window(&mut run, &mut gloc, &mut delta, &mut delta_cc, 1e-8, 100);
+    // The rows of the steps up to `kt` on the inputs the start window
+    // leaves: the propagators and the bath after its last iteration.
+    held.pp_g = run.pp_g.clone();
+    for n in 0..=band {
+        let pair = rows(n, &held, &delta, &delta_cc, &build);
+        note(
+            &format!("the start window, the step {n}, after the last iteration"),
+            &pair[0],
+            &pair[1],
+        );
+    }
+    run.extrapolate_timestep(first - 1);
+    for step in first..=last {
+        let before = (delta.clone(), delta_cc.clone());
+        iterate(&mut run, &mut gloc, &mut delta, &mut delta_cc, step);
+        held.pp_g = run.pp_g.clone();
+        let once = rows(step, &held, &before.0, &before.1, &build);
+        note(
+            &format!("step {step}, the inputs of the first iteration"),
+            &once[0],
+            &once[1],
+        );
+        for _ in 1..rounds {
+            iterate(&mut run, &mut gloc, &mut delta, &mut delta_cc, step);
+        }
+        held.pp_g = run.pp_g.clone();
+        let done = rows(step, &held, &delta, &delta_cc, &build);
+        note(
+            &format!("step {step}, the inputs of the last iteration"),
+            &done[0],
+            &done[1],
+        );
+        run.extrapolate_timestep(step);
+    }
+    let names = [
+        "off the band",
+        "near the diagonal",
+        "an end in the first steps",
+        "at equal times",
+        "the left-mixing row",
+    ];
+    for k in 0..5 {
+        println!("the worst {}: {:.3e} at {}", names[k], worst[k], place[k]);
+    }
+    // The limits: more than twenty-five times the room for the retarded
+    // and the lesser entries, five times for the left-mixing row.
+    let limits = [1e-7, 1e-7, 1e-7, 1e-7, 1e-8];
+    for k in 0..5 {
+        assert!(
+            worst[k] < limits[k],
+            "{}: {:.3e} apart, the limit {:.0e} at {}",
+            names[k],
+            worst[k],
+            limits[k],
+            place[k]
+        );
+    }
+}
+
+/// The self-energy of the third order on the unit cube against the XCA
+/// engine on a frozen real-time state of the third order, for the entries
+/// whose stretch is longer than the layer of the rule of the grid: the
+/// greater component between the steps 10 and 16 and the left-mixing
+/// component between the step 10 and the middle of the imaginary axis,
+/// in every sector. The third-order term of the chains (`order 3` minus
+/// `order 2` of the same integrals) stands against the rows the engine
+/// stores; the third-order term by the rule of the grid is printed next
+/// to them, and the distance of the second order alone, by the cube
+/// against the engine of the second order on a frozen state of the
+/// second order, as the floor the third order stands on. Measured
+/// (release, 32 nodes at the tolerance 1e-4): the greater component
+/// 4.1e-8 apart at most of terms 2.4e-8 to 1.4e-6, the left-mixing one
+/// 3.2e-8 of terms 4.5e-5 to 2.2e-4; the second order alone 4.1e-8 and
+/// 2.9e-8 apart on the same entries: the distance is that of the second
+/// order already, between the chains on the stored propagators and the
+/// engine, not of the third. The two rules lie within 1.1e-8 of each
+/// other in every entry. The same third-order terms at 64 nodes and the
+/// tolerance 1e-6 lie within 5.2e-9 of these; there the distance is up
+/// to 3e-9 in the sectors 1 and 2 but still 2e-8 to 4e-8 in the sectors
+/// 0 and 3, and between the steps 16 and the middle of the axis the
+/// left-mixing component stands 1.2e-7 apart. A factor of the third
+/// order off by `i`, `-1` or `-i` would stand at least 1.4 times the
+/// term apart (measured once: 2.0e-6 of a term of 1.4e-6). The fourth
+/// order is refused on the unit cube too. The third order on the unit
+/// cube costs from five to twenty-five seconds per entry in a release
+/// build: keep this gate small.
+#[test]
+#[ignore = "release: the third order on the unit cube on a frozen XCA state, 130 s; registered in scripts/heavy_gates.list"]
+fn the_third_order_self_energy_on_the_unit_cube_is_the_xca_one() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &[]);
+    let (lines, state) = primitive(&frozen);
+    // The layer of four steps sends both entries below to the unit cube;
+    // the integrals on 32 nodes at the tolerance 1e-4, the looser options
+    // the Matsubara test uses at the third order.
+    let mut far = sigma_of(&lines, &state, &grid, 4);
+    let loose = || nqist::tci::forms::FormOptions {
+        sites: 32,
+        tolerance: 1e-4,
+        search: nqist::tci::PivotSearch::BlockRook,
+        checks: 200,
+        seed: 0x5EED_0003,
+    };
+    far.options = loose();
+    let near = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let (second, third, fourth) = (
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroUsize::new(3).unwrap(),
+        std::num::NonZeroUsize::new(4).unwrap(),
+    );
+    // The fourth order is refused on the unit cube too.
+    for refused in [
+        far.greater(0, fourth, 16, 10).is_err(),
+        far.left(0, fourth, 10, 32).is_err(),
+    ] {
+        assert!(refused, "the fourth order is built on the unit cube");
+    }
+    // The second order alone, by the cube, against the engine of the
+    // second order on a frozen state of the second order: the floor the
+    // third order stands on.
+    let second_order = freeze(&case, &grid, Solver::Xca, 2, &[]);
+    let (lines_of_two, state_of_two) = primitive(&second_order);
+    let mut below = sigma_of(&lines_of_two, &state_of_two, &grid, 4);
+    below.options = loose();
+    let mut floor = [0.0f64; 2];
+    for s in 0..state_of_two.hs.ns() {
+        let stored: &dyn Stored = &second_order.pp_sigma[s];
+        floor[0] = floor[0].max(size(
+            below.greater(s, second, 16, 10).unwrap().get(0, 0)
+                - stored.greater(Element::SCALAR, 16, 10),
+        ));
+        floor[1] = floor[1].max(size(
+            below.left(s, second, 10, 32).unwrap().get(0, 0) - stored.left(Element::SCALAR, 10, 32),
+        ));
+    }
+    println!(
+        "the second order by the cube against the engine of the second order: the greater {:.3e} apart, the left mixing {:.3e} apart",
+        floor[0], floor[1]
+    );
+    const COMPONENTS: [&str; 2] = ["the greater", "the left mixing"];
+    // Per component: the limit of the distance of the chains to the
+    // engine and the smallest third-order term the largest sector must
+    // show.
+    const WITHIN: [[f64; 2]; 2] = [[1.5e-7, 1e-6], [1.2e-7, 1e-4]];
+    // Per component: the largest third-order term and the largest
+    // distance of the chains to the engine.
+    let (mut largest, mut apart) = ([0.0f64; 2], [0.0f64; 2]);
+    let mut see = |component: usize, mine: Complex, chains_third: Complex, stored: Complex| {
+        largest[component] = largest[component].max(size(mine));
+        apart[component] = apart[component].max(size(chains_third - stored));
+    };
+    for s in 0..frozen.hs.ns() {
+        let stored: &dyn Stored = &frozen.pp_sigma[s];
+        let (n, j) = (16usize, 10usize);
+        let start = std::time::Instant::now();
+        let chains = (
+            far.greater(s, second, n, j).unwrap().get(0, 0),
+            far.greater(s, third, n, j).unwrap().get(0, 0),
+        );
+        let by_the_grid = near.greater(s, third, n, j).unwrap().get(0, 0)
+            - near.greater(s, second, n, j).unwrap().get(0, 0);
+        let above = stored.greater(Element::SCALAR, n, j);
+        let (mine, theirs) = (chains.1 - chains.0, above - chains.0);
+        println!(
+            "the greater component, the sector {s}, ({n}, {j}): by the cube {mine}, by the rule of the grid {by_the_grid}, the engine {theirs}, {:.3e} apart, in {:.1} s",
+            size(chains.1 - above),
+            start.elapsed().as_secs_f64()
+        );
+        see(0, mine, chains.1, above);
+        let start = std::time::Instant::now();
+        // From the step 10 into the middle of the imaginary axis.
+        let (r, m) = (10usize, grid.ntau / 2);
+        let chains = (
+            far.left(s, second, r, m).unwrap().get(0, 0),
+            far.left(s, third, r, m).unwrap().get(0, 0),
+        );
+        let by_the_grid = near.left(s, third, r, m).unwrap().get(0, 0)
+            - near.left(s, second, r, m).unwrap().get(0, 0);
+        let mixed = stored.left(Element::SCALAR, r, m);
+        let (mine, theirs) = (chains.1 - chains.0, mixed - chains.0);
+        println!(
+            "the left-mixing component, the sector {s}, ({r}, {m}): by the cube {mine}, by the rule of the grid {by_the_grid}, the engine {theirs}, {:.3e} apart, in {:.1} s",
+            size(chains.1 - mixed),
+            start.elapsed().as_secs_f64()
+        );
+        see(1, mine, chains.1, mixed);
+    }
+    for (component, what) in COMPONENTS.into_iter().enumerate() {
+        let [limit, least] = WITHIN[component];
+        println!(
+            "{what} component: {:.3e} apart of {:.3e}",
+            apart[component], largest[component]
+        );
+        assert!(
+            largest[component] >= least,
+            "{what} component: the third-order term {:.3e} is below {least:.1e}",
+            largest[component]
+        );
+        assert!(
+            apart[component] < limit,
+            "{what} component: {:.3e} apart, the limit {limit:.1e}",
+            apart[component]
+        );
     }
 }

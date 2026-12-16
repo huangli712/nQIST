@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="906" height="441" viewBox="0 0 906 441" font-family="'Noto Sans CJK SC', 'Noto Sans CJK JP', 'Droid Sans Fallback', sans-serif" font-size="15">
+<rect x="0" y="0" width="906" height="441" fill="#ffffff"/>
+<defs><clipPath id="tableClip"><rect x="28" y="28" width="850" height="385" rx="8"/></clipPath></defs>
+<g clip-path="url(#tableClip)">
+<rect x="28" y="28" width="850" height="385" fill="#ffffff"/>
+<rect x="28" y="28" width="850" height="46" fill="#FFD5B3"/>
+<text x="42.0" y="56.4" fill="#4a2c16" font-weight="700" font-size="15">类别</text>
+<text x="162.0" y="56.4" fill="#4a2c16" font-weight="700" font-size="15">功能内容</text>
+<text x="42.0" y="102.0" fill="#4a2c16" font-weight="700" xml:space="preserve">核心求解器</text>
+<text x="162.0" y="102.0" fill="#2b211a" font-weight="400" xml:space="preserve">PPSC：原生 NCA/OCA，支持多轨道、Matsubara 与实时核、玻色浴</text>
+<text x="162.0" y="125.0" fill="#2b211a" font-weight="400" xml:space="preserve">XCA：任意交叉近似，支持任意阶、多带、玻色线、双时关联函数与自洽非平衡 DMFT</text>
+<text x="162.0" y="148.0" fill="#2b211a" font-weight="400" xml:space="preserve">TCI：骨架图张量交叉插值求解器，支持 1/2 阶全部分量，暂无玻色浴</text>
+<text x="162.0" y="171.0" fill="#2b211a" font-weight="400" xml:space="preserve">IPT：弱耦合二阶微扰近似求解器</text>
+<rect x="28" y="188" width="850" height="45" fill="#FFF3E9"/>
+<text x="42.0" y="216.0" fill="#4a2c16" font-weight="700" xml:space="preserve">物理基础</text>
+<text x="162.0" y="216.0" fill="#2b211a" font-weight="400" xml:space="preserve">通用 Hilbert 空间、局域哈密顿量、精确对角化参考、拓扑与骨架枚举</text>
+<text x="42.0" y="261.0" fill="#4a2c16" font-weight="700" xml:space="preserve">数值基础</text>
+<text x="162.0" y="261.0" fill="#2b211a" font-weight="400" xml:space="preserve">数值求积、线性代数与谱方法、可观测量、TOML 配置与输出</text>
+<rect x="28" y="278" width="850" height="45" fill="#FFF3E9"/>
+<text x="42.0" y="306.0" fill="#4a2c16" font-weight="700" xml:space="preserve">DMFT 驱动</text>
+<text x="162.0" y="306.0" fill="#2b211a" font-weight="400" xml:space="preserve">单带 Bethe、AFM 跨 Bethe、光掺杂、Holstein 等自洽驱动</text>
+<text x="42.0" y="351.0" fill="#4a2c16" font-weight="700" xml:space="preserve">验证体系</text>
+<text x="162.0" y="351.0" fill="#2b211a" font-weight="400" xml:space="preserve">Pomerol/pyed ED 交叉校验、重型门禁清单</text>
+<rect x="28" y="368" width="850" height="45" fill="#FFF3E9"/>
+<text x="42.0" y="396.0" fill="#4a2c16" font-weight="700" xml:space="preserve">示例</text>
+<text x="162.0" y="396.0" fill="#2b211a" font-weight="400" xml:space="preserve">单带/双带/三带 Hubbard Bethe、AFM Bethe、Holstein Bethe、光掺杂、XCA 关联函数等 10 个示例</text>
+<rect x="28" y="187.625" width="850" height="0.75" fill="#E6B892"/>
+<rect x="28" y="232.625" width="850" height="0.75" fill="#E6B892"/>
+<rect x="28" y="277.625" width="850" height="0.75" fill="#E6B892"/>
+<rect x="28" y="322.625" width="850" height="0.75" fill="#E6B892"/>
+<rect x="28" y="367.625" width="850" height="0.75" fill="#E6B892"/>
+<rect x="147.625" y="74" width="0.75" height="339" fill="#E6B892"/>
+</g>
+<rect x="28" y="28" width="850" height="385" rx="8" fill="none" stroke="#D9A47A" stroke-width="0.75"/>
+</svg>

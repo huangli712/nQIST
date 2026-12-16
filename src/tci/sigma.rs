@@ -50,11 +50,9 @@ const POWER_OF_I: [Complex; 4] = [
     Complex::new(0.0, -1.0),
 ];
 
-/// Why the Matsubara component is not built at an order.
+/// Why a component is not built at an order.
 const BEYOND: &str =
     "the chains of the fourth order and beyond are not built: their factor is not measured";
-/// Why the components on the real times are not built at an order.
-const THIRD: &str = "the greater, the left-mixing and the lesser component are built up to the second order: the factor of the third order is not measured";
 
 /// The component that is built, with the factors that turn the chains of
 /// every order into what nQIST stores. The chains are read in the
@@ -107,12 +105,9 @@ impl Stored {
     fn factor(self, level: usize, backward: usize, forward: usize) -> Result<Complex, TciError> {
         match (self, level) {
             (Stored::Matsubara, 2..=3) => Ok(POWER_OF_I[3]),
-            (Stored::Greater | Stored::Left, 2) => Ok(POWER_OF_I[forward % 4]),
-            (Stored::Lesser, 2) => Ok(POWER_OF_I[(forward + 3 * backward) % 4]),
-            (Stored::Matsubara, _) => Err(TciError::BadOptions(BEYOND)),
-            (Stored::Greater | Stored::Left | Stored::Lesser, _) => {
-                Err(TciError::BadOptions(THIRD))
-            }
+            (Stored::Greater | Stored::Left, 2..=3) => Ok(POWER_OF_I[forward % 4]),
+            (Stored::Lesser, 2..=3) => Ok(POWER_OF_I[(forward + 3 * backward) % 4]),
+            _ => Err(TciError::BadOptions(BEYOND)),
         }
     }
 }
@@ -220,7 +215,10 @@ impl Sigma<'_, '_, '_> {
     /// two vertices at one point read with the order `tie`, and, for the
     /// other orders, the sum over what `cubes` gives of the integral on
     /// each cube, with `forward` of its vertices on the real stretch,
-    /// times its measure and its factor of the component `stored`.
+    /// times its measure and its factor of the component `stored`. The
+    /// factor of the third order on the real times was measured on the
+    /// unit cube against the XCA engine too, at the price of seconds to
+    /// minutes per entry in a release build.
     fn between(
         &self,
         out: usize,
@@ -295,7 +293,7 @@ impl Sigma<'_, '_, '_> {
                 continue;
             }
             let held: Vec<&Skeleton<'_>> = chains.iter().collect();
-            let mut nested = Nested::new(self.state, &held);
+            let mut nested = Nested::new(self.state, &held).in_order(tie);
             for (stretch, measure, backward, forward) in runs(inner) {
                 let value = self.grid(&mut nested, ends, &stretch, dim * dim);
                 accumulate(
@@ -440,7 +438,7 @@ impl Sigma<'_, '_, '_> {
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order, and the errors of
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
     /// the integrals.
     pub fn greater(
         &self,
@@ -501,7 +499,7 @@ impl Sigma<'_, '_, '_> {
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order.
+    /// [`TciError::BadOptions`] beyond the third order.
     pub fn lesser(
         &self,
         out: usize,
@@ -585,7 +583,7 @@ impl Sigma<'_, '_, '_> {
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order, and the errors of
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
     /// the integrals.
     pub fn left(
         &self,

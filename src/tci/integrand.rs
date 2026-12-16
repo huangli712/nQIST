@@ -392,8 +392,17 @@ impl Skeleton<'_> {
             "Skeleton::read: a site for every vertex of the chain"
         );
         let mut factor = self.prefactor;
+        // The bath line of the first order at equal times as the NCA
+        // kernel of nQIST takes it ([`equal_time`]).
+        let equal = self.lines.len() == 1 && reader.same(z[0], z[1]);
         for chord in &self.lines {
-            factor *= bath(reader, chord, z, tie, &|w| w);
+            let line = bath(reader, chord, z, tie, &|w| w);
+            let line = if equal {
+                equal_time(reader, chord, z, tie, line)
+            } else {
+                line
+            };
+            factor *= line;
         }
         // The chain from its start: `op_0`, then the propagator and the
         // operator of every further vertex.
@@ -533,6 +542,35 @@ fn order<R: Reader>(
     }
 }
 
+/// Whether the vertex `pa` of the chains of the rule of the grid comes
+/// after the vertex `pb` ([`Nested::in_order`]): on the contour when the
+/// two differ; at one point of the real axis, for the chain that runs
+/// against the contour ([`Coincident::Earlier`]), as next to the point,
+/// the vertices named on the backward branch after the ones named on the
+/// forward branch and then in the order of the positions, the start of
+/// the chain the latest of the forward branch; in the order of the
+/// positions for any other pair at one point.
+fn pair_later(latest_start: bool, reader: &OnGrid, z: &[Point], pa: usize, pb: usize) -> bool {
+    let (a, b) = (&z[pa], &z[pb]);
+    if !reader.same(*a, *b) {
+        return reader.later(*a, *b);
+    }
+    if !latest_start
+        || a.branch == super::contour::Branch::Imaginary
+        || b.branch == super::contour::Branch::Imaginary
+    {
+        return pa > pb;
+    }
+    let key = |p: usize| {
+        let position = if p == 0 { usize::MAX } else { p };
+        (
+            u8::from(z[p].branch == super::contour::Branch::Backward),
+            position,
+        )
+    };
+    key(pa) > key(pb)
+}
+
 /// The bath function of a line at the vertex where the electron comes
 /// back and at the one where it leaves; `rank` numbers the vertices as
 /// [`order`] takes them.
@@ -553,6 +591,35 @@ fn bath<R: Reader>(
         rank(chord.leaves),
     );
     reader.ordered(chord.line.bath, Element::SCALAR, comes, leaves, later)
+}
+
+/// The bath line of a chain of the first order whose two ends are at one
+/// point, as the NCA kernel of nQIST takes it at equal times: the lesser
+/// self-energy `-Delta^<(t, t)^dag` for the line that leaves at the start
+/// of the chain and `Delta^R(t, t) - Delta^<(t, t)^dag` for the one that
+/// comes back there, the retarded self-energy `Delta^<(t, t) -
+/// Delta^R(t, t)^dag` and `Delta^<(t, t)`. `line` is what the components
+/// give at the point, the same values for a state normalized exactly.
+fn equal_time<R: Reader>(
+    reader: &R,
+    chord: &Chord<'_>,
+    z: &[R::Site],
+    tie: Coincident,
+    line: Complex,
+) -> Complex {
+    let lesser = reader.ordered(
+        chord.line.bath,
+        Element::SCALAR,
+        z[chord.comes],
+        z[chord.leaves],
+        false,
+    );
+    match (tie, chord.comes > chord.leaves) {
+        (Coincident::Earlier, true) => -lesser.conj(),
+        (Coincident::Earlier, false) => line - lesser - lesser.conj(),
+        (Coincident::Later, true) => lesser - (line - lesser).conj(),
+        (Coincident::Later, false) => line,
+    }
 }
 
 /// The block of the propagator of a sector of dimension `dim` at the
@@ -647,6 +714,8 @@ pub struct Nested<'a, 'p> {
     baths: Vec<Vec<Option<Complex>>>,
     /// The level that sets the last end of every line of every chain.
     settled: Vec<Vec<usize>>,
+    /// How two vertices of the chains at one point are ordered.
+    tie: Coincident,
 }
 
 impl<'a, 'p> Nested<'a, 'p> {
@@ -725,18 +794,39 @@ impl<'a, 'p> Nested<'a, 'p> {
             levels,
             baths,
             settled,
+            tie: Coincident::Later,
         }
+    }
+
+    /// The same sums with two vertices of the chains at one point ordered
+    /// as `tie` says, [`Coincident::Later`] as constructed.
+    pub fn in_order(mut self, tie: Coincident) -> Self {
+        self.tie = tie;
+        self
     }
 
     /// The vertex of the level `level` set at `z[level]`, the vertices
     /// of the levels before set too.
     pub fn enter(&mut self, level: usize, z: &[Point]) {
         let reader = self.grid;
+        let latest_start = self.tie == Coincident::Earlier;
+        let tie = self.tie;
         let hs = self.state.hs;
         for (k, chain) in self.chains.iter().enumerate() {
             for (l, chord) in chain.lines.iter().enumerate() {
                 if self.settled[k][l] == level {
-                    self.baths[k][l] = Some(bath(&reader, chord, z, Coincident::Later, &|w| w));
+                    let (comes, leaves) = (z[chord.comes], z[chord.leaves]);
+                    let mut line = reader.ordered(
+                        chord.line.bath,
+                        Element::SCALAR,
+                        comes,
+                        leaves,
+                        pair_later(latest_start, &reader, z, chord.comes, chord.leaves),
+                    );
+                    if chain.lines.len() == 1 && reader.same(z[0], z[1]) {
+                        line = equal_time(&reader, chord, z, tie, line);
+                    }
+                    self.baths[k][l] = Some(line);
                 }
             }
             if level == 0 {
@@ -744,7 +834,7 @@ impl<'a, 'p> Nested<'a, 'p> {
             }
             let sector = chain.gs[level - 1];
             let (dim, a, b) = (hs.sectors[sector].dim, z[level], z[level - 1]);
-            let later = order(&reader, Coincident::Later, a, b, level, level - 1);
+            let later = pair_later(latest_start, &reader, z, level, level - 1);
             let propagator = self.state.propagators[sector];
             let (before, at) = self.levels.split_at_mut(level);
             let here = &mut at[0];

@@ -14,7 +14,6 @@ kadanoffbaym = { path = "../KadanoffBaym" }
 [dev-dependencies]
 num-complex = "0.4"
 tensor4all-core = { git = "https://github.com/tensor4all/tensor4all-rs", rev = "6fc0230697181b6f7c6f140fce3da7d9fd343c02", features = ["global-defaults"] }
-tensor4all-quanticstci = { git = "https://github.com/tensor4all/tensor4all-rs", rev = "6fc0230697181b6f7c6f140fce3da7d9fd343c02" }
 tensor4all-simplett = { git = "https://github.com/tensor4all/tensor4all-rs", rev = "6fc0230697181b6f7c6f140fce3da7d9fd343c02" }
 tensor4all-tensorci = { git = "https://github.com/tensor4all/tensor4all-rs", rev = "6fc0230697181b6f7c6f140fce3da7d9fd343c02" }
 

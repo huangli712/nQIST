@@ -1,7 +1,9 @@
 // Project : nQIST
 // File    : src/tci/weights.rs
 // Purpose : the Gregory weights of the rule of the grid of the skeletons,
-//           without the start-up rows.
+//           without the start-up rows, and the tables of the reference
+//           kernel of nQIST over the short intervals, for the rings of the
+//           Green's function.
 
 use kadanoffbaym::weights::Integrator;
 
@@ -59,6 +61,99 @@ fn row(window: usize, length: usize) -> Vec<f64> {
     }
     let integrator = Integrator::new(window as i64);
     (0..=length).map(|j| integrator.giw.at(length, j)).collect()
+}
+
+/// The rows of the reference kernel of nQIST over the intervals up to its
+/// window, for the rings whose integrals are not nested, the ones of the
+/// Green's function: over a stretch shorter than the window, the start-up
+/// row of the Gregory weights, whose `window + 1` nodes reach up to the
+/// window; over a sub-interval no longer than the window, the polynomial
+/// of the window through the first `window + 1` nodes of the array; over
+/// such a stretch too, the table of the boundary convolution of the
+/// window, which integrates the product of the polynomials of two
+/// functions through the `window + 1` nodes of either end of the stretch.
+/// [`Weights`] keeps to the nodes of the interval, as the nested integrals
+/// of the chains have to; from the window on both are the same rows.
+pub struct StartUp {
+    /// The window, the order of the Gregory weights.
+    window: usize,
+    /// The start-up rows: `rows[length - 1][j]` weighs the node `j <= window`
+    /// of the stretch of `length` steps, `0 < length < window`.
+    rows: Vec<Vec<f64>>,
+    /// The tables of the boundary convolution of the window:
+    /// `convolution[(length - 1) * side * side + i * side + j]`, `side`
+    /// the window plus one, weighs the node `i` against the node `j` over
+    /// the stretch of `length` steps, `0 < length < window`.
+    convolution: Vec<f64>,
+    /// The tables of the window, for the polynomial integration weights.
+    integrator: Integrator,
+}
+
+impl StartUp {
+    /// The rows of the window `window`, kept between one step and five as
+    /// the integrator of KadanoffBaym requires.
+    pub fn new(window: usize) -> Self {
+        let window = window.clamp(1, 5);
+        let integrator = Integrator::new(window as i64);
+        let rows = (1..window)
+            .map(|length| {
+                (0..=window)
+                    .map(|j| integrator.giw.at(length, j))
+                    .collect::<Vec<f64>>()
+            })
+            .collect();
+        let convolution_of = &integrator.bcw;
+        let convolution = (1..window)
+            .flat_map(|length| {
+                (0..=window)
+                    .flat_map(move |i| (0..=window).map(move |j| convolution_of.at(length, i, j)))
+            })
+            .collect();
+        Self {
+            window,
+            rows,
+            convolution,
+            integrator,
+        }
+    }
+
+    /// The window.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// The start-up row of the stretch of `length` steps, `0 < length <
+    /// window`: the weights of its `window + 1` nodes, `0..=window`.
+    ///
+    /// # Panics
+    ///
+    /// Outside `0 < length < window`.
+    pub fn row(&self, length: usize) -> &[f64] {
+        &self.rows[length - 1]
+    }
+
+    /// The weight of the boundary convolution over the stretch of
+    /// `length` steps, `0 < length < window`: the node `i` of the first
+    /// factor, a function of the distance from the end of the stretch,
+    /// against the node `j` of the second, a function of the distance from
+    /// its start, `i, j <= window`; the integral of the product of their
+    /// polynomials of the window through the `window + 1` nodes.
+    ///
+    /// # Panics
+    ///
+    /// Outside `0 < length < window`.
+    pub fn boundary(&self, length: usize, i: usize, j: usize) -> f64 {
+        let side = self.window + 1;
+        self.convolution[(length - 1) * side * side + i * side + j]
+    }
+
+    /// The weights of the integral over the offsets `i0..=i1` of the
+    /// polynomial of the window through the nodes `0..=window`.
+    pub fn polynomial(&self, i0: usize, i1: usize) -> Vec<f64> {
+        (0..=self.window)
+            .map(|j| self.integrator.xiw.at(i0, i1, j))
+            .collect()
+    }
 }
 
 #[cfg(test)]
