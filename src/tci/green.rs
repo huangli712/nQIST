@@ -18,13 +18,13 @@ use super::weights::{StartUp, Weights};
 const STORED: Complex = Complex::new(0.0, -1.0);
 
 /// Why the rings of an order are not integrated at an anchor.
-const BEYOND: &str = "the rings of the third order and beyond are not integrated at an anchor";
+const BEYOND: &str = "the rings of the fourth order and beyond are not integrated at an anchor";
 /// Why the rings of an order are not integrated between two real times.
 const ON_THE_REAL_TIMES: &str =
-    "the rings of the third order and beyond are not integrated between two real times";
+    "the rings of the fourth order and beyond are not integrated between two real times";
 /// Why the rings of an order are not integrated between a real time and
 /// the imaginary axis.
-const ON_THE_MIXED: &str = "the rings of the third order and beyond are not integrated between a real time and the imaginary axis";
+const ON_THE_MIXED: &str = "the rings of the fourth order and beyond are not integrated between a real time and the imaginary axis";
 
 /// The Green's functions of pairs of impurity operators on a state of
 /// propagators, in the components nQIST stores.
@@ -211,6 +211,53 @@ impl Reader for Warmed {
     }
 }
 
+/// The lines of a ring read as the reference kernel of nQIST reads the
+/// factors of its formula from the third order on: whether the first
+/// point of a line is not earlier than its second one follows the
+/// positions of their points along the contour and, at one point, the
+/// ranks the ring gives its vertices.
+#[derive(Clone, Copy)]
+struct Routed(Path);
+
+impl Reader for Routed {
+    type Site = (Point, u8);
+
+    fn same(&self, a: Self::Site, b: Self::Site) -> bool {
+        OnGrid::new(self.0).same(a.0, b.0)
+    }
+
+    fn later(&self, a: Self::Site, b: Self::Site) -> bool {
+        (self.0.order(a.0), a.1) > (self.0.order(b.0), b.1)
+    }
+
+    fn ordered(
+        &self,
+        stored: &dyn Stored,
+        at: Element,
+        z1: Self::Site,
+        z2: Self::Site,
+        later: bool,
+    ) -> Complex {
+        OnPath::new(stored, at, self.0).ordered(z1.0, z2.0, later)
+    }
+}
+
+/// A stretch of the route of the vertices of one side of the pin of a
+/// ring, in the order of the route.
+struct Stretch {
+    /// The points of the stretch.
+    points: Vec<Point>,
+    /// The measure of a step of the stretch, the phase of the reference
+    /// kernel included.
+    measure: Complex,
+}
+
+/// The site of a vertex of a ring on a route: its point and its rank.
+type Place = (Point, u8);
+
+/// What evaluates a ring once the vertices of a group are placed.
+type Leaf<'a> = &'a mut dyn FnMut(&mut [Place]) -> Complex;
+
 impl Green<'_, '_, '_> {
     /// The Matsubara component of the Green's function of the pair `pair`
     /// at the point `m` of the imaginary axis, as nQIST stores it, summed
@@ -218,19 +265,21 @@ impl Green<'_, '_, '_> {
     /// The first order is the closure of NCA, the product at the two
     /// points; the second one is integrated by the rule of the grid, its
     /// vertices in front of the vertex annihilation on the stretch up to
-    /// `I(m)` and the ones behind it from `I(m)` to the end of the axis.
+    /// `I(m)` and the ones behind it from `I(m)` to the end of the axis;
+    /// the third one by the rule of the grid too, over its four vertices
+    /// ([`Self::routed_axis`]).
     /// Every order enters times `1/i`.
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order.
+    /// [`TciError::BadOptions`] beyond the third order.
     pub fn matsubara(
         &self,
         pair: usize,
         order: NonZeroUsize,
         m: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 2 {
+        if order.get() > 3 {
             return Err(TciError::BadOptions(BEYOND));
         }
         let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
@@ -238,11 +287,17 @@ impl Green<'_, '_, '_> {
         for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
             data += ring.value(self.state, &[point(0), point(m)], Coincident::Later);
         }
-        if order.get() == 2 {
+        if order.get() >= 2 {
             // The two vertices of the second order.
             let measure = Complex::new(self.steps.0 * self.steps.0, 0.0);
             for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
                 data += self.grid(ring, m) * measure;
+            }
+        }
+        if order.get() == 3 {
+            // The four vertices of the third order.
+            for ring in rings(3).iter().filter(|ring| ring.vertex == pair) {
+                data += self.routed_axis(ring, m);
             }
         }
         Ok(data * STORED)
@@ -301,11 +356,13 @@ impl Green<'_, '_, '_> {
     /// vertex behind it on the backward branch, on the imaginary axis or
     /// from the origin up to `F(j)`; over the short intervals the rows of
     /// the reference kernel of nQIST reach beyond these stretches, the
-    /// ring read as that kernel reads its factors ([`Ranked`]).
+    /// ring read as that kernel reads its factors ([`Ranked`]). The third
+    /// order is integrated over the nodes of its stretches with the phases
+    /// of that kernel ([`Self::routed_real`]).
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order.
+    /// [`TciError::BadOptions`] beyond the third order.
     pub fn greater(
         &self,
         pair: usize,
@@ -313,7 +370,7 @@ impl Green<'_, '_, '_> {
         n: usize,
         j: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 2 {
+        if order.get() > 3 {
             return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
         }
         let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
@@ -321,9 +378,14 @@ impl Green<'_, '_, '_> {
         for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
             data += ring.value(self.state, &[forward(j), forward(n)], Coincident::Later);
         }
-        if order.get() == 2 {
+        if order.get() >= 2 {
             for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
                 data += self.real(ring, n, j, true);
+            }
+        }
+        if order.get() == 3 {
+            for ring in rings(3).iter().filter(|ring| ring.vertex == pair) {
+                data += self.routed_real(ring, n, j, true);
             }
         }
         Ok(data)
@@ -335,11 +397,12 @@ impl Green<'_, '_, '_> {
     /// integrated by the rule of the grid with the vertex behind the
     /// vertex annihilation from `F(j)` up to `F(n)` and the vertex in
     /// front of it where [`Self::greater`] has the one behind it, by the
-    /// rows of [`Self::greater`] over the short intervals.
+    /// rows of [`Self::greater`] over the short intervals; the third order
+    /// against the contour, by [`Self::routed_real`] as the greater one.
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order.
+    /// [`TciError::BadOptions`] beyond the third order.
     pub fn lesser(
         &self,
         pair: usize,
@@ -347,7 +410,7 @@ impl Green<'_, '_, '_> {
         n: usize,
         j: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 2 {
+        if order.get() > 3 {
             return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
         }
         let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
@@ -355,9 +418,14 @@ impl Green<'_, '_, '_> {
         for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
             data += ring.value(self.state, &[forward(n), forward(j)], Coincident::Earlier);
         }
-        if order.get() == 2 {
+        if order.get() >= 2 {
             for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
                 data += self.real(ring, n, j, false);
+            }
+        }
+        if order.get() == 3 {
+            for ring in rings(3).iter().filter(|ring| ring.vertex == pair) {
+                data += self.routed_real(ring, n, j, false);
             }
         }
         Ok(data)
@@ -480,11 +548,12 @@ impl Green<'_, '_, '_> {
     /// `I(ntau - k)`, integrated by the rule of the grid as [`Self::mixed`]
     /// does, over the short stretches as the reference kernel of nQIST
     /// integrates them: nQIST evaluates its kernel there and stores the
-    /// conjugate.
+    /// conjugate. The third order follows the same rule
+    /// ([`Self::routed_mixed`]).
     ///
     /// # Errors
     ///
-    /// [`TciError::BadOptions`] beyond the second order.
+    /// [`TciError::BadOptions`] beyond the third order.
     pub fn left(
         &self,
         pair: usize,
@@ -492,7 +561,7 @@ impl Green<'_, '_, '_> {
         n: usize,
         k: usize,
     ) -> Result<Complex, TciError> {
-        if order.get() > 2 {
+        if order.get() > 3 {
             return Err(TciError::BadOptions(ON_THE_MIXED));
         }
         let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
@@ -500,10 +569,16 @@ impl Green<'_, '_, '_> {
         for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
             data += ring.value(self.state, &[point(k), forward(n)], Coincident::Later);
         }
-        if order.get() == 2 {
+        if order.get() >= 2 {
             let m = self.state.path.ntau() - k;
             for ring in rings(2).iter().filter(|ring| ring.vertex == pair) {
                 data += self.mixed(ring, n, m).conj();
+            }
+        }
+        if order.get() == 3 {
+            let m = self.state.path.ntau() - k;
+            for ring in rings(3).iter().filter(|ring| ring.vertex == pair) {
+                data += self.routed_mixed(ring, n, m);
             }
         }
         Ok(data)
@@ -691,5 +766,213 @@ impl Green<'_, '_, '_> {
             + integral(t_forward, &both[0], &both[1])
             + Complex::I * integral(t_forward, &single[0], &real_forward)
             - Complex::I * integral(t_backward, &real_backward, &single[1])
+    }
+
+    /// The integral of `ring` over its vertices `w..end` along `route`
+    /// from its point `prev`, by the rows of [`Self::weights`] over the
+    /// nodes of every stretch, the measure of a step of the stretch with
+    /// its phase at every vertex; `leaf` evaluates the ring once the
+    /// vertices `w..end` are placed.
+    fn walk(
+        &self,
+        route: &[Stretch],
+        z: &mut [Place],
+        w: usize,
+        end: usize,
+        prev: (usize, usize),
+        leaf: Leaf,
+    ) -> Complex {
+        let mut total = Complex::ZERO;
+        for s in prev.0..route.len() {
+            let points = &route[s].points;
+            let from = if s == prev.0 { prev.1 } else { 0 };
+            for x in from..points.len() {
+                let weight = self.weights.at(points.len() - 1 - from, x - from);
+                if weight == 0.0 {
+                    continue;
+                }
+                z[w] = (points[x], w as u8);
+                let value = if w + 1 == end {
+                    leaf(z)
+                } else {
+                    self.walk(route, z, w + 1, end, (s, x), leaf)
+                };
+                total += route[s].measure.scale(weight) * value;
+            }
+        }
+        total
+    }
+
+    /// The rings of `ring` at `tie` over its vertices from `w` in front
+    /// of `v_p`, along `before` from its point `prev`, and the ones behind
+    /// it along `after`; the sites `z` carry the points of the external
+    /// vertices and of the vertices before `w` already.
+    #[allow(clippy::too_many_arguments)]
+    fn routed(
+        &self,
+        ring: &Ring<'_>,
+        tie: Coincident,
+        before: &[Stretch],
+        after: &[Stretch],
+        z: &mut [Place],
+        w: usize,
+        prev: (usize, usize),
+    ) -> Complex {
+        let count = ring.ops.len();
+        let p = ring.p;
+        let mut read = |z: &mut [Place]| ring.read(self.state, &Routed(self.state.path), z, tie);
+        let mut behind = |z: &mut [Place]| -> Complex {
+            if p + 1 == count {
+                return read(z);
+            }
+            self.walk(after, z, p + 1, count, (0, 0), &mut read)
+        };
+        if w == p {
+            return behind(z);
+        }
+        self.walk(before, z, w, p, prev, &mut behind)
+    }
+
+    /// The third order of `ring` between the forward steps `j <= n`, as
+    /// nQIST stores it: the greater component or, against the contour,
+    /// the lesser one (`greater`); the vertex creation and the vertex
+    /// annihilation at the two steps, the vertices in front of `v_p` on
+    /// the stretch between them and the ones behind it around the contour,
+    /// the backward branch from the step `n` down to the origin, the
+    /// imaginary axis and the forward stretch up to the step `j`. Every
+    /// vertex carries the measure of its step with the phase of the
+    /// reference kernel: `h` on the forward branch, `-h` on the backward
+    /// one and `-i dtau` on the imaginary axis. The lines are read by
+    /// [`Routed`].
+    fn routed_real(&self, ring: &Ring<'_>, n: usize, j: usize, greater: bool) -> Complex {
+        let (dtau, h) = self.steps;
+        let end = self.state.path.ntau();
+        let count = ring.ops.len();
+        let p = ring.p;
+        let tie = if greater || j < n {
+            Coincident::Later
+        } else {
+            Coincident::Earlier
+        };
+        let mut z = vec![(forward(0), 0u8); count];
+        let (first, pin) = if greater { (j, n) } else { (n, j) };
+        z[0] = (forward(first), 0);
+        z[p] = (forward(pin), p as u8);
+        let step = Complex::new(h, 0.0);
+        let short = [Stretch {
+            points: (j..=n).map(forward).collect(),
+            measure: step,
+        }];
+        let long = [
+            Stretch {
+                points: (0..=n).rev().map(backward).collect(),
+                measure: step.scale(-1.0),
+            },
+            Stretch {
+                points: (0..=end).map(point).collect(),
+                measure: Complex::new(0.0, -dtau),
+            },
+            Stretch {
+                points: (0..=j).map(forward).collect(),
+                measure: step,
+            },
+        ];
+        let (before, after) = if greater {
+            (short.as_slice(), long.as_slice())
+        } else {
+            (long.as_slice(), short.as_slice())
+        };
+        self.routed(ring, tie, before, after, &mut z, 1, (0, 0))
+    }
+
+    /// The third order of `ring` between the forward step `n` and the
+    /// point `I(m)` of the imaginary axis, in the units the rings of the
+    /// left mixing are taken in ([`Self::left`] conjugates): the vertex
+    /// annihilation at `I(m)`, the vertex creation at the step `n`, under
+    /// the name of the backward branch when the vertex after it lies on
+    /// that branch, as at the second order; the vertices in front of `v_p`
+    /// on the backward branch from the step `n` down to the origin and on
+    /// the imaginary axis up to `I(m)`, the ones behind it from `I(m)` up
+    /// to the end of the axis and on the forward branch up to the step
+    /// `n`. The phases are those of [`Self::routed_real`].
+    fn routed_mixed(&self, ring: &Ring<'_>, n: usize, m: usize) -> Complex {
+        let (dtau, h) = self.steps;
+        let end = self.state.path.ntau();
+        let count = ring.ops.len();
+        let p = ring.p;
+        let mut z = vec![(forward(0), 0u8); count];
+        z[p] = (point(m), p as u8);
+        let step = Complex::new(h, 0.0);
+        let turn = Complex::new(0.0, -dtau);
+        let before = [
+            Stretch {
+                points: (0..=n).rev().map(backward).collect(),
+                measure: step.scale(-1.0),
+            },
+            Stretch {
+                points: (0..=m).map(point).collect(),
+                measure: turn,
+            },
+        ];
+        let after = [
+            Stretch {
+                points: (m..=end).map(point).collect(),
+                measure: turn,
+            },
+            Stretch {
+                points: (0..=n).map(forward).collect(),
+                measure: step,
+            },
+        ];
+        let base = |next: Point| {
+            if next.branch == Branch::Backward {
+                backward(n)
+            } else {
+                forward(n)
+            }
+        };
+        let mut total = Complex::ZERO;
+        if p == 1 {
+            z[0] = (base(point(m)), 0);
+            total = self.routed(ring, Coincident::Later, &before, &after, &mut z, 1, (0, 0));
+        } else {
+            for s in 0..before.len() {
+                let points = &before[s].points;
+                for x in 0..points.len() {
+                    let weight = self.weights.at(points.len() - 1, x);
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    z[1] = (points[x], 1);
+                    z[0] = (base(points[x]), 0);
+                    let value =
+                        self.routed(ring, Coincident::Later, &before, &after, &mut z, 2, (s, x));
+                    total += before[s].measure.scale(weight) * value;
+                }
+            }
+        }
+        total.conj()
+    }
+
+    /// The third order of `ring` from the origin of the imaginary axis up
+    /// to the point `I(m)`, in the units of the rings ([`Self::matsubara`]
+    /// takes `1/i`): the vertex creation at the origin, the vertex
+    /// annihilation at `I(m)`, the vertices in front of `v_p` between them
+    /// and the ones behind it up to the end of the axis, every vertex with
+    /// the step of the axis.
+    fn routed_axis(&self, ring: &Ring<'_>, m: usize) -> Complex {
+        let end = self.state.path.ntau();
+        let mut z = vec![(point(0), 0u8); ring.ops.len()];
+        z[ring.p] = (point(m), ring.p as u8);
+        let step = Complex::new(self.steps.0, 0.0);
+        let before = [Stretch {
+            points: (0..=m).map(point).collect(),
+            measure: step,
+        }];
+        let after = [Stretch {
+            points: (m..=end).map(point).collect(),
+            measure: step,
+        }];
+        self.routed(ring, Coincident::Later, &before, &after, &mut z, 1, (0, 0))
     }
 }

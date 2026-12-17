@@ -67,6 +67,7 @@
 #   - tci_dimer::the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one (~40 s: the self-energy of the third order by the rule of the grid against the XCA engine on a frozen real-time state of the third order)
 #   - tci_dimer::the_rings_of_the_green_function_stand_with_the_native_kernel_on_the_bath_of_the_loop (~3 s: the rows of the Green's function of the rings at the second order against the native kernel on the inputs of the DMFT loop of nQIST, from the start window on)
 #   - tci_dimer::the_third_order_self_energy_on_the_unit_cube_is_the_xca_one (~130 s: the self-energy of the third order on the unit cube against the XCA engine on a frozen real-time state of the third order)
+#   - tci_dimer::the_rings_of_the_third_order_are_the_ones_of_the_xca_engine (~50 s: the rings of the third order of the Green's function by the rule of the grid against the XCA engine on frozen states of the third order, in real time and on the imaginary axis)
 #
 # The six *_oca_matches_reference gates compare the native multi-band OCA
 # solver with the C++ PPSC programs built with the statistics-sign patch

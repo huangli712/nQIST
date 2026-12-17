@@ -2948,10 +2948,11 @@ fn the_second_order_rings_are_the_native_left_mixing_rows() {
         let (lines, state) = primitive(&native);
         let rings = green_of(&lines, &state, &grid);
         let order = std::num::NonZeroUsize::new(2).unwrap();
-        // The orders beyond the second are refused.
+        // The orders beyond the third are refused; the third order stands
+        // in `the_rings_of_the_third_order_are_the_ones_of_the_xca_engine`.
         assert!(
             rings
-                .left(0, std::num::NonZeroUsize::new(3).unwrap(), 0, 0)
+                .left(0, std::num::NonZeroUsize::new(4).unwrap(), 0, 0)
                 .is_err()
         );
         // Inside the bands and away from them; and at the origin the
@@ -3991,4 +3992,611 @@ fn the_third_order_self_energy_on_the_unit_cube_is_the_xca_one() {
             apart[component]
         );
     }
+}
+
+/// The rings of the third order of the Green's function by the rule of
+/// the grid against the XCA engine on frozen states of the third order of
+/// the dimer benchmark: on a real-time state the greater, the lesser and
+/// the left-mixing component of the entries off the start-up bands, next
+/// to the diagonal or at the far end of the imaginary axis, with an end
+/// in the first steps and at equal times; on the equilibrium state the
+/// Matsubara component off the ends of the axis and next to them. The
+/// rings of the orders `1..=3` of the library stand against the rows the
+/// engine stores, the term of the third order being the rings of the
+/// order 3 minus the ones of the order 2 on the same propagators. Every
+/// vertex of the third order lies on the nodes of its stretch with the
+/// phase of the reference kernel, `h` on the forward branch, `-h` on the
+/// backward one and `-i dtau` on the imaginary axis, and the library
+/// orders the points of the lines along the contour. The phases matter:
+/// with the ones the second order is written with, kept stretch by
+/// stretch, the rings of the third order stand the term of the third
+/// order away from the engine, the rings of different pins entering with
+/// the wrong sign.
+/// Measured (release): the greater component 3.1e-8, 2.5e-7, 8.5e-8 and
+/// 0 apart of terms of the third order 2.1e-3, 7.8e-4, 2.3e-3 and 0; the
+/// lesser one 1.8e-8, 6.4e-8, 1.1e-7 and 0 of 1.2e-3, 2.0e-4, 2.9e-3 and
+/// 0; the left mixing 3.6e-8, 3.4e-8 and 3.4e-8 of 2.0e-3, 1.3e-3 and
+/// 1.9e-3; the Matsubara component 3.3e-8 and 2.6e-8 of 2.1e-3 and
+/// 9.9e-4. The components of the third order vanish at the origin, the
+/// Matsubara one at the end of the imaginary axis too, and the left
+/// mixing there is `-i` times the Matsubara component at the mirrored
+/// point within 4.1e-9.
+/// The fourth order is refused on every component.
+#[test]
+#[ignore = "release: the rings of the third order on frozen XCA states, about 50 s; registered in scripts/heavy_gates.list"]
+fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let rows = [16usize, 10, 3, 0];
+    let row = |n: usize| rows.iter().position(|&r| r == n).unwrap();
+    let (second, third, fourth) = (
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroUsize::new(3).unwrap(),
+        std::num::NonZeroUsize::new(4).unwrap(),
+    );
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &rows);
+    let (lines, state) = primitive(&frozen);
+    let rings = green_of(&lines, &state, &grid);
+    // The fourth order is refused on every component.
+    for refused in [
+        rings.matsubara(0, fourth, 32).is_err(),
+        rings.greater(0, fourth, 16, 10).is_err(),
+        rings.lesser(0, fourth, 16, 10).is_err(),
+        rings.left(0, fourth, 10, 32).is_err(),
+    ] {
+        assert!(refused, "the fourth order is built");
+    }
+    // The classes of entries.
+    const OFF: usize = 0;
+    const NEAR: usize = 1;
+    const EARLY: usize = 2;
+    const EQUAL: usize = 3;
+    const CLASSES: [&str; 4] = [
+        "off the band",
+        "next to the diagonal or at the far end of the axis",
+        "an end in the first steps",
+        "at equal times",
+    ];
+    const COMPONENTS: [&str; 4] = [
+        "the greater",
+        "the lesser",
+        "the left mixing",
+        "the Matsubara",
+    ];
+    // Per component and class: the limit of the distance of the rings of
+    // the library from the engine and the smallest term of the third
+    // order a class must show (0: none). The left mixing has no entry at
+    // equal times, the Matsubara component none in the first steps or at
+    // equal times.
+    const WITHIN: [[[f64; 2]; 4]; 4] = [
+        [[1e-7, 1e-4], [1e-6, 1e-4], [5e-7, 1e-4], [1e-9, 0.0]],
+        [[1e-7, 1e-4], [5e-7, 1e-4], [4e-7, 1e-4], [1e-9, 0.0]],
+        [[2e-7, 5e-4], [2e-7, 5e-4], [2e-7, 5e-4], [0.0, 0.0]],
+        [[2e-7, 5e-4], [2e-7, 5e-4], [0.0, 0.0], [0.0, 0.0]],
+    ];
+    let (kt, ntau) = (grid.kt, grid.ntau);
+    let on_the_real = |n: usize, j: usize| {
+        if n == j {
+            EQUAL
+        } else if j < kt {
+            EARLY
+        } else if n - j < kt {
+            NEAR
+        } else {
+            OFF
+        }
+    };
+    let on_the_axis = |n: usize, k: usize| {
+        if n < kt {
+            EARLY
+        } else if ntau - k < kt {
+            NEAR
+        } else {
+            OFF
+        }
+    };
+    // Per component and class: the largest term of the third order and
+    // the largest distance of the rings from the engine.
+    let mut seen = [[[0.0f64; 2]; 4]; 4];
+    let mut see = |component: usize, class: usize, term: Complex, apart: f64| {
+        seen[component][class][0] = seen[component][class][0].max(size(term));
+        seen[component][class][1] = seen[component][class][1].max(apart);
+    };
+    let mut report = |component: usize,
+                      class: usize,
+                      at: String,
+                      mine: Complex,
+                      second: Complex,
+                      engine: Complex| {
+        println!(
+            "{} component, {at}: the rings {mine}, the engine {engine}, {:.3e} apart of a term of the third order {:.3e}",
+            COMPONENTS[component],
+            size(mine - engine),
+            size(mine - second)
+        );
+        see(component, class, mine - second, size(mine - engine));
+    };
+    for s in 0..2 {
+        // The second sector shows the first entry of every list.
+        let shown = |first: (usize, usize), at: (usize, usize)| s == 0 || at == first;
+        for (n, j) in [
+            (16usize, 5usize),
+            (16, 10),
+            (10, 5),
+            (16, 15),
+            (16, 12),
+            (16, 1),
+            (16, 16),
+        ] {
+            if !shown((16, 5), (n, j)) {
+                continue;
+            }
+            let k = row(n);
+            let engine = frozen.green[s].ret(k)[j] - frozen.green[s].less(k)[j].conj();
+            report(
+                0,
+                on_the_real(n, j),
+                format!("the sector {s}, ({n}, {j})"),
+                rings.greater(s, third, n, j).unwrap(),
+                rings.greater(s, second, n, j).unwrap(),
+                engine,
+            );
+        }
+        for (n, j) in [(16usize, 10usize), (16, 15), (16, 1), (16, 16)] {
+            if !shown((16, 10), (n, j)) {
+                continue;
+            }
+            report(
+                1,
+                on_the_real(n, j),
+                format!("the sector {s}, ({n}, {j})"),
+                rings.lesser(s, third, n, j).unwrap(),
+                rings.lesser(s, second, n, j).unwrap(),
+                frozen.green[s].less(row(n))[j],
+            );
+        }
+        for (n, k) in [
+            (10usize, 32usize),
+            (10, 56),
+            (16, 60),
+            (3, 32),
+            (3, 60),
+            (0, 32),
+        ] {
+            if !shown((10, 32), (n, k)) {
+                continue;
+            }
+            report(
+                2,
+                on_the_axis(n, k),
+                format!("the sector {s}, ({n}, {k})"),
+                rings.left(s, third, n, k).unwrap(),
+                rings.left(s, second, n, k).unwrap(),
+                frozen.green[s].left(row(n))[k],
+            );
+        }
+    }
+    // The components meet at the origin at the third order: the greater
+    // and the lesser one vanish there, as the Matsubara one does at the
+    // origin and at the end of the axis, and the left mixing is `-i`
+    // times the Matsubara component at the mirrored point.
+    for s in 0..2 {
+        let (greater, lesser) = (
+            rings.greater(s, third, 0, 0).unwrap() - rings.greater(s, second, 0, 0).unwrap(),
+            rings.lesser(s, third, 0, 0).unwrap() - rings.lesser(s, second, 0, 0).unwrap(),
+        );
+        let axis_at = |m: usize| {
+            rings.matsubara(s, third, m).unwrap() - rings.matsubara(s, second, m).unwrap()
+        };
+        let (start, end) = (axis_at(0), axis_at(ntau));
+        println!(
+            "the junctions at the origin, the third order, the sector {s}: the greater {:.3e}, the lesser {:.3e}, the Matsubara component {:.3e} at the origin and {:.3e} at the end of the axis",
+            size(greater),
+            size(lesser),
+            size(start),
+            size(end)
+        );
+        for value in [size(greater), size(lesser), size(start), size(end)] {
+            assert!(
+                value < 1e-12,
+                "the component of the third order at the origin, the sector {s}: {value:.3e}"
+            );
+        }
+        for k in [32usize, 40] {
+            let left = rings.left(s, third, 0, k).unwrap() - rings.left(s, second, 0, k).unwrap();
+            let mirrored = Complex::I * axis_at(ntau - k);
+            println!(
+                "the junction at the origin, the third order, the sector {s}, k {k}: the left mixing {left}, -i times the Matsubara component at the mirrored point {}, {:.3e} apart",
+                -mirrored,
+                size(left + mirrored)
+            );
+            assert!(
+                size(left + mirrored) < 1e-7,
+                "the left mixing at the origin, the third order, the sector {s}, k {k}: {:.3e} apart",
+                size(left + mirrored)
+            );
+        }
+    }
+    // The Matsubara component on the equilibrium state of the third order.
+    let axis = equilibrium(&case, &grid, Solver::Xca, 3);
+    let (lines, state) = primitive(&axis);
+    let axis_rings = green_of(&lines, &state, &grid);
+    for s in 0..2 {
+        for m in [5usize, 10, 16, 32, 48, 60] {
+            let class = if m < kt || ntau - m < kt { NEAR } else { OFF };
+            report(
+                3,
+                class,
+                format!("the sector {s}, m {m}"),
+                axis_rings.matsubara(s, third, m).unwrap(),
+                axis_rings.matsubara(s, second, m).unwrap(),
+                Complex::new(axis.matsubara[s][m], 0.0),
+            );
+        }
+    }
+    for (component, what) in COMPONENTS.into_iter().enumerate() {
+        for (class, where_) in CLASSES.into_iter().enumerate() {
+            if (component == 2 && class == EQUAL) || (component == 3 && class >= EARLY) {
+                continue;
+            }
+            // `seen` keeps the largest term first, the distance after.
+            let [largest, apart] = seen[component][class];
+            println!("{what} component, {where_}: {apart:.3e} apart of {largest:.3e}");
+            let [limit, least] = WITHIN[component][class];
+            assert!(
+                largest >= least,
+                "{what} component, {where_}: the term of the third order {largest:.3e} is below {least:.1e}"
+            );
+            assert!(
+                apart < limit,
+                "{what} component, {where_}: {apart:.3e} apart, the limit {limit:.1e}"
+            );
+        }
+    }
+}
+
+// --- a temporary probe: the pure third order next to the diagonal and in the start window ---
+
+/// A temporary probe (not a gate): the third-order term of the rings and
+/// of the chains of the TCI against the one of the XCA engine on the same
+/// propagators, next to the diagonal, at equal times and in the rows of
+/// the start window. The engine's term is its row at the order 3 minus
+/// its row at the orders 1 and 2, both taken on the frozen propagators:
+/// the frozen rows against the rows of a fresh solver that carries the
+/// propagators at the order 2. A fresh solver at the order 3 has to
+/// reproduce the frozen rows first.
+#[test]
+#[ignore = "a temporary probe, release, about 15 min"]
+fn tmp_the_pure_third_order_next_to_the_diagonal_and_in_the_window() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let every: Vec<usize> = (0..=grid.nt).collect();
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &every);
+    let (lines, state) = primitive(&frozen);
+    let rings = green_of(&lines, &state, &grid);
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let (second, third) = (
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroUsize::new(3).unwrap(),
+    );
+    let pairs = channels(&grid, &case);
+    let ints = fixture::hybridizations(&pairs, &frozen.hs);
+    let verts = fixture::vertices(&frozen.hs);
+    let (nt, ntau, kt) = (grid.nt, grid.ntau, grid.kt);
+    // A fresh solver of the engine at `order` on the frozen propagators.
+    let engine = |order: usize| {
+        let mut run = nqist::solver::ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            BETA,
+            grid.h,
+            kt,
+            Solver::Xca,
+            order,
+            frozen.hs.clone(),
+            fixture::hamiltonian(&case, nt),
+        );
+        run.pp_g = frozen.pp_g.clone();
+        run.pp_mu = frozen.pp_mu;
+        run
+    };
+    // The self-check: a fresh solver at the order 3 gives the frozen rows.
+    {
+        let mut same = engine(3);
+        let mut worst = 0.0f64;
+        for n in [nt, 10, 3, 0] {
+            let gf = same.get_spgf(&verts, n as i64, &ints);
+            for mode in 0..2 {
+                for j in 0..=n {
+                    worst = worst.max(size(
+                        gf[mode].ret.raw_block_at(n as i64, j as i64)[0]
+                            - frozen.green[mode].ret(n)[j],
+                    ));
+                    worst = worst.max(size(
+                        gf[mode].less.raw_block_at(j as i64, n as i64)[0]
+                            - frozen.green[mode].less(n)[j],
+                    ));
+                }
+                for m in 0..=ntau {
+                    worst = worst.max(size(
+                        gf[mode].lmix.raw_block_at(0, m as i64)[0]
+                            - frozen.green[mode].left(n)[m],
+                    ));
+                }
+            }
+            same.update_sigma(n as i64, &ints);
+            for s in 0..frozen.hs.ns() {
+                let (again, kept): (&dyn Stored, &dyn Stored) =
+                    (&same.pp_sigma[s], &frozen.pp_sigma[s]);
+                for j in 0..=n {
+                    worst = worst.max(size(
+                        again.greater(Element::SCALAR, n, j)
+                            - kept.greater(Element::SCALAR, n, j),
+                    ));
+                    worst = worst.max(size(
+                        again.lesser(Element::SCALAR, j, n)
+                            - kept.lesser(Element::SCALAR, j, n),
+                    ));
+                }
+                for m in [0usize, 1, 5, 32, 60, ntau] {
+                    worst = worst.max(size(
+                        again.left(Element::SCALAR, n, m) - kept.left(Element::SCALAR, n, m),
+                    ));
+                }
+            }
+        }
+        println!(
+            "the self-check: a fresh solver at the order 3 on the frozen propagators stands with the frozen rows of the Green's function and of the self-energy to {worst:.3e}"
+        );
+        assert!(
+            worst < 1e-10,
+            "the fresh solver misses the frozen rows: {worst:.3e}"
+        );
+    }
+    // The rows of the orders 1 and 2 by the engine on the frozen
+    // propagators, from the last step down, as the frozen rows were taken.
+    let mut second_run = engine(2);
+    let mut rows: Vec<(Vec<Complex>, Vec<Complex>, Vec<Complex>)> = Vec::new();
+    for n in (0..=nt).rev() {
+        let gf = second_run.get_spgf(&verts, n as i64, &ints);
+        rows.push((
+            (0..=n)
+                .map(|j| gf[0].ret.raw_block_at(n as i64, j as i64)[0])
+                .collect(),
+            (0..=n)
+                .map(|j| gf[0].less.raw_block_at(j as i64, n as i64)[0])
+                .collect(),
+            (0..=ntau)
+                .map(|m| gf[0].lmix.raw_block_at(0, m as i64)[0])
+                .collect(),
+        ));
+        second_run.update_sigma(n as i64, &ints);
+    }
+    rows.reverse();
+    let kept: Vec<&dyn Stored> = frozen
+        .pp_sigma
+        .iter()
+        .map(|p| p as &dyn Stored)
+        .collect();
+    let again: Vec<&dyn Stored> = second_run
+        .pp_sigma
+        .iter()
+        .map(|p| p as &dyn Stored)
+        .collect();
+    // The class of an entry of the real times: off the band, next to the
+    // diagonal, at equal times, an end in the first steps, a row of the
+    // start window; the left mixing lies off the ends of the axis or at
+    // them.
+    let class = |n: usize, j: usize| {
+        if n < kt {
+            4
+        } else if n == j {
+            2
+        } else if j < kt {
+            3
+        } else if n - j < kt {
+            1
+        } else {
+            0
+        }
+    };
+    // Per component (the greater, the lesser) and class: the largest
+    // third-order term and the largest distance of the two; the left
+    // mixing in the last two slots of the greater component.
+    fn see(seen: &mut [[f64; 2]; 14], component: usize, kind: usize, mine: Complex, theirs: Complex) {
+        let slot = &mut seen[7 * component + kind];
+        slot[0] = slot[0].max(size(mine));
+        slot[1] = slot[1].max(size(mine - theirs));
+    }
+    fn summary(seen: &[[f64; 2]; 14], what: &str, s: usize, n: usize) {
+        let at = |a: usize, k: usize| {
+            format!("{:.3e} of {:.3e}", seen[7 * a + k][1], seen[7 * a + k][0])
+        };
+        println!(
+            "{what}, the sector {s}, the row {n}: the greater {} off the band, {} next to the diagonal, {} at equal times, {} in the first steps, {} in the window; the lesser {} off, {} next to it, {} at equal times, {} in the first steps, {} in the window; the left mixing {} off the ends of the axis, {} at them",
+            at(0, 0),
+            at(0, 1),
+            at(0, 2),
+            at(0, 3),
+            at(0, 4),
+            at(1, 0),
+            at(1, 1),
+            at(1, 2),
+            at(1, 3),
+            at(1, 4),
+            at(0, 5),
+            at(0, 6)
+        );
+    }
+    let mut seen = [[0.0f64; 2]; 14];
+    println!(
+        "the rings at the start: load {}",
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
+    for n in [nt, 15, 14, 13, 12, 10, 6, 5, 3, 1, 0] {
+        seen.fill([0.0; 2]);
+        for j in (0..=n).rev() {
+            let (above, below) = (
+                rings.greater(0, third, n, j).unwrap() - rings.greater(0, second, n, j).unwrap(),
+                rings.lesser(0, third, n, j).unwrap() - rings.lesser(0, second, n, j).unwrap(),
+            );
+            let (their_above, their_below) = (
+                (frozen.green[0].ret(n)[j] - rows[n].0[j])
+                    - (frozen.green[0].less(n)[j] - rows[n].1[j]).conj(),
+                frozen.green[0].less(n)[j] - rows[n].1[j],
+            );
+            let kind = class(n, j);
+            see(&mut seen, 0, kind, above, their_above);
+            see(&mut seen, 1, kind, below, their_below);
+            println!(
+                "the rings, ({n}, {j}): the greater {above}, the engine {their_above}, {:.3e} apart; the lesser {below}, the engine {their_below}, {:.3e} apart",
+                size(above - their_above),
+                size(below - their_below)
+            );
+        }
+        for m in [0usize, 1, 2, 4, 5, 32, 59, 60, 63, ntau] {
+            let mine =
+                rings.left(0, third, n, m).unwrap() - rings.left(0, second, n, m).unwrap();
+            let theirs = frozen.green[0].left(n)[m] - rows[n].2[m];
+            let kind = 5 + usize::from(m < kt || ntau - m < kt);
+            see(&mut seen, 0, kind, mine, theirs);
+            println!(
+                "the rings, ({n}, {m}) on the axis: the left mixing {mine}, the engine {theirs}, {:.3e} apart",
+                size(mine - theirs)
+            );
+        }
+        summary(&seen, "the rings", 0, n);
+    }
+    for s in 0..frozen.hs.ns() {
+        for n in [nt, 13, 12, 6, 5, 3, 1, 0] {
+            seen.fill([0.0; 2]);
+            for j in (n.saturating_sub(kt)..=n).rev() {
+                let (above, below) = (
+                    sigma.greater(s, third, n, j).unwrap().get(0, 0)
+                        - sigma.greater(s, second, n, j).unwrap().get(0, 0),
+                    sigma.lesser(s, third, n, j).unwrap().get(0, 0)
+                        - sigma.lesser(s, second, n, j).unwrap().get(0, 0),
+                );
+                let (their_above, their_below) = (
+                    kept[s].greater(Element::SCALAR, n, j)
+                        - again[s].greater(Element::SCALAR, n, j),
+                    kept[s].lesser(Element::SCALAR, j, n)
+                        - again[s].lesser(Element::SCALAR, j, n),
+                );
+                let kind = class(n, j);
+                see(&mut seen, 0, kind, above, their_above);
+                see(&mut seen, 1, kind, below, their_below);
+                println!(
+                    "the chains, the sector {s}, ({n}, {j}): the greater {above}, the engine {their_above}, {:.3e} apart; the lesser {below}, the engine {their_below}, {:.3e} apart",
+                    size(above - their_above),
+                    size(below - their_below)
+                );
+            }
+            for m in [1usize, 2, 5, 32, 60, 63] {
+                let mine = sigma.left(s, third, n, m).unwrap().get(0, 0)
+                    - sigma.left(s, second, n, m).unwrap().get(0, 0);
+                let theirs =
+                    kept[s].left(Element::SCALAR, n, m) - again[s].left(Element::SCALAR, n, m);
+                let kind = 5 + usize::from(m < kt || ntau - m < kt);
+                see(&mut seen, 0, kind, mine, theirs);
+                println!(
+                    "the chains, the sector {s}, ({n}, {m}) on the axis: the left mixing {mine}, the engine {theirs}, {:.3e} apart",
+                    size(mine - theirs)
+                );
+            }
+            summary(&seen, "the chains", s, n);
+        }
+    }
+}
+
+// --- a temporary probe: the cost of a row at the third order ---
+
+/// A temporary probe (not a gate): the wall time of one row of the rings
+/// and of the chains at the orders 2 and 3 on the frozen state of the step
+/// 16 of the small grid (17 entries of the greater and of the lesser
+/// component, 65 of the left mixing; the chains in every sector), and the
+/// peak resident memory of the process.
+#[test]
+#[ignore = "a temporary probe, release, about 10 min"]
+fn tmp_the_cost_of_a_row_at_the_third_order() {
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &[grid.nt]);
+    let (lines, state) = primitive(&frozen);
+    let rings = green_of(&lines, &state, &grid);
+    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
+    let (nt, ntau) = (grid.nt, grid.ntau);
+    println!(
+        "the cost of a row at the start: load {}",
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
+    let high_water = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))
+            .unwrap_or("VmHWM: not read")
+            .to_string()
+    };
+    let mut total = Complex::ZERO;
+    for (at, name) in [(2usize, "the order 2"), (3, "the order 3")] {
+        let order = std::num::NonZeroUsize::new(at).unwrap();
+        let started = std::time::Instant::now();
+        for j in 0..=nt {
+            total += rings.greater(0, order, nt, j).unwrap();
+        }
+        let greater = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        for j in 0..=nt {
+            total += rings.lesser(0, order, nt, j).unwrap();
+        }
+        let lesser = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        for m in 0..=ntau {
+            total += rings.left(0, order, nt, m).unwrap();
+        }
+        let left = started.elapsed().as_secs_f64();
+        println!(
+            "{name}, the rings, the row {nt}: the greater {} entries in {greater:.1} s, the lesser {} entries in {lesser:.1} s, the left mixing {} points in {left:.1} s; the row in {:.1} s",
+            nt + 1,
+            nt + 1,
+            ntau + 1,
+            greater + lesser + left
+        );
+        let started = std::time::Instant::now();
+        for s in 0..state.hs.ns() {
+            for j in 0..=nt {
+                total += sigma.greater(s, order, nt, j).unwrap().get(0, 0);
+            }
+        }
+        let greater = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        for s in 0..state.hs.ns() {
+            for j in 0..=nt {
+                total += sigma.lesser(s, order, nt, j).unwrap().get(0, 0);
+            }
+        }
+        let lesser = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        for s in 0..state.hs.ns() {
+            for m in 0..=ntau {
+                total += sigma.left(s, order, nt, m).unwrap().get(0, 0);
+            }
+        }
+        let left = started.elapsed().as_secs_f64();
+        println!(
+            "{name}, the chains in {} sectors, the row {nt}: the greater {} entries in {greater:.1} s, the lesser {} entries in {lesser:.1} s, the left mixing {} points in {left:.1} s; the row in {:.1} s",
+            state.hs.ns(),
+            state.hs.ns() * (nt + 1),
+            state.hs.ns() * (nt + 1),
+            state.hs.ns() * (ntau + 1),
+            greater + lesser + left
+        );
+        println!("{name}: {}", high_water());
+    }
+    assert!(size(total) > 0.0);
 }
