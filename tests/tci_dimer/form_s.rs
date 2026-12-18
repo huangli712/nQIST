@@ -16,7 +16,9 @@ use kadanoffbaym::complex::Complex;
 use kadanoffbaym::weights::Integrator;
 use nqist::solver::Solver;
 use nqist::tci::contour::{Branch, Element, Point, Stored};
-use nqist::tci::integrand::{Coincident, Line, Pair, Ring, Skeleton, State, green, self_energy};
+use nqist::tci::integrand::{
+    Coincident, Line, Operator, Pair, Ring, Skeleton, State, green, self_energy,
+};
 use nqist::tci::interp::{Site, Smooth};
 use nqist::tci::{Fit, PivotSearch, TciOptions, TensorTrain, Termination};
 
@@ -109,8 +111,9 @@ fn primitive(frozen: &Frozen) -> (Vec<Line<'_>>, State<'_>) {
     let lines = (0..2)
         .map(|spin| Line {
             bath: &frozen.bath[spin],
-            ann: hs.flavor(0, spin, false),
-            cre: hs.flavor(0, spin, true),
+            ann: Operator::Flavor(hs.flavor(0, spin, false)),
+            cre: Operator::Flavor(hs.flavor(0, spin, true)),
+            fermion: true,
         })
         .collect();
     let state = State {

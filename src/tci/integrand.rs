@@ -48,20 +48,43 @@ use super::interp::{Site, Smooth};
 use crate::hilbert::HilbertSpace;
 use crate::skeleton::{self, Vertex};
 
-/// One hybridization line of the TCI solver: the bath function of a
-/// fermion flavor in the primitive convention and the two impurity
-/// operators of the flavor.
+/// The impurity operator a line inserts at one of its ends: the
+/// flavour of a fermion line, or the sector-diagonal blocks of a
+/// bosonic vertex (the Holstein bath).
+#[derive(Clone, Copy)]
+pub enum Operator<'a> {
+    /// A fermion flavour: its annihilation or creation operator.
+    Flavor(usize),
+    /// The diagonal blocks of a boson vertex.
+    Diag(&'a [(usize, DenseMat)]),
+}
+
+/// One bath line of the TCI solver: a two-time function in the
+/// primitive convention and the two impurity operators of its ends.
 #[derive(Clone, Copy)]
 pub struct Line<'a> {
-    /// The bath function of the flavor,
-    /// `K(z1, z2) = -i <T_C f(z1) f^dag(z2)>`.
+    /// The bath function of the line,
+    /// `K(z1, z2) = -i <T_C A(z1) B(z2)>`.
     pub bath: &'a dyn Stored,
-    /// The flavor of the impurity annihilation `c`: with it the
-    /// electron of the flavor leaves the impurity.
-    pub ann: usize,
-    /// The flavor of the impurity creation `c^dag`: with it the
-    /// electron comes back.
-    pub cre: usize,
+    /// The operator at the end where the electron leaves the impurity
+    /// (for a fermion line, the flavour of the impurity annihilation
+    /// `c`); a boson line carries the diagonal vertex blocks at both
+    /// ends.
+    pub ann: Operator<'a>,
+    /// The operator at the other end (the flavour of the impurity
+    /// creation `c^dag` for a fermion line).
+    pub cre: Operator<'a>,
+    /// Whether the line is fermionic: a bosonic line carries no
+    /// exchange sign and no statistics sign for a backward direction.
+    pub fermion: bool,
+}
+
+/// The skeleton vertex of a TCI operator.
+fn vertex<'a>(operator: Operator<'a>) -> Vertex<'a> {
+    match operator {
+        Operator::Flavor(flavor) => Vertex::Flavor(flavor),
+        Operator::Diag(blocks) => Vertex::Diag(blocks),
+    }
 }
 
 /// What the enumeration carries for a line of one direction.
@@ -82,20 +105,20 @@ fn directed<'a>(lines: &'a [Line<'a>]) -> Vec<skeleton::Line<'a, Directed<'a>>> 
                 line,
                 backward: false,
             },
-            fermion: true,
+            fermion: line.fermion,
             backward: false,
-            ann: Vertex::Flavor(line.ann),
-            cre: Vertex::Flavor(line.cre),
+            ann: vertex(line.ann),
+            cre: vertex(line.cre),
         });
         out.push(skeleton::Line {
             delta: Directed {
                 line,
                 backward: true,
             },
-            fermion: true,
+            fermion: line.fermion,
             backward: true,
-            ann: Vertex::Flavor(line.cre),
-            cre: Vertex::Flavor(line.ann),
+            ann: vertex(line.cre),
+            cre: vertex(line.ann),
         });
     }
     out

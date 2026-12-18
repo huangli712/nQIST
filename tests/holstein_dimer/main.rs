@@ -533,6 +533,45 @@ fn holstein_dimer_xca_nca_oca_vs_ed() {
     assert!(errors[1] < 1.0e-2, "XCA(2): {errors:?}");
 }
 
+/// `Solver::Tci` on the same phonon ED in equilibrium at orders 1 and
+/// 2, with the boson line of the Holstein bath in the chains and the
+/// rings, and the parity with the native kernels of `Solver::Ppsc`.
+/// Measured (release): order 1 identical to the native NCA
+/// (`|Tci - Ppsc| = 0`, `|G - G_ed|` 4.021e-2 both spins), order 2
+/// `|Tci - Ppsc|` 1.027e-10 and `|G - G_ed|` 4.573e-3; the same
+/// budgets as the NCA/OCA and XCA gates above.
+#[test]
+fn holstein_dimer_tci_nca_oca_vs_ed() {
+    let ham = mk_ham(U_HUB, NT + 2);
+    let ed = ed_reference(&ham, G_EP, NPH, 1.0);
+    let mut errors = Vec::new();
+    for order in [1usize, 2] {
+        let (g, iters) = solve_matsubara(&ham, Solver::Tci, order, 1.0);
+        let (p, _) = solve_matsubara(&ham, Solver::Ppsc, order, 1.0);
+        let mut err = [0.0f64; 2];
+        let mut parity = [0.0f64; 2];
+        for o in 0..2 {
+            for m in 1..NTAU {
+                err[o] =
+                    err[o].max((g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs());
+                parity[o] = parity[o].max((g[o][m] - p[o][m]).abs());
+            }
+        }
+        println!(
+            "holstein TCI order {order} ({iters} pp iterations): max |G-Ged| up {:+.6e} dn {:+.6e}, |Tci-Ppsc| up {:.3e} dn {:.3e}",
+            err[0], err[1], parity[0], parity[1]
+        );
+        assert!((err[0] - err[1]).abs() < 1e-8, "spin symmetry: {err:?}");
+        assert!(
+            parity[0] < 1.0e-8 && parity[1] < 1.0e-8,
+            "parity with Ppsc: {parity:?}"
+        );
+        errors.push(err[0]);
+    }
+    assert!(errors[0] < 5.0e-2, "TCI(1): {errors:?}");
+    assert!(errors[1] < 1.0e-2, "TCI(2): {errors:?}");
+}
+
 // ------------------------------------------------------------------
 // real-time dimer: stationarity + g quench against EdEvolution
 // ------------------------------------------------------------------
@@ -842,6 +881,26 @@ fn holstein_dimer_realtime_xca_nca_vs_ed() {
 #[test]
 fn holstein_dimer_realtime_xca_oca_vs_ed() {
     check_holstein_dimer_realtime(Solver::Xca, 2, false);
+}
+
+/// `Solver::Tci` in real time at the order 1 with the single boson line
+/// (the chains and the rings include it), the same stationarity and
+/// quench gates as the native NCA gate. Measured (release): drifts
+/// 2.760e-11 and 1.184e-9, `max |G - G_ed|` 4.380e-2 under the quench.
+#[test]
+fn holstein_dimer_realtime_tci_nca_vs_ed() {
+    check_holstein_dimer_realtime(Solver::Tci, 1, false);
+}
+
+/// `Solver::Tci` in real time at the order 2 with the single boson line,
+/// the same gates as the native OCA and XCA order 2 gates. Measured
+/// (release): drifts 9.356e-11 and 5.834e-9, `max |G - G_ed|` 8.651e-3
+/// under the quench (the native OCA value); about 3.6 min in release;
+/// ignored by default, `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "about 4 min in release; registered in scripts/heavy_gates.list"]
+fn holstein_dimer_realtime_tci_oca_vs_ed() {
+    check_holstein_dimer_realtime(Solver::Tci, 2, false);
 }
 
 /// Solver-selection parity: XCA order 3 in real time through the chain

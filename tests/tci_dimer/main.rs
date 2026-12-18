@@ -19,7 +19,9 @@ use nqist::hamilton::LocalHamiltonian;
 use nqist::solver::Solver;
 use nqist::tci::contour::{Branch, Element, OnPath, Path, Point, Stored};
 use nqist::tci::coords::Intervals;
-use nqist::tci::integrand::{Coincident, Line, Pair, Ring, Skeleton, State, green, self_energy};
+use nqist::tci::integrand::{
+    Coincident, Line, Operator, Pair, Ring, Skeleton, State, green, self_energy,
+};
 use nqist::tci::interp::{Site, Smooth};
 
 fn size(z: Complex) -> f64 {
@@ -288,8 +290,9 @@ fn primitive(frozen: &Frozen) -> (Vec<Line<'_>>, State<'_>) {
     let lines = (0..2)
         .map(|spin| Line {
             bath: &frozen.bath[spin],
-            ann: hs.flavor(0, spin, false),
-            cre: hs.flavor(0, spin, true),
+            ann: Operator::Flavor(hs.flavor(0, spin, false)),
+            cre: Operator::Flavor(hs.flavor(0, spin, true)),
+            fermion: true,
         })
         .collect();
     let state = State {
@@ -1592,8 +1595,9 @@ fn relaxed(
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
             bath: &baths[spin],
-            ann: native.hs.flavor(0, spin, false),
-            cre: native.hs.flavor(0, spin, true),
+            ann: Operator::Flavor(native.hs.flavor(0, spin, false)),
+            cre: Operator::Flavor(native.hs.flavor(0, spin, true)),
+            fermion: true,
         })
         .collect();
     let order = std::num::NonZeroUsize::new(order).unwrap();
@@ -1741,8 +1745,9 @@ fn propagated(
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
             bath: &baths[spin],
-            ann: native.hs.flavor(0, spin, false),
-            cre: native.hs.flavor(0, spin, true),
+            ann: Operator::Flavor(native.hs.flavor(0, spin, false)),
+            cre: Operator::Flavor(native.hs.flavor(0, spin, true)),
+            fermion: true,
         })
         .collect();
     let order = std::num::NonZeroUsize::new(order).unwrap();
@@ -1892,8 +1897,9 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
             bath: &baths[spin],
-            ann: native.hs.flavor(0, spin, false),
-            cre: native.hs.flavor(0, spin, true),
+            ann: Operator::Flavor(native.hs.flavor(0, spin, false)),
+            cre: Operator::Flavor(native.hs.flavor(0, spin, true)),
+            fermion: true,
         })
         .collect();
     let iterations =
@@ -2726,8 +2732,9 @@ fn the_cost_of_the_rule_of_the_grid_against_the_cubes_on_the_real_times() {
         let run_lines: Vec<Line<'_>> = (0..2)
             .map(|spin| Line {
                 bath: &baths[spin],
-                ann: frozen.hs.flavor(0, spin, false),
-                cre: frozen.hs.flavor(0, spin, true),
+                ann: Operator::Flavor(frozen.hs.flavor(0, spin, false)),
+                cre: Operator::Flavor(frozen.hs.flavor(0, spin, true)),
+                fermion: true,
             })
             .collect();
         let (equilibrium_ms, _) = once(|| {

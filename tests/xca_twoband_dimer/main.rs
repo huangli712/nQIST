@@ -265,6 +265,22 @@ fn kanamori_dimer_realtime_xca_nca_vs_ed() {
     );
 }
 
+/// Solver-selection parity: `Solver::Tci` at order 1 on the same
+/// real-time gates as `kanamori_dimer_realtime_nca_vs_ed`.
+/// Measured (release): the TTI drift 9.716e-8 (density) / 1.049e-7
+/// (kanamori), the J-quench error 5.787e-2 / 5.923e-2, the numbers of
+/// the native NCA.
+#[test]
+fn kanamori_dimer_realtime_tci_nca_vs_ed() {
+    check_kanamori_dimer_realtime_sel(
+        Solver::Tci,
+        1,
+        40,
+        NTAU,
+        RealtimeChecks::StationarityAndQuench,
+    );
+}
+
 /// Tier 2 gate: real-time OCA (order = 2) with the full dimer on the
 /// NCA grid - the same two legs as the NCA gate (no-quench
 /// stationarity for the density and the full-Kanamori variant, then
@@ -295,6 +311,31 @@ fn kanamori_dimer_realtime_xca_oca_vs_ed() {
         40,
         NTAU,
         RealtimeChecks::StationarityAndQuench,
+    );
+}
+
+/// `Solver::Tci` at order 2 in real time on the two-band Kanamori
+/// dimer (J quench), on the short grid `nt = 6, ntau = 24`: the
+/// quench leg alone (the stationarity drift at `ntau = 24` is a
+/// property of the imaginary-time grid, see
+/// `kanamori_dimer_realtime_oca_stationarity_converges_with_ntau`).
+/// Measured (release): 128.9 s, the worst |G - G_ed| density 2.482e-4
+/// / kanamori 3.083e-4 (budget 1.0e-3). The production grid is not
+/// gated: the equilibrium loop of `Solver::Tci` at order 2 takes
+/// 300-590 s per run at `ntau = 96` depending on the machine load, so
+/// the full gate there would take 25-60 minutes; the order-1 twin runs
+/// on the production grid.
+#[test]
+#[ignore = "heavy: two-band TCI(2) real-time dimer on the short grid (nt=6, ntau=24), about 2 min; run via scripts/heavy_gates.sh"]
+fn kanamori_dimer_realtime_tci_oca_vs_ed() {
+    check_kanamori_dimer_realtime_quench(
+        Solver::Tci,
+        2,
+        6,
+        24,
+        RealtimeChecks::Quench,
+        RtQuench::J,
+        1.0e-6,
     );
 }
 
@@ -935,11 +976,14 @@ fn check_kanamori_dimer_realtime_quench(
     // 5.57e-3 (5.86e-2 / 6.06e-2 before the statistics-sign fix and
     // while the gates passed an empty hybridization list), order 3 on
     // the chain evaluator 1.719e-5 / 1.681e-5 (nt = 6, ntau = 96,
-    // 2026-12-09). Orders >= 4 keep the pre-fix budget until measured.
-    let budget = match order {
-        1 => 7.0e-2,
-        2 => 1.0e-2,
-        3 => 1.0e-4,
+    // 2026-12-09). `Solver::Tci` at the order 2 on the short grid
+    // (nt = 6, ntau = 24, the J quench) measures 2.482e-4 / 3.083e-4.
+    // Orders >= 4 keep the pre-fix budget until measured.
+    let budget = match (sel, order) {
+        (Solver::Tci, 2) => 1.0e-3,
+        (_, 1) => 7.0e-2,
+        (_, 2) => 1.0e-2,
+        (_, 3) => 1.0e-4,
         _ => 7.0e-2,
     };
     assert!(
@@ -1041,6 +1085,74 @@ fn kanamori_dimer_nca_oca_vs_ed() {
         errors[1][0] < 1.0e-3 && errors[1][1] < 1.0e-3,
         "OCA: {errors:?}"
     );
+}
+
+/// `Solver::Tci` in equilibrium on the two-band Kanamori dimer at the
+/// orders 1 and 2: the same ED budgets as
+/// `kanamori_dimer_nca_oca_vs_ed`, and the parity with the native
+/// kernels of `Solver::Ppsc`. Measured (release): order 1 identical
+/// to the native NCA (`|Tci - Ppsc| = 0`, `|G - G_ed|` 1.021e-2 /
+/// 1.098e-2), order 2 `|Tci - Ppsc|` 1.234e-10 and `|G - G_ed|`
+/// 4.782e-4 / 6.723e-4; order 2 takes 296 s (the Matsubara loop of the
+/// chains and the rings of `Solver::Tci`, 7 iterations of 40-44 s at
+/// load 3.4; 590 s on a loaded machine) where the native OCA takes
+/// 10 s. HEAVY - run with
+/// `cargo test --release --test xca_twoband_dimer -- --ignored`.
+#[test]
+#[ignore = "heavy: ~5 min (two-band Kanamori, Solver::Tci at orders 1 and 2 in equilibrium); run via scripts/heavy_gates.sh"]
+#[allow(clippy::needless_range_loop)]
+fn kanamori_dimer_tci_nca_oca_vs_ed() {
+    use nqist::ed::{BathCoupling, EdReference};
+    use nqist::hamilton::LocalHamiltonian::TwoBandKanamori;
+    let hs = build(2, SectorClass::SpinResolved);
+    let ham = TwoBandKanamori {
+        mu: 0.0,
+        u: vec![U_HUB; NT + 2],
+        j: vec![J_HUND; NT + 2],
+        delta: vec![CRYSTAL; NT + 2],
+        bz: vec![0.0; NT + 2],
+    };
+    let bath = [
+        BathCoupling {
+            imp_mode: 0,
+            eps: EPS_B1,
+            v: V1,
+        },
+        BathCoupling {
+            imp_mode: 1,
+            eps: EPS_B2,
+            v: V2,
+        },
+    ];
+    let ed = EdReference::build(&ham, &hs, &bath, &[], BETA);
+    let dtau = BETA / NTAU as f64;
+    let ed_budget = [1.5e-2, 1.0e-3];
+    for (idx, &order) in [1usize, 2].iter().enumerate() {
+        let (t0, t1) = solve_twoband_ham(&ham, Solver::Tci, order, 200, V1, V2);
+        let (p0, p1) = solve_twoband_ham(&ham, Solver::Ppsc, order, 200, V1, V2);
+        let mut pair = 0.0f64;
+        let mut et = [0.0f64; 2];
+        for i in 1..NTAU {
+            let tau = dtau * i as f64;
+            let e0 = ed.greens_tau(0, tau);
+            let e1 = ed.greens_tau(1, tau);
+            pair = pair.max((t0[i] - p0[i]).abs()).max((t1[i] - p1[i]).abs());
+            et[0] = et[0].max((t0[i] - e0).abs());
+            et[1] = et[1].max((t1[i] - e1).abs());
+        }
+        println!(
+            "kanamori TCI order {order}: max |G-Ged| orb1 {:+.6e} orb2 {:+.6e}, |Tci-Ppsc| {pair:.3e}",
+            et[0], et[1]
+        );
+        assert!(
+            et[0] < ed_budget[idx] && et[1] < ed_budget[idx],
+            "TCI order {order}: {et:?}"
+        );
+        // Same approximation on both routes: the native kernels of
+        // the orders 1 and 2; measured 0 (order 1) and 1.234e-10
+        // (order 2).
+        assert!(pair < 1.0e-8, "order {order}: |Tci-Ppsc| {pair:.3e}");
+    }
 }
 
 /// Solver-selection parity on the same two-band Kanamori ED fixture:
@@ -1717,85 +1829,4 @@ fn density_dimer_xca_nca_oca_vs_exact() {
         );
         assert!(err[0] < budget && err[1] < budget, "XCA({order}): {err:?}");
     }
-}
-
-// --- temporary probe: TCI on the two-band Kanamori dimer against ED ---
-#[test]
-#[ignore = "temporary probe: TCI on the two-band Kanamori dimer against ED"]
-#[allow(clippy::needless_range_loop)]
-fn tmp_tci_twoband_kanamori_vs_ed() {
-    use nqist::ed::{BathCoupling, EdReference};
-    use nqist::hamilton::LocalHamiltonian::TwoBandKanamori;
-    let hs = build(2, SectorClass::SpinResolved);
-    let ham = TwoBandKanamori {
-        mu: 0.0,
-        u: vec![U_HUB; NT + 2],
-        j: vec![J_HUND; NT + 2],
-        delta: vec![CRYSTAL; NT + 2],
-        bz: vec![0.0; NT + 2],
-    };
-    let bath = [
-        BathCoupling {
-            imp_mode: 0,
-            eps: EPS_B1,
-            v: V1,
-        },
-        BathCoupling {
-            imp_mode: 1,
-            eps: EPS_B2,
-            v: V2,
-        },
-    ];
-    let ed = EdReference::build(&ham, &hs, &bath, &[], BETA);
-    let dtau = BETA / NTAU as f64;
-    for order in [1usize, 2] {
-        let (t0, t1) = solve_twoband_ham(&ham, Solver::Tci, order, 200, V1, V2);
-        let (p0, p1) = solve_twoband_ham(&ham, Solver::Ppsc, order, 200, V1, V2);
-        let mut et = [0.0f64; 2];
-        let mut ep = [0.0f64; 2];
-        let mut tp = 0.0f64;
-        for i in 1..NTAU {
-            let tau = dtau * i as f64;
-            let e0 = ed.greens_tau(0, tau);
-            let e1 = ed.greens_tau(1, tau);
-            et[0] = et[0].max((t0[i] - e0).abs());
-            et[1] = et[1].max((t1[i] - e1).abs());
-            ep[0] = ep[0].max((p0[i] - e0).abs());
-            ep[1] = ep[1].max((p1[i] - e1).abs());
-            tp = tp.max((t0[i] - p0[i]).abs()).max((t1[i] - p1[i]).abs());
-        }
-        println!(
-            "tmp TCI two-band order {order}: TCI-ED {:.6e} {:.6e}, Ppsc-ED {:.6e} {:.6e}, |TCI-Ppsc| {:.3e}",
-            et[0], et[1], ep[0], ep[1], tp
-        );
-    }
-}
-
-// --- temporary probe: TCI real-time two-band Kanamori at order 1 ---
-#[test]
-#[ignore = "temporary probe: TCI real-time two-band Kanamori at order 1"]
-fn tmp_tci_twoband_kanamori_realtime_order1() {
-    check_kanamori_dimer_realtime_sel(
-        Solver::Tci,
-        1,
-        40,
-        NTAU,
-        RealtimeChecks::StationarityAndQuench,
-    );
-}
-
-// --- temporary probe: TCI real-time two-band Kanamori at order 2 on a reduced grid ---
-#[test]
-#[ignore = "temporary probe: TCI real-time two-band Kanamori at order 2 (nt=6, ntau=24)"]
-fn tmp_tci_twoband_kanamori_realtime_order2() {
-    let tti = check_kanamori_dimer_realtime_quench(
-        Solver::Tci,
-        2,
-        6,
-        24,
-        RealtimeChecks::Quench,
-        RtQuench::J,
-        1.0e-6,
-    );
-    eprintln!("tmp TCI two-band order 2 realtime tti {tti:.3e}");
 }

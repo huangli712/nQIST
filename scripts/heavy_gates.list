@@ -4,6 +4,8 @@ gates=(
     "xca_twoband_dimer|kanamori_dimer_realtime_delta_quench_oca_vs_ed|7 min"
     "xca_twoband_dimer|kanamori_dimer_realtime_xca_oca_vs_ed|64 s (twin)"
     "xca_twoband_dimer|kanamori_dimer_realtime_oca_stationarity_converges_with_ntau|35 s (the stationarity drift against the imaginary-time grid)"
+    "xca_twoband_dimer|kanamori_dimer_realtime_tci_oca_vs_ed|2 min (two-band Kanamori, Solver::Tci at the second order in real time on the short grid nt=6, ntau=24, the J quench against ED)"
+    "xca_twoband_dimer|kanamori_dimer_tci_nca_oca_vs_ed|5 min (two-band Kanamori, Solver::Tci at the orders 1 and 2 in equilibrium against ED; the second order takes about 300 s)"
     "singleband_dimer|singleband_dimer_realtime_xca3_vs_ed|20 s (Xca(3) vs ED)"
     "singleband_dimer|singleband_dimer_realtime_xca4_vs_ed|17 min (Xca(4) vs ED)"
     "singleband_dimer|singleband_dimer_realtime_xca3_correlators_vs_ed|19 s (correlators of Xca(3) vs ED)"
@@ -14,6 +16,7 @@ gates=(
     "holstein_dimer|holstein_dimer_realtime_xca3_vs_ed|25 min (Xca(3) in real time with the phonon, the chain evaluator, vs ED)"
     "holstein_dimer|two_band_atom_realtime_xca2_density_phonon_vs_ed|4 min (Xca(2) in real time with the phonon on the total density of a two-band atom, the two-time kernel next to the chain evaluator and to ED)",
     "holstein_dimer|two_band_atom_realtime_native_oca_density_phonon_vs_ed|3 min (the native OCA(2), Solver::Ppsc, with the phonon on the total density of a two-band atom, in equilibrium and in real time, vs ED)"
+    "holstein_dimer|holstein_dimer_realtime_tci_oca_vs_ed|4 min (Solver::Tci(2) in real time with the phonon, the chains and the rings, vs ED)"
     "threeband_dimer|threeband_dimer_realtime_oca_vs_ed|90 min"
     "threeband_dimer|threeband_kanamori_realtime_bz_quench_oca_vs_ed|35 min"
     "threeband_dimer|threeband_kanamori_realtime_delta_quench_oca_vs_ed|35 min"

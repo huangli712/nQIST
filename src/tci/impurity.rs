@@ -11,11 +11,11 @@ use kadanoffbaym::types::{Contour, GreenTimeStep, MATSUBARA, Sign};
 
 use super::contour::{Path, Stored};
 use super::green::Green;
-use super::integrand::{Line, Pair, State};
+use super::integrand::{Line, Operator, Pair, State};
 use super::options::TciError;
 use super::solver::{rows, self_energies, write_rows};
 use super::weights::{StartUp, Weights};
-use crate::ppsc::nca::{GfVertex, Hybridization};
+use crate::ppsc::nca::{BosonBath, GfVertex, Hybridization};
 use crate::solver::ImpuritySolver;
 
 /// Reports an error of the integrals as the end of the step of
@@ -29,28 +29,31 @@ fn order(solver: &ImpuritySolver) -> NonZeroUsize {
     NonZeroUsize::new(solver.order).expect("Solver::Tci needs the order 1 or 2")
 }
 
-/// The premise of every step of `Solver::Tci`: no bosonic bath, its
-/// lines not being lines of the chains and the rings yet.
-fn no_boson(solver: &ImpuritySolver) {
-    assert!(
-        solver.boson.is_none(),
-        "Solver::Tci does not take a boson bath yet"
-    );
-}
-
-/// The hybridization channels of `pp_ints` as the lines of the chains and
-/// the rings: one line per forward fermion channel, the line covering
-/// both directions of the bath.
-fn lines<'a>(pp_ints: &[Hybridization<'a>]) -> Vec<Line<'a>> {
-    pp_ints
+/// The hybridization channels of `pp_ints` and the boson bath as the
+/// lines of the chains and the rings: one line per forward fermion
+/// channel and, for a bosonic bath, its free propagator with the
+/// diagonal vertex blocks; the enumeration covers both directions of
+/// every line.
+fn lines<'a>(pp_ints: &[Hybridization<'a>], boson: Option<&'a BosonBath>) -> Vec<Line<'a>> {
+    let mut out: Vec<Line<'a>> = pp_ints
         .iter()
         .filter(|h| h.fermion && !h.backward)
         .map(|h| Line {
             bath: h.delta,
-            ann: h.op_ann_fl,
-            cre: h.op_cre_fl,
+            ann: Operator::Flavor(h.op_ann_fl),
+            cre: Operator::Flavor(h.op_cre_fl),
+            fermion: true,
         })
-        .collect()
+        .collect();
+    if let Some(bath) = boson {
+        out.push(Line {
+            bath: &bath.d0,
+            ann: Operator::Diag(&bath.blocks),
+            cre: Operator::Diag(&bath.blocks),
+            fermion: false,
+        });
+    }
+    out
 }
 
 /// The propagators of `solver` as the chains and the rings read them.
@@ -98,12 +101,12 @@ fn rings<'a, 'p, 'l>(
 /// the real times, the rows beyond the first order. An integral that
 /// fails ends the step with a panic that names the solver family.
 pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hybridization<'_>]) {
-    no_boson(solver);
-    let lines = lines(pp_ints);
     let order = order(solver);
     if tstp == MATSUBARA {
-        let energies =
-            self_energies(solver, &lines, order, &solver.tci_options).unwrap_or_else(|e| stop(e));
+        let energies = {
+            let lines = lines(pp_ints, solver.boson.as_ref());
+            self_energies(solver, &lines, order, &solver.tci_options).unwrap_or_else(|e| stop(e))
+        };
         for (s, sector) in energies.iter().enumerate() {
             for (m, block) in sector.iter().enumerate() {
                 for (z, value) in solver.pp_sigma[s]
@@ -118,8 +121,10 @@ pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hy
         }
     } else {
         let n = tstp as usize;
-        let the_rows =
-            rows(solver, &lines, order, &solver.tci_options, n, n).unwrap_or_else(|e| stop(e));
+        let the_rows = {
+            let lines = lines(pp_ints, solver.boson.as_ref());
+            rows(solver, &lines, order, &solver.tci_options, n, n).unwrap_or_else(|e| stop(e))
+        };
         write_rows(solver, n, the_rows);
     }
 }
@@ -133,8 +138,7 @@ pub(crate) fn green_matsubara(
     verts: &[GfVertex],
     pp_ints: &[Hybridization<'_>],
 ) -> Vec<Vec<Complex>> {
-    no_boson(solver);
-    let lines = lines(pp_ints);
+    let lines = lines(pp_ints, solver.boson.as_ref());
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);
@@ -161,7 +165,6 @@ pub(crate) fn green_time_step(
     tstp: i64,
     pp_ints: &[Hybridization<'_>],
 ) -> Vec<GreenTimeStep> {
-    no_boson(solver);
     let (nt, ntau) = (solver.nt, solver.ntau);
     let contour = Contour::new(
         nt as i64,
@@ -171,7 +174,7 @@ pub(crate) fn green_time_step(
         nt as f64 * solver.h,
         solver.beta,
     );
-    let lines = lines(pp_ints);
+    let lines = lines(pp_ints, solver.boson.as_ref());
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);

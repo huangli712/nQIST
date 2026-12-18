@@ -99,7 +99,9 @@ pub enum Solver {
     /// Green's functions by the rings of the skeleton expansion of the
     /// hybridization on the stored propagators, the orders 1 and 2 on
     /// every component; the options of its integrals in
-    /// [`ImpuritySolver::tci_options`]. No boson bath yet.
+    /// [`ImpuritySolver::tci_options`]. The equilibrium and the
+    /// real-time steps take a bosonic bath too (the Holstein/Hirsch
+    /// line).
     Tci,
 }
 
@@ -197,7 +199,9 @@ pub struct ImpuritySolver {
     /// the NCA and OCA diagrams of `Solver::Ppsc` and the XCA diagrams
     /// under `Solver::Xca` at every order, in equilibrium and in real
     /// time (the two-time kernels of the orders 1 and 2 and the chain
-    /// evaluator of the orders >= 3 both take the boson lines).
+    /// evaluator of the orders >= 3 both take the boson lines), and
+    /// the chains and the rings of `Solver::Tci` in equilibrium and in
+    /// real time.
     pub boson: Option<crate::ppsc::nca::BosonBath>,
     /// Density matrix per time step (`rho[tstp + 1][sector]`).
     pub rho: Vec<Vec<DenseMat>>,
@@ -311,9 +315,10 @@ impl ImpuritySolver {
     ///   propagator and bath line as
     ///   stored too.
     /// - `Solver::Tci`: `order` 1 or 2, the chains and the rings of
-    ///   [`crate::tci`] on the stored propagators; the Matsubara steps by
-    ///   the integrals of Form S ([`Self::tci_options`]), the real-time
-    ///   rows by the rule of the grid.
+    ///   [`crate::tci`] on the stored propagators with fermionic and
+    ///   bosonic bath lines; the Matsubara steps by the integrals of
+    ///   Form S ([`Self::tci_options`]), the real-time rows by the rule
+    ///   of the grid.
     pub fn with_solver(
         nt: usize,
         ntau: usize,
@@ -350,7 +355,9 @@ impl ImpuritySolver {
     /// propagators and the diagonal vertex blocks; it contributes
     /// additional NCA/OCA/XCA diagrams to the pseudo-particle
     /// self-energies in [`Self::update_sigma`] and to the
-    /// equilibrium single-particle Green's function.
+    /// equilibrium single-particle Green's function, and the boson
+    /// lines of the chains and the rings of `Solver::Tci` in
+    /// equilibrium and in real time.
     ///
     /// The diagram builders feed BOTH the forward `d0` and the
     /// backward `d0_cc` boson channel of the vertex. For bosons those
