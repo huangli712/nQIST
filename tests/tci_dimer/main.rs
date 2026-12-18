@@ -1626,8 +1626,10 @@ fn the_rings_are_the_green_of_the_xca_engine() {
     // the order `level`, the rings of the orders up to `level`, times
     // `1/i`, are the Green's function the engine computed: the first
     // order is the closure of NCA, a product, and agrees exactly; the
-    // second one is integrated by the rule of the grid and agrees to the
-    // difference between that rule and the engine.
+    // second one is integrated by the rule of the grid, the stretches
+    // shorter than the window subdivided into `window` sub-intervals with
+    // the row of the window, and agrees to the engine to the rounding
+    // level.
     let case = named("steady");
     let grid = Grid::small();
     let order = |n: usize| std::num::NonZeroUsize::new(n).unwrap();
@@ -1650,7 +1652,7 @@ fn the_rings_are_the_green_of_the_xca_engine() {
         worst.push(worst_here);
     }
     assert!(worst[0] < 1e-9, "{worst:?}");
-    assert!(worst[1] < 1e-4, "{worst:?}");
+    assert!(worst[1] < 2e-9, "{worst:?}");
 }
 
 #[test]
@@ -1686,8 +1688,11 @@ fn the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one() {
     // anchor. The loop converges to the state of the XCA engine at the
     // second order to the tolerance of the integrals, and to the native
     // OCA to the difference of its quadratures. Measured (release): 8
-    // iterations; against the native OCA `3.8e-6`, against the engine
-    // `4.8e-6`, the two `9.7e-7` apart.
+    // iterations; against the native OCA `2.5e-10`, against the engine
+    // `9.7e-7`, the two `9.7e-7` apart. (The Green's function on the
+    // Matsubara axis takes the second order's ring with the subdivision
+    // of the short stretches too: before that, at the point 1 its
+    // trapezoid over one step stood `3.8e-6` from the native OCA.)
     let case = named("steady");
     let grid = Grid::small();
     let options = nqist::tci::forms::FormOptions {
@@ -2523,7 +2528,7 @@ fn every_order_of_the_skeletons_moves_toward_the_independent_references() {
     );
     // Measured on the steady dimer, the first order / the second one /
     // the second one subtracted: the self-energy 7.8e-3 / 7.2e-11 /
-    // 1.6e-2, the Green's function 2.1e-2 / 3.8e-6 / 4.1e-2, one row
+    // 1.6e-2, the Green's function 2.1e-2 / 5.1e-10 / 4.1e-2, one row
     // 2.0e-2 / 1.9e-12 / 3.9e-2: the second order subtracted leaves
     // twice the deviation of the first one.
     for (name, worst, limit, share) in [
@@ -3381,18 +3386,23 @@ fn the_tci_family_in_the_dmft_loop_of_nqist_at_the_first_order_is_the_native_nca
 
 /// The limits of gate C at the second order per quantity of
 /// [`THROUGH_DMFT`], above the measured deviations by a factor of four at
-/// least: measured on the release build `3.4e-5` for the local Green's
-/// function and the two baths, the deviation the Matsubara stage leaves,
-/// `5.9e-6` for the propagators and `4.9e-6` for the observables (`1.3e-4`
-/// and `1.4e-4` before the rings took the rows of the reference kernel).
-const WITHIN_DMFT: [f64; 5] = [1.5e-4, 1.5e-4, 1.5e-4, 3e-5, 2.5e-5];
+/// least: measured on the release build `5.7e-6` for the local Green's
+/// function and the two baths, `4.9e-6` for the propagators and `5.2e-6`
+/// for the observables (`3.4e-5`, `5.9e-6` and `4.9e-6` before the
+/// second-order Matsubara rings took the subdivision of the short
+/// stretches; `1.3e-4` and `1.4e-4` before the rings took the rows of
+/// the reference kernel).
+const WITHIN_DMFT: [f64; 5] = [2.5e-5, 2.5e-5, 2.5e-5, 2e-5, 2.5e-5];
 
 /// Gate C of the TCI family at the second order: `Solver::Tci` inside the
 /// DMFT loop of nQIST is the native OCA run of the same loop up to the
 /// discretizations of the kernels; the NCA run is not its reference.
-/// Measured (release): Gloc, Delta and Delta_cc 4.5e-5, 4.5e-5 and 4.7e-5,
-/// the propagators 1.3e-4, the observables 1.4e-4; the NCA run 1.5e-1 away
-/// in Gloc.
+/// Measured (release): Gloc, Delta and Delta_cc 5.7e-6, 5.7e-6 and 5.7e-6,
+/// the propagators 4.9e-6, the observables 5.2e-6; the NCA run 1.5e-1 away
+/// in Gloc. (`3.4e-5` for the local Green's function and the two baths,
+/// `5.9e-6` and `4.9e-6` before the second-order Matsubara rings took the
+/// subdivision of the short stretches; `1.3e-4` and `1.4e-4` before the
+/// rings took the rows of the reference kernel.)
 #[test]
 #[ignore = "release: Solver::Tci at the second order through the DMFT loop of nQIST against the native OCA, 65 s; registered in scripts/heavy_gates.list"]
 fn the_tci_family_in_the_dmft_loop_of_nqist_at_the_second_order_is_the_native_oca_run() {
@@ -3438,28 +3448,59 @@ fn the_tci_family_in_the_dmft_loop_of_nqist_at_the_second_order_is_the_native_oc
 /// The self-energy of the third order by the rule of the grid against the
 /// XCA engine on a frozen real-time state of the third order: the
 /// third-order term of the chains (`order 3` minus `order 2` of the same
-/// rule) against the third-order term the engine stores (its rows minus
-/// `order 2` of the chains on the same propagators), component by
-/// component and class of entries: off the start-up bands, next to the
-/// diagonal or at the far end of the imaginary axis, an end in the first
-/// steps, at equal times. Measured (release): the greater component
-/// 3.9e-8, 3.8e-7, 3.6e-8 and 4e-12 apart of terms 1.6e-5, 2.8e-7,
-/// 5.4e-5 and 0; the lesser one 6.3e-8, 6.2e-8, 2.6e-7 and 6.1e-8 of
-/// 9.1e-4, 9.0e-4, 9.3e-4 and 9.0e-4; the left mixing 8.1e-8, 1.5e-7 and
-/// 1.5e-7 of 2.2e-4, 5.5e-5 and 2.0e-4. The greater component next to
-/// the diagonal carries no information on the third order: at the
-/// distance of one step the chains give at most 4e-9 while the
-/// subtraction leaves up to 3.8e-7 on the side of the engine, as large as
-/// the difference of the two rules inside the band at the second order.
-/// A factor of the third order off by `i`, `-1` or `-i` would stand at
-/// least 1.4 times the term apart. The fourth order is still refused.
+/// rule) against the third-order term the engine stores (its row at the
+/// order 3 minus its row at the order 2, a fresh solver at the order 2 on
+/// the frozen propagators), component by component and class of entries:
+/// off the start-up bands, next to the diagonal or at the far end of the
+/// imaginary axis, an end in the first steps, at equal times. The chains
+/// of the third order run along the chain by a program in the order of
+/// the vertices, over an interval shorter than the window subdivided
+/// into `window` sub-intervals with the row of the window and the lines
+/// between read through the interpolation of the window. Measured
+/// (release): the greater component 5.6e-13, 4.9e-13, 1.5e-13 and 0
+/// apart of terms 1.6e-5, 2.8e-7, 5.4e-5 and 0; the lesser one 2.0e-11,
+/// 2.2e-11, 1.4e-11 and 2.3e-11 of 9.1e-4, 9.0e-4, 9.3e-4 and 9.0e-4;
+/// the left mixing 9.7e-13, 2.3e-12 and 1.4e-12 of 2.2e-4, 5.5e-5 and
+/// 2.0e-4. (Before the subdivision of the short intervals the distances
+/// were up to 1.5e-8, the second order's trapezoid over a stretch of one
+/// step.) A factor of the third order off by `i`, `-1` or `-i` would
+/// stand at least 1.4 times the term apart. The fourth order is still
+/// refused.
 #[test]
-#[ignore = "release: the third order by the rule of the grid on a frozen XCA state, 40 s; registered in scripts/heavy_gates.list"]
+#[ignore = "release: the third order by the rule of the grid on a frozen XCA state, about 12 s; registered in scripts/heavy_gates.list"]
 fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
     let grid = Grid::small();
     let case = named("steady");
     let frozen = freeze(&case, &grid, Solver::Xca, 3, &[]);
     let (lines, state) = primitive(&frozen);
+    // The engine's rows of the order 2 on the frozen propagators: the
+    // term of the third order the engine stores is its row at the order 3
+    // minus its row at the order 2.
+    let pairs = channels(&grid, &case);
+    let ints = fixture::hybridizations(&pairs, &frozen.hs);
+    let verts = fixture::vertices(&frozen.hs);
+    let mut second_run = nqist::solver::ImpuritySolver::with_solver(
+        grid.nt,
+        grid.ntau,
+        BETA,
+        grid.h,
+        grid.kt,
+        Solver::Xca,
+        2,
+        frozen.hs.clone(),
+        fixture::hamiltonian(&case, grid.nt),
+    );
+    second_run.pp_g = frozen.pp_g.clone();
+    second_run.pp_mu = frozen.pp_mu;
+    for step in (0..=grid.nt).rev() {
+        second_run.get_spgf(&verts, step as i64, &ints);
+        second_run.update_sigma(step as i64, &ints);
+    }
+    let again: Vec<&dyn Stored> = second_run
+        .pp_sigma
+        .iter()
+        .map(|p| p as &dyn Stored)
+        .collect();
     // Everything by the rule of the grid.
     let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
     let (second, third, fourth) = (
@@ -3491,9 +3532,9 @@ fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
     // third-order terms and the smallest term a class must show (0:
     // none); the left-mixing component has no entry at equal times.
     const WITHIN: [[[f64; 2]; 4]; 3] = [
-        [[2e-7, 1e-5], [2e-6, 0.0], [2e-7, 1e-5], [1e-9, 0.0]],
-        [[3e-7, 5e-4], [3e-7, 5e-4], [1e-6, 5e-4], [3e-7, 5e-4]],
-        [[4e-7, 1e-4], [7e-7, 1e-5], [7e-7, 1e-4], [0.0, 0.0]],
+        [[2.5e-12, 1e-5], [2e-12, 0.0], [6e-13, 1e-5], [1e-13, 0.0]],
+        [[1e-10, 5e-4], [1e-10, 5e-4], [6e-11, 5e-4], [1e-10, 5e-4]],
+        [[4e-12, 1e-4], [1e-11, 1e-5], [6e-12, 1e-4], [0.0, 0.0]],
     ];
     let (kt, ntau) = (grid.kt, grid.ntau);
     let on_the_real = |n: usize, j: usize| {
@@ -3539,7 +3580,10 @@ fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
                 sigma.greater(s, second, n, j).unwrap().get(0, 0),
                 sigma.greater(s, third, n, j).unwrap().get(0, 0),
             );
-            let (mine, theirs) = (chains_third - chains_second, above - chains_second);
+            let (mine, theirs) = (
+                chains_third - chains_second,
+                above - again[s].greater(Element::SCALAR, n, j),
+            );
             let class = on_the_real(n, j);
             println!(
                 "the greater component, the sector {s}, ({n}, {j}), the class {class}: the chains {mine}, the engine {theirs}"
@@ -3552,7 +3596,10 @@ fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
                 sigma.lesser(s, second, n, j).unwrap().get(0, 0),
                 sigma.lesser(s, third, n, j).unwrap().get(0, 0),
             );
-            let (mine, theirs) = (chains_third - chains_second, below - chains_second);
+            let (mine, theirs) = (
+                chains_third - chains_second,
+                below - again[s].lesser(Element::SCALAR, j, n),
+            );
             let class = on_the_real(n, j);
             println!(
                 "the lesser component, the sector {s}, ({n}, {j}), the class {class}: the chains {mine}, the engine {theirs}"
@@ -3572,7 +3619,10 @@ fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
                 sigma.left(s, second, n, m).unwrap().get(0, 0),
                 sigma.left(s, third, n, m).unwrap().get(0, 0),
             );
-            let (mine, theirs) = (chains_third - chains_second, mixed - chains_second);
+            let (mine, theirs) = (
+                chains_third - chains_second,
+                mixed - again[s].left(Element::SCALAR, n, m),
+            );
             let class = on_the_axis(n, m);
             println!(
                 "the left-mixing component, the sector {s}, ({n}, {m}), the class {class}: the chains {mine}, the engine {theirs}"
@@ -4000,30 +4050,38 @@ fn the_third_order_self_energy_on_the_unit_cube_is_the_xca_one() {
 /// the left-mixing component of the entries off the start-up bands, next
 /// to the diagonal or at the far end of the imaginary axis, with an end
 /// in the first steps and at equal times; on the equilibrium state the
-/// Matsubara component off the ends of the axis and next to them. The
+/// Matsubara component at the points 1, 2, 3, 4, 5, 10, 16, 32, 48 and 60. The
 /// rings of the orders `1..=3` of the library stand against the rows the
 /// engine stores, the term of the third order being the rings of the
 /// order 3 minus the ones of the order 2 on the same propagators. Every
 /// vertex of the third order lies on the nodes of its stretch with the
 /// phase of the reference kernel, `h` on the forward branch, `-h` on the
 /// backward one and `-i dtau` on the imaginary axis, and the library
-/// orders the points of the lines along the contour. The phases matter:
-/// with the ones the second order is written with, kept stretch by
-/// stretch, the rings of the third order stand the term of the third
-/// order away from the engine, the rings of different pins entering with
-/// the wrong sign.
-/// Measured (release): the greater component 3.1e-8, 2.5e-7, 8.5e-8 and
-/// 0 apart of terms of the third order 2.1e-3, 7.8e-4, 2.3e-3 and 0; the
-/// lesser one 1.8e-8, 6.4e-8, 1.1e-7 and 0 of 1.2e-3, 2.0e-4, 2.9e-3 and
-/// 0; the left mixing 3.6e-8, 3.4e-8 and 3.4e-8 of 2.0e-3, 1.3e-3 and
-/// 1.9e-3; the Matsubara component 3.3e-8 and 2.6e-8 of 2.1e-3 and
-/// 9.9e-4. The components of the third order vanish at the origin, the
-/// Matsubara one at the end of the imaginary axis too, and the left
-/// mixing there is `-i` times the Matsubara component at the mirrored
-/// point within 4.1e-9.
+/// orders the points of the lines along the contour; the sums run along
+/// the ring by a program in the order of the vertices, and over an
+/// interval shorter than the window the vertices run over `window`
+/// sub-intervals with the row of the window, the lines between them
+/// through the interpolation of the window. The phases matter: with the
+/// ones the second order is written with, kept stretch by stretch, the
+/// rings of the third order stand the term of the third order away from
+/// the engine, the rings of different pins entering with the wrong sign.
+/// Measured (release): the greater component 3.4e-11, 9.8e-12, 2.0e-11
+/// and 0 apart of terms of the third order 2.1e-3, 7.8e-4, 2.3e-3 and 0;
+/// the lesser one 3.3e-11, 5.1e-12, 6.9e-11 and 0 of 1.2e-3, 2.0e-4, 2.9e-3
+/// and 0; the left mixing 4.3e-11, 5.1e-11 and 3.4e-11 of 2.0e-3, 1.3e-3
+/// and 1.9e-3; the Matsubara component 6.5e-10 off the band and 5.6e-10
+/// next to it, at the points 1 to 4 and 60, of 2.1e-3 and 9.9e-4.
+/// (Before the subdivision of the short intervals the distances were
+/// 1e-8..2.5e-7, the outlier of the second order's trapezoid over the
+/// stretches of one step; the second order's Matsubara integrals take
+/// the subdivision too, their outlier at the point 1 falling from 3.8e-6
+/// to 5.0e-10.) The components of the third order vanish at
+/// the origin, the Matsubara one at the end of the imaginary axis too,
+/// and the left mixing there is `-i` times the Matsubara component at the
+/// mirrored point within 4.1e-9.
 /// The fourth order is refused on every component.
 #[test]
-#[ignore = "release: the rings of the third order on frozen XCA states, about 50 s; registered in scripts/heavy_gates.list"]
+#[ignore = "release: the rings of the third order on frozen XCA states, about 9 s; registered in scripts/heavy_gates.list"]
 fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
     let grid = Grid::small();
     let case = named("steady");
@@ -4069,10 +4127,10 @@ fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
     // equal times, the Matsubara component none in the first steps or at
     // equal times.
     const WITHIN: [[[f64; 2]; 4]; 4] = [
-        [[1e-7, 1e-4], [1e-6, 1e-4], [5e-7, 1e-4], [1e-9, 0.0]],
-        [[1e-7, 1e-4], [5e-7, 1e-4], [4e-7, 1e-4], [1e-9, 0.0]],
-        [[2e-7, 5e-4], [2e-7, 5e-4], [2e-7, 5e-4], [0.0, 0.0]],
-        [[2e-7, 5e-4], [2e-7, 5e-4], [0.0, 0.0], [0.0, 0.0]],
+        [[1.5e-10, 1e-4], [5e-11, 1e-4], [1e-10, 1e-4], [1e-12, 0.0]],
+        [[1.5e-10, 1e-4], [3e-11, 1e-4], [3e-10, 1e-4], [1e-12, 0.0]],
+        [[2e-10, 5e-4], [2e-10, 5e-4], [1.5e-10, 5e-4], [0.0, 0.0]],
+        [[2e-9, 5e-4], [1e-9, 5e-4], [0.0, 0.0], [0.0, 0.0]],
     ];
     let (kt, ntau) = (grid.kt, grid.ntau);
     let on_the_real = |n: usize, j: usize| {
@@ -4211,7 +4269,7 @@ fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
                 size(left + mirrored)
             );
             assert!(
-                size(left + mirrored) < 1e-7,
+                size(left + mirrored) < 2e-8,
                 "the left mixing at the origin, the third order, the sector {s}, k {k}: {:.3e} apart",
                 size(left + mirrored)
             );
@@ -4222,7 +4280,7 @@ fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
     let (lines, state) = primitive(&axis);
     let axis_rings = green_of(&lines, &state, &grid);
     for s in 0..2 {
-        for m in [5usize, 10, 16, 32, 48, 60] {
+        for m in [1usize, 2, 3, 4, 5, 10, 16, 32, 48, 60] {
             let class = if m < kt || ntau - m < kt { NEAR } else { OFF };
             report(
                 3,
@@ -4253,350 +4311,4 @@ fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
             );
         }
     }
-}
-
-// --- a temporary probe: the pure third order next to the diagonal and in the start window ---
-
-/// A temporary probe (not a gate): the third-order term of the rings and
-/// of the chains of the TCI against the one of the XCA engine on the same
-/// propagators, next to the diagonal, at equal times and in the rows of
-/// the start window. The engine's term is its row at the order 3 minus
-/// its row at the orders 1 and 2, both taken on the frozen propagators:
-/// the frozen rows against the rows of a fresh solver that carries the
-/// propagators at the order 2. A fresh solver at the order 3 has to
-/// reproduce the frozen rows first.
-#[test]
-#[ignore = "a temporary probe, release, about 15 min"]
-fn tmp_the_pure_third_order_next_to_the_diagonal_and_in_the_window() {
-    let grid = Grid::small();
-    let case = named("steady");
-    let every: Vec<usize> = (0..=grid.nt).collect();
-    let frozen = freeze(&case, &grid, Solver::Xca, 3, &every);
-    let (lines, state) = primitive(&frozen);
-    let rings = green_of(&lines, &state, &grid);
-    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
-    let (second, third) = (
-        std::num::NonZeroUsize::new(2).unwrap(),
-        std::num::NonZeroUsize::new(3).unwrap(),
-    );
-    let pairs = channels(&grid, &case);
-    let ints = fixture::hybridizations(&pairs, &frozen.hs);
-    let verts = fixture::vertices(&frozen.hs);
-    let (nt, ntau, kt) = (grid.nt, grid.ntau, grid.kt);
-    // A fresh solver of the engine at `order` on the frozen propagators.
-    let engine = |order: usize| {
-        let mut run = nqist::solver::ImpuritySolver::with_solver(
-            nt,
-            ntau,
-            BETA,
-            grid.h,
-            kt,
-            Solver::Xca,
-            order,
-            frozen.hs.clone(),
-            fixture::hamiltonian(&case, nt),
-        );
-        run.pp_g = frozen.pp_g.clone();
-        run.pp_mu = frozen.pp_mu;
-        run
-    };
-    // The self-check: a fresh solver at the order 3 gives the frozen rows.
-    {
-        let mut same = engine(3);
-        let mut worst = 0.0f64;
-        for n in [nt, 10, 3, 0] {
-            let gf = same.get_spgf(&verts, n as i64, &ints);
-            for mode in 0..2 {
-                for j in 0..=n {
-                    worst = worst.max(size(
-                        gf[mode].ret.raw_block_at(n as i64, j as i64)[0]
-                            - frozen.green[mode].ret(n)[j],
-                    ));
-                    worst = worst.max(size(
-                        gf[mode].less.raw_block_at(j as i64, n as i64)[0]
-                            - frozen.green[mode].less(n)[j],
-                    ));
-                }
-                for m in 0..=ntau {
-                    worst = worst.max(size(
-                        gf[mode].lmix.raw_block_at(0, m as i64)[0]
-                            - frozen.green[mode].left(n)[m],
-                    ));
-                }
-            }
-            same.update_sigma(n as i64, &ints);
-            for s in 0..frozen.hs.ns() {
-                let (again, kept): (&dyn Stored, &dyn Stored) =
-                    (&same.pp_sigma[s], &frozen.pp_sigma[s]);
-                for j in 0..=n {
-                    worst = worst.max(size(
-                        again.greater(Element::SCALAR, n, j)
-                            - kept.greater(Element::SCALAR, n, j),
-                    ));
-                    worst = worst.max(size(
-                        again.lesser(Element::SCALAR, j, n)
-                            - kept.lesser(Element::SCALAR, j, n),
-                    ));
-                }
-                for m in [0usize, 1, 5, 32, 60, ntau] {
-                    worst = worst.max(size(
-                        again.left(Element::SCALAR, n, m) - kept.left(Element::SCALAR, n, m),
-                    ));
-                }
-            }
-        }
-        println!(
-            "the self-check: a fresh solver at the order 3 on the frozen propagators stands with the frozen rows of the Green's function and of the self-energy to {worst:.3e}"
-        );
-        assert!(
-            worst < 1e-10,
-            "the fresh solver misses the frozen rows: {worst:.3e}"
-        );
-    }
-    // The rows of the orders 1 and 2 by the engine on the frozen
-    // propagators, from the last step down, as the frozen rows were taken.
-    let mut second_run = engine(2);
-    let mut rows: Vec<(Vec<Complex>, Vec<Complex>, Vec<Complex>)> = Vec::new();
-    for n in (0..=nt).rev() {
-        let gf = second_run.get_spgf(&verts, n as i64, &ints);
-        rows.push((
-            (0..=n)
-                .map(|j| gf[0].ret.raw_block_at(n as i64, j as i64)[0])
-                .collect(),
-            (0..=n)
-                .map(|j| gf[0].less.raw_block_at(j as i64, n as i64)[0])
-                .collect(),
-            (0..=ntau)
-                .map(|m| gf[0].lmix.raw_block_at(0, m as i64)[0])
-                .collect(),
-        ));
-        second_run.update_sigma(n as i64, &ints);
-    }
-    rows.reverse();
-    let kept: Vec<&dyn Stored> = frozen
-        .pp_sigma
-        .iter()
-        .map(|p| p as &dyn Stored)
-        .collect();
-    let again: Vec<&dyn Stored> = second_run
-        .pp_sigma
-        .iter()
-        .map(|p| p as &dyn Stored)
-        .collect();
-    // The class of an entry of the real times: off the band, next to the
-    // diagonal, at equal times, an end in the first steps, a row of the
-    // start window; the left mixing lies off the ends of the axis or at
-    // them.
-    let class = |n: usize, j: usize| {
-        if n < kt {
-            4
-        } else if n == j {
-            2
-        } else if j < kt {
-            3
-        } else if n - j < kt {
-            1
-        } else {
-            0
-        }
-    };
-    // Per component (the greater, the lesser) and class: the largest
-    // third-order term and the largest distance of the two; the left
-    // mixing in the last two slots of the greater component.
-    fn see(seen: &mut [[f64; 2]; 14], component: usize, kind: usize, mine: Complex, theirs: Complex) {
-        let slot = &mut seen[7 * component + kind];
-        slot[0] = slot[0].max(size(mine));
-        slot[1] = slot[1].max(size(mine - theirs));
-    }
-    fn summary(seen: &[[f64; 2]; 14], what: &str, s: usize, n: usize) {
-        let at = |a: usize, k: usize| {
-            format!("{:.3e} of {:.3e}", seen[7 * a + k][1], seen[7 * a + k][0])
-        };
-        println!(
-            "{what}, the sector {s}, the row {n}: the greater {} off the band, {} next to the diagonal, {} at equal times, {} in the first steps, {} in the window; the lesser {} off, {} next to it, {} at equal times, {} in the first steps, {} in the window; the left mixing {} off the ends of the axis, {} at them",
-            at(0, 0),
-            at(0, 1),
-            at(0, 2),
-            at(0, 3),
-            at(0, 4),
-            at(1, 0),
-            at(1, 1),
-            at(1, 2),
-            at(1, 3),
-            at(1, 4),
-            at(0, 5),
-            at(0, 6)
-        );
-    }
-    let mut seen = [[0.0f64; 2]; 14];
-    println!(
-        "the rings at the start: load {}",
-        std::fs::read_to_string("/proc/loadavg")
-            .unwrap_or_default()
-            .trim()
-    );
-    for n in [nt, 15, 14, 13, 12, 10, 6, 5, 3, 1, 0] {
-        seen.fill([0.0; 2]);
-        for j in (0..=n).rev() {
-            let (above, below) = (
-                rings.greater(0, third, n, j).unwrap() - rings.greater(0, second, n, j).unwrap(),
-                rings.lesser(0, third, n, j).unwrap() - rings.lesser(0, second, n, j).unwrap(),
-            );
-            let (their_above, their_below) = (
-                (frozen.green[0].ret(n)[j] - rows[n].0[j])
-                    - (frozen.green[0].less(n)[j] - rows[n].1[j]).conj(),
-                frozen.green[0].less(n)[j] - rows[n].1[j],
-            );
-            let kind = class(n, j);
-            see(&mut seen, 0, kind, above, their_above);
-            see(&mut seen, 1, kind, below, their_below);
-            println!(
-                "the rings, ({n}, {j}): the greater {above}, the engine {their_above}, {:.3e} apart; the lesser {below}, the engine {their_below}, {:.3e} apart",
-                size(above - their_above),
-                size(below - their_below)
-            );
-        }
-        for m in [0usize, 1, 2, 4, 5, 32, 59, 60, 63, ntau] {
-            let mine =
-                rings.left(0, third, n, m).unwrap() - rings.left(0, second, n, m).unwrap();
-            let theirs = frozen.green[0].left(n)[m] - rows[n].2[m];
-            let kind = 5 + usize::from(m < kt || ntau - m < kt);
-            see(&mut seen, 0, kind, mine, theirs);
-            println!(
-                "the rings, ({n}, {m}) on the axis: the left mixing {mine}, the engine {theirs}, {:.3e} apart",
-                size(mine - theirs)
-            );
-        }
-        summary(&seen, "the rings", 0, n);
-    }
-    for s in 0..frozen.hs.ns() {
-        for n in [nt, 13, 12, 6, 5, 3, 1, 0] {
-            seen.fill([0.0; 2]);
-            for j in (n.saturating_sub(kt)..=n).rev() {
-                let (above, below) = (
-                    sigma.greater(s, third, n, j).unwrap().get(0, 0)
-                        - sigma.greater(s, second, n, j).unwrap().get(0, 0),
-                    sigma.lesser(s, third, n, j).unwrap().get(0, 0)
-                        - sigma.lesser(s, second, n, j).unwrap().get(0, 0),
-                );
-                let (their_above, their_below) = (
-                    kept[s].greater(Element::SCALAR, n, j)
-                        - again[s].greater(Element::SCALAR, n, j),
-                    kept[s].lesser(Element::SCALAR, j, n)
-                        - again[s].lesser(Element::SCALAR, j, n),
-                );
-                let kind = class(n, j);
-                see(&mut seen, 0, kind, above, their_above);
-                see(&mut seen, 1, kind, below, their_below);
-                println!(
-                    "the chains, the sector {s}, ({n}, {j}): the greater {above}, the engine {their_above}, {:.3e} apart; the lesser {below}, the engine {their_below}, {:.3e} apart",
-                    size(above - their_above),
-                    size(below - their_below)
-                );
-            }
-            for m in [1usize, 2, 5, 32, 60, 63] {
-                let mine = sigma.left(s, third, n, m).unwrap().get(0, 0)
-                    - sigma.left(s, second, n, m).unwrap().get(0, 0);
-                let theirs =
-                    kept[s].left(Element::SCALAR, n, m) - again[s].left(Element::SCALAR, n, m);
-                let kind = 5 + usize::from(m < kt || ntau - m < kt);
-                see(&mut seen, 0, kind, mine, theirs);
-                println!(
-                    "the chains, the sector {s}, ({n}, {m}) on the axis: the left mixing {mine}, the engine {theirs}, {:.3e} apart",
-                    size(mine - theirs)
-                );
-            }
-            summary(&seen, "the chains", s, n);
-        }
-    }
-}
-
-// --- a temporary probe: the cost of a row at the third order ---
-
-/// A temporary probe (not a gate): the wall time of one row of the rings
-/// and of the chains at the orders 2 and 3 on the frozen state of the step
-/// 16 of the small grid (17 entries of the greater and of the lesser
-/// component, 65 of the left mixing; the chains in every sector), and the
-/// peak resident memory of the process.
-#[test]
-#[ignore = "a temporary probe, release, about 10 min"]
-fn tmp_the_cost_of_a_row_at_the_third_order() {
-    let grid = Grid::small();
-    let case = named("steady");
-    let frozen = freeze(&case, &grid, Solver::Xca, 3, &[grid.nt]);
-    let (lines, state) = primitive(&frozen);
-    let rings = green_of(&lines, &state, &grid);
-    let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
-    let (nt, ntau) = (grid.nt, grid.ntau);
-    println!(
-        "the cost of a row at the start: load {}",
-        std::fs::read_to_string("/proc/loadavg")
-            .unwrap_or_default()
-            .trim()
-    );
-    let high_water = || {
-        std::fs::read_to_string("/proc/self/status")
-            .unwrap_or_default()
-            .lines()
-            .find(|line| line.starts_with("VmHWM:"))
-            .unwrap_or("VmHWM: not read")
-            .to_string()
-    };
-    let mut total = Complex::ZERO;
-    for (at, name) in [(2usize, "the order 2"), (3, "the order 3")] {
-        let order = std::num::NonZeroUsize::new(at).unwrap();
-        let started = std::time::Instant::now();
-        for j in 0..=nt {
-            total += rings.greater(0, order, nt, j).unwrap();
-        }
-        let greater = started.elapsed().as_secs_f64();
-        let started = std::time::Instant::now();
-        for j in 0..=nt {
-            total += rings.lesser(0, order, nt, j).unwrap();
-        }
-        let lesser = started.elapsed().as_secs_f64();
-        let started = std::time::Instant::now();
-        for m in 0..=ntau {
-            total += rings.left(0, order, nt, m).unwrap();
-        }
-        let left = started.elapsed().as_secs_f64();
-        println!(
-            "{name}, the rings, the row {nt}: the greater {} entries in {greater:.1} s, the lesser {} entries in {lesser:.1} s, the left mixing {} points in {left:.1} s; the row in {:.1} s",
-            nt + 1,
-            nt + 1,
-            ntau + 1,
-            greater + lesser + left
-        );
-        let started = std::time::Instant::now();
-        for s in 0..state.hs.ns() {
-            for j in 0..=nt {
-                total += sigma.greater(s, order, nt, j).unwrap().get(0, 0);
-            }
-        }
-        let greater = started.elapsed().as_secs_f64();
-        let started = std::time::Instant::now();
-        for s in 0..state.hs.ns() {
-            for j in 0..=nt {
-                total += sigma.lesser(s, order, nt, j).unwrap().get(0, 0);
-            }
-        }
-        let lesser = started.elapsed().as_secs_f64();
-        let started = std::time::Instant::now();
-        for s in 0..state.hs.ns() {
-            for m in 0..=ntau {
-                total += sigma.left(s, order, nt, m).unwrap().get(0, 0);
-            }
-        }
-        let left = started.elapsed().as_secs_f64();
-        println!(
-            "{name}, the chains in {} sectors, the row {nt}: the greater {} entries in {greater:.1} s, the lesser {} entries in {lesser:.1} s, the left mixing {} points in {left:.1} s; the row in {:.1} s",
-            state.hs.ns(),
-            state.hs.ns() * (nt + 1),
-            state.hs.ns() * (nt + 1),
-            state.hs.ns() * (ntau + 1),
-            greater + lesser + left
-        );
-        println!("{name}: {}", high_water());
-    }
-    assert!(size(total) > 0.0);
 }

@@ -1,0 +1,13 @@
+mode=eq
+t1=1
+t2=0.25
+beta=40
+u_eq=2.75
+j_eq=0.6875
+nt=8
+ntau=256
+order=1
+eq_converged=true
+eq_iterations=122
+eq_err=9.5810993128e-7
+elapsed_s=25.167

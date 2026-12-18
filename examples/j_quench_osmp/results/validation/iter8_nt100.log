@@ -1,0 +1,2 @@
+eq: n1=1.00000000e0 n2=1.00000000e0 d1=8.72762381e-2 d2=2.97969673e-3 a0_1=2.14319894e-1 a0_2=6.33878742e-8 conv=true iters=139 err=9.339e-7
+quench: eq_conv=true start_conv=true start_err=2.609e-7 elapsed=79.2s

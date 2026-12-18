@@ -1,0 +1,4 @@
+
+thread 'main' (1995384) panicked at src/xca/impurity.rs:301:37:
+Solver::Xca: the pseudo-particle self-consistency did not converge in 150 iterations (max |G_new - G| = 6.955130551117295e-4; the last five: 6.955130551117295e-4 (eta +0.213782116), 1.341658262684342e-3 (eta +0.213786860), 1.8035091463503572e-3 (eta +0.213746538), 7.029623601434998e-4 (eta +0.213808858), 5.902468748842371e-4 (eta +0.213799399))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

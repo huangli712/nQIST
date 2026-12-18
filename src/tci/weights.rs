@@ -20,6 +20,8 @@ use kadanoffbaym::weights::Integrator;
 /// interval shorter than it would be its start-up rows, whose nodes
 /// reach beyond the interval, where a nested integral cannot follow them.
 pub struct Weights {
+    /// The window, the order of the Gregory weights.
+    window: usize,
     /// The weights of the intervals of `0..=longest` steps:
     /// `rows[length][j]` weighs the node `j` of the interval of `length`
     /// steps.
@@ -33,13 +35,50 @@ impl Weights {
     pub fn new(window: usize, longest: usize) -> Self {
         let window = window.clamp(1, 5);
         let rows = (0..=longest).map(|length| row(window, length)).collect();
-        Self { rows }
+        Self { window, rows }
     }
 
     /// The weight of the node `j` of the interval of `length` steps, for
     /// `j <= length <= longest`.
     pub fn at(&self, length: usize, j: usize) -> f64 {
         self.rows[length][j]
+    }
+
+    /// The window.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Fills `out` with the nodes and the weights, in the units of the
+    /// step, of the integral of a vertex over an interval of the grid of
+    /// the length `length` from the distance `from` up to its end: over an
+    /// interval of the grid at least the window long the row of the grid
+    /// over its nodes; over a shorter one (or one off the grid) the
+    /// interval is subdivided into `window` sub-intervals with the row of
+    /// the window. Nodes of weight zero are left out.
+    pub(crate) fn nodes(&self, out: &mut Vec<(f64, f64)>, length: f64, from: f64) {
+        out.clear();
+        let span = length - from;
+        if span <= 0.0 {
+            return;
+        }
+        let steps = span as usize;
+        if span == steps as f64 && steps >= self.window {
+            for i in 0..=steps {
+                let weight = self.at(steps, i);
+                if weight != 0.0 {
+                    out.push((from + i as f64, weight));
+                }
+            }
+        } else {
+            let part = span / self.window as f64;
+            for i in 0..=self.window {
+                let weight = self.at(self.window, i) * part;
+                if weight != 0.0 {
+                    out.push((from + i as f64 * part, weight));
+                }
+            }
+        }
     }
 }
 

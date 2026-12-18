@@ -44,6 +44,7 @@ use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
 
 use super::contour::{Element, OnPath, Path, Point, Stored};
+use super::interp::{Site, Smooth};
 use crate::hilbert::HilbertSpace;
 use crate::skeleton::{self, Vertex};
 
@@ -647,15 +648,15 @@ fn block<R: Reader>(
 
 /// A matrix by its row-major elements and its number of columns.
 #[derive(Clone, Copy)]
-struct Flat<'a> {
-    elements: &'a [Complex],
-    cols: usize,
+pub(crate) struct Flat<'a> {
+    pub(crate) elements: &'a [Complex],
+    pub(crate) cols: usize,
 }
 
 /// `left · right` into `out`, element by element the operations of
 /// `DenseMat::mat_mul` in its order: a zero element of the left factor
 /// takes no product, as it does not there.
-fn multiply(out: &mut [Complex], left: Flat<'_>, right: Flat<'_>) {
+pub(crate) fn multiply(out: &mut [Complex], left: Flat<'_>, right: Flat<'_>) {
     let (k, m) = (left.cols, right.cols);
     let n = left.elements.len() / k;
     out[..n * m].fill(Complex::ZERO);
@@ -674,6 +675,120 @@ fn multiply(out: &mut [Complex], left: Flat<'_>, right: Flat<'_>) {
             }
         }
     }
+}
+
+/// Whether the point `a` is not earlier than the point `b` for a line
+/// read at the sites `a` and `b`: by the contour order when they differ
+/// and as `flag` says at one point.
+pub(crate) fn later_of(smooth: &Smooth, a: Site, b: Site, flag: bool) -> bool {
+    if smooth.same(a, b) {
+        flag
+    } else {
+        smooth.later(a, b)
+    }
+}
+
+/// The element `at` of the two-time function `stored` at the sites `a`
+/// and `b`, `a` not earlier than `b` when `later`: directly at the grid
+/// points, off the grid through the interpolation of `smooth`.
+pub(crate) fn read_at(
+    smooth: &Smooth,
+    stored: &dyn Stored,
+    at: Element,
+    a: Site,
+    b: Site,
+    later: bool,
+) -> Complex {
+    let integral = |s: Site| s.time >= 0.0 && s.time.fract() == 0.0;
+    if integral(a) && integral(b) {
+        let point = |s: Site| Point {
+            branch: s.branch,
+            index: s.time as usize,
+        };
+        OnPath::new(stored, at, smooth.path()).ordered(point(a), point(b), later)
+    } else {
+        smooth.ordered(stored, at, a, b, later)
+    }
+}
+
+/// The scalar line `stored` at the sites `a` and `b`, `a` not earlier
+/// than `b` when `later`.
+pub(crate) fn read_line(
+    smooth: &Smooth,
+    stored: &dyn Stored,
+    a: Site,
+    b: Site,
+    later: bool,
+) -> Complex {
+    read_at(smooth, stored, Element::SCALAR, a, b, later)
+}
+
+/// The block of the propagator of a sector of the dimension `dim` at the
+/// sites `a` (first) and `b`, the first one not earlier when `later`,
+/// into `out` in row-major order.
+pub(crate) fn read_block(
+    smooth: &Smooth,
+    propagator: &dyn Stored,
+    dim: usize,
+    a: Site,
+    b: Site,
+    later: bool,
+    out: &mut Vec<Complex>,
+) {
+    out.clear();
+    out.reserve(dim * dim);
+    for row in 0..dim {
+        for col in 0..dim {
+            out.push(read_at(
+                smooth,
+                propagator,
+                Element { row, col },
+                a,
+                b,
+                later,
+            ));
+        }
+    }
+}
+
+/// `out = op · block · value` for matrices in row-major order: `block` is
+/// `block_dim` by `block_dim`, `value` has `cols` columns and as many
+/// rows as `block`, `op` left-multiplies their product; `scratch` holds
+/// the intermediate.
+pub(crate) fn step(
+    out: &mut Vec<Complex>,
+    value: &[Complex],
+    block: &[Complex],
+    block_dim: usize,
+    op: &DenseMat,
+    cols: usize,
+    scratch: &mut Vec<Complex>,
+) {
+    scratch.resize(block_dim * cols, Complex::ZERO);
+    multiply(
+        scratch,
+        Flat {
+            elements: block,
+            cols: block_dim,
+        },
+        Flat {
+            elements: value,
+            cols,
+        },
+    );
+    let rows = op.nrows();
+    out.resize(rows * cols, Complex::ZERO);
+    multiply(
+        out,
+        Flat {
+            elements: op.raw(),
+            cols: op.ncols(),
+        },
+        Flat {
+            elements: scratch,
+            cols,
+        },
+    );
 }
 
 /// What a level of [`Nested`] holds for every chain.

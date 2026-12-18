@@ -8,7 +8,10 @@ use std::num::NonZeroUsize;
 use kadanoffbaym::complex::Complex;
 
 use super::contour::{Branch, Element, OnPath, Path, Point, Stored};
-use super::integrand::{Coincident, Line, OnGrid, Pair, Reader, Ring, State, green};
+use super::integrand::{
+    Coincident, Flat, Line, OnGrid, Pair, Reader, Ring, State, green, later_of, multiply,
+    read_block, read_line, step,
+};
 use super::interp::{Site, Smooth, lagrange};
 use super::options::TciError;
 use super::weights::{StartUp, Weights};
@@ -211,52 +214,75 @@ impl Reader for Warmed {
     }
 }
 
-/// The lines of a ring read as the reference kernel of nQIST reads the
-/// factors of its formula from the third order on: whether the first
-/// point of a line is not earlier than its second one follows the
-/// positions of their points along the contour and, at one point, the
-/// ranks the ring gives its vertices.
+/// A stretch of the route of the vertices on one side of the vertex
+/// annihilation of a ring: its branch, the time of its first point along
+/// the route and its length in the steps of the grid, the measure of a
+/// step with the phase of the reference kernel, and whether it lies
+/// behind the wrap of the contour order along the route.
 #[derive(Clone, Copy)]
-struct Routed(Path);
-
-impl Reader for Routed {
-    type Site = (Point, u8);
-
-    fn same(&self, a: Self::Site, b: Self::Site) -> bool {
-        OnGrid::new(self.0).same(a.0, b.0)
-    }
-
-    fn later(&self, a: Self::Site, b: Self::Site) -> bool {
-        (self.0.order(a.0), a.1) > (self.0.order(b.0), b.1)
-    }
-
-    fn ordered(
-        &self,
-        stored: &dyn Stored,
-        at: Element,
-        z1: Self::Site,
-        z2: Self::Site,
-        later: bool,
-    ) -> Complex {
-        OnPath::new(stored, at, self.0).ordered(z1.0, z2.0, later)
-    }
-}
-
-/// A stretch of the route of the vertices of one side of the pin of a
-/// ring, in the order of the route.
-struct Stretch {
-    /// The points of the stretch.
-    points: Vec<Point>,
-    /// The measure of a step of the stretch, the phase of the reference
-    /// kernel included.
+struct Leg {
+    branch: Branch,
+    first: f64,
+    length: f64,
     measure: Complex,
+    wrapped: bool,
 }
 
-/// The site of a vertex of a ring on a route: its point and its rank.
-type Place = (Point, u8);
+impl Leg {
+    /// The site of the stretch at the distance `x` along the route.
+    fn site(&self, x: f64) -> Site {
+        let time = match self.branch {
+            Branch::Backward => self.first - x,
+            _ => self.first + x,
+        };
+        Site {
+            branch: self.branch,
+            time,
+        }
+    }
+}
 
-/// What evaluates a ring once the vertices of a group are placed.
-type Leaf<'a> = &'a mut dyn FnMut(&mut [Place]) -> Complex;
+/// The place of a vertex of a ring in the program of the third order:
+/// the stretch of its route and the distance along it, in the bits of the
+/// coordinate.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    leg: u8,
+    bits: u64,
+}
+
+/// No place: a vertex the state does not remember.
+const NO_PLACE: Place = Place {
+    leg: u8::MAX,
+    bits: 0,
+};
+
+/// The memory of the program along a ring of the third order: the vertex
+/// where the contour order of the sites starts, the side of the vertex
+/// creation (the left mixing), and the places of the vertices the later
+/// factors need: the vertex before, then the first ends of the open
+/// chords in their order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Memory {
+    start: u8,
+    side: u8,
+    places: [Place; 3],
+}
+
+/// The bits of a coordinate, zero normalized.
+fn bits(x: f64) -> u64 {
+    if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+/// A site of the contour.
+fn site(branch: Branch, time: f64) -> Site {
+    Site { branch, time }
+}
+
+/// The site of a place on the route.
+fn site_of(route: &[Leg], place: Place) -> Site {
+    route[place.leg as usize].site(f64::from_bits(place.bits))
+}
 
 impl Green<'_, '_, '_> {
     /// The Matsubara component of the Green's function of the pair `pair`
@@ -265,9 +291,11 @@ impl Green<'_, '_, '_> {
     /// The first order is the closure of NCA, the product at the two
     /// points; the second one is integrated by the rule of the grid, its
     /// vertices in front of the vertex annihilation on the stretch up to
-    /// `I(m)` and the ones behind it from `I(m)` to the end of the axis;
-    /// the third one by the rule of the grid too, over its four vertices
-    /// ([`Self::routed_axis`]).
+    /// `I(m)` and the ones behind it from `I(m)` to the end of the axis,
+    /// the stretches shorter than the window subdivided into `window`
+    /// sub-intervals with the row of the window, as the native kernel
+    /// integrates its low and high sides; the third one by the rule of
+    /// the third order too, over its four vertices ([`Self::routed_axis`]).
     /// Every order enters times `1/i`.
     ///
     /// # Errors
@@ -307,12 +335,24 @@ impl Green<'_, '_, '_> {
     /// units of the grid: the vertices in front of the vertex annihilation
     /// run from the vertex before them up to `I(m)`, the ones behind it
     /// from `I(m)` up to the end of the axis, in the order of the ring. An
-    /// interval without length contributes nothing.
+    /// interval without length contributes nothing; over one shorter than
+    /// the window the nodes are the subdivision of the interval into
+    /// `window` sub-intervals ([`Weights::nodes`]), the lines read off the
+    /// grid through the interpolation of the window.
     fn grid(&self, ring: &Ring<'_>, m: usize) -> Complex {
-        let mut z = vec![point(0); ring.ops.len()];
-        z[ring.p] = point(m);
-        let end = self.state.path.ntau();
-        self.level(ring, &mut z, m, end, 1, 0)
+        let mut z = vec![
+            Site {
+                branch: Branch::Imaginary,
+                time: 0.0,
+            };
+            ring.ops.len()
+        ];
+        z[ring.p] = Site {
+            branch: Branch::Imaginary,
+            time: m as f64,
+        };
+        let smooth = Smooth::new(self.state.path, self.weights.window());
+        self.level(ring, &mut z, &smooth, m, 1, 0.0)
     }
 
     /// The position `w` of the ring on [`Self::grid`]: its vertex runs on
@@ -320,29 +360,34 @@ impl Green<'_, '_, '_> {
     fn level(
         &self,
         ring: &Ring<'_>,
-        z: &mut [Point],
+        z: &mut [Site],
+        smooth: &Smooth,
         m: usize,
-        end: usize,
         w: usize,
-        previous: usize,
+        previous: f64,
     ) -> Complex {
         if w == z.len() {
-            return ring.value(self.state, z, Coincident::Later);
+            return ring.read(self.state, smooth, z, Coincident::Later);
         }
         if w == ring.p {
             // The vertex annihilation sits at `I(m)`; the stretch behind
             // it starts there.
-            return self.level(ring, z, m, end, w + 1, m);
+            return self.level(ring, z, smooth, m, w + 1, m as f64);
         }
-        let hi = if w < ring.p { m } else { end };
+        let end = self.state.path.ntau();
+        let hi = if w < ring.p { m as f64 } else { end as f64 };
         if previous == hi {
             return Complex::ZERO;
         }
+        let mut nodes = Vec::new();
+        self.weights.nodes(&mut nodes, hi, previous);
         let mut total = Complex::ZERO;
-        for x in previous..=hi {
-            z[w] = point(x);
-            let weight = Complex::new(self.weights.at(hi - previous, x - previous), 0.0);
-            total += self.level(ring, z, m, end, w + 1, x) * weight;
+        for &(x, weight) in &nodes {
+            z[w] = Site {
+                branch: Branch::Imaginary,
+                time: x,
+            };
+            total += self.level(ring, z, smooth, m, w + 1, x) * Complex::new(weight, 0.0);
         }
         total
     }
@@ -357,8 +402,9 @@ impl Green<'_, '_, '_> {
     /// from the origin up to `F(j)`; over the short intervals the rows of
     /// the reference kernel of nQIST reach beyond these stretches, the
     /// ring read as that kernel reads its factors ([`Ranked`]). The third
-    /// order is integrated over the nodes of its stretches with the phases
-    /// of that kernel ([`Self::routed_real`]).
+    /// order is integrated by the rule of the third order, its vertices in
+    /// the order of the ring with the phases of that kernel
+    /// ([`Self::routed_real`]).
     ///
     /// # Errors
     ///
@@ -768,69 +814,307 @@ impl Green<'_, '_, '_> {
             - Complex::I * integral(t_backward, &real_backward, &single[1])
     }
 
-    /// The integral of `ring` over its vertices `w..end` along `route`
-    /// from its point `prev`, by the rows of [`Self::weights`] over the
-    /// nodes of every stretch, the measure of a step of the stretch with
-    /// its phase at every vertex; `leaf` evaluates the ring once the
-    /// vertices `w..end` are placed.
-    fn walk(
-        &self,
-        route: &[Stretch],
-        z: &mut [Place],
-        w: usize,
-        end: usize,
-        prev: (usize, usize),
-        leaf: Leaf,
-    ) -> Complex {
-        let mut total = Complex::ZERO;
-        for s in prev.0..route.len() {
-            let points = &route[s].points;
-            let from = if s == prev.0 { prev.1 } else { 0 };
-            for x in from..points.len() {
-                let weight = self.weights.at(points.len() - 1 - from, x - from);
-                if weight == 0.0 {
-                    continue;
-                }
-                z[w] = (points[x], w as u8);
-                let value = if w + 1 == end {
-                    leaf(z)
-                } else {
-                    self.walk(route, z, w + 1, end, (s, x), leaf)
-                };
-                total += route[s].measure.scale(weight) * value;
-            }
-        }
-        total
-    }
-
-    /// The rings of `ring` at `tie` over its vertices from `w` in front
-    /// of `v_p`, along `before` from its point `prev`, and the ones behind
-    /// it along `after`; the sites `z` carry the points of the external
-    /// vertices and of the vertices before `w` already.
+    /// The third order of `ring` by a program along the ring: the
+    /// vertices in the order of the ring, the operator and the propagator
+    /// into the vertex, the bath line of a chord read when its second end
+    /// is placed. The state remembers the first vertex behind the wrap of
+    /// the contour order met so far (it fixes the reads at one point as
+    /// the start of the ring does: a pair of vertices is read the other
+    /// way round exactly when its second vertex is that one), the side of
+    /// the vertex creation (the left mixing) and the places of the
+    /// vertices the later factors still need. `base` names the vertex
+    /// creation at a vertex in front of the pin and its side; `creation`
+    /// names the vertex creation by its side; `constant` is the vertex
+    /// creation of a ring whose pin is the first vertex, with the
+    /// propagator from the pin to it taken once. The stretches carry the
+    /// nodes of the rule of the third order: over an interval of the grid
+    /// at least the window long the nodes of the grid, over a shorter one
+    /// (or one off the grid) `window` sub-intervals with the row of the
+    /// window ([`Weights::nodes`]), the lines read through the
+    /// interpolation of the window off the grid.
     #[allow(clippy::too_many_arguments)]
-    fn routed(
+    fn program(
         &self,
         ring: &Ring<'_>,
-        tie: Coincident,
-        before: &[Stretch],
-        after: &[Stretch],
-        z: &mut [Place],
-        w: usize,
-        prev: (usize, usize),
+        before: &[Leg],
+        after: &[Leg],
+        pin: (Site, u8),
+        pin_wrapped: bool,
+        base: &dyn Fn(usize) -> (Site, u8),
+        creation: &dyn Fn(u8) -> Site,
+        constant: Option<Site>,
     ) -> Complex {
-        let count = ring.ops.len();
+        use std::collections::HashMap;
         let p = ring.p;
-        let mut read = |z: &mut [Place]| ring.read(self.state, &Routed(self.state.path), z, tie);
-        let mut behind = |z: &mut [Place]| -> Complex {
-            if p + 1 == count {
-                return read(z);
-            }
-            self.walk(after, z, p + 1, count, (0, 0), &mut read)
-        };
-        if w == p {
-            return behind(z);
+        let count = ring.ops.len();
+        assert_eq!(count, 6, "the program is written for the third order");
+        assert_eq!(ring.lines.len(), 2, "two bath lines at the third order");
+        let hs = self.state.hs;
+        let window = self.start.window();
+        let smooth = Smooth::new(self.state.path, window);
+        let closing = hs.sectors[ring.gs[count - 1]].dim;
+        // The chords by their first end in the order of the ring: that
+        // end, the second end, and where the electron comes back and
+        // leaves.
+        let chords: Vec<(usize, usize, usize, usize)> = ring
+            .lines
+            .iter()
+            .map(|chord| {
+                assert!(chord.comes != chord.leaves);
+                assert!((1..count).contains(&chord.comes));
+                assert!((1..count).contains(&chord.leaves));
+                assert!(chord.comes != p && chord.leaves != p);
+                if chord.comes < chord.leaves {
+                    (chord.comes, chord.leaves, chord.comes, chord.leaves)
+                } else {
+                    (chord.leaves, chord.comes, chord.comes, chord.leaves)
+                }
+            })
+            .collect();
+        let order: Vec<usize> = (1..p).chain(p + 1..count).collect();
+        let rank = |x: usize, start: usize| (x + count - start) % count;
+        // The product of the operator of the vertex creation, and of the
+        // fixed step of the vertex annihilation when the pin is the first
+        // vertex of the ring.
+        let mut initial = ring.ops[0].raw().to_vec();
+        if p == 1 {
+            let first = constant.expect("a ring whose pin is the first vertex");
+            let dim = hs.sectors[ring.gs[0]].dim;
+            let mut block = Vec::new();
+            let later = later_of(&smooth, pin.0, first, !pin_wrapped);
+            read_block(
+                &smooth,
+                self.state.propagators[ring.gs[0]],
+                dim,
+                pin.0,
+                first,
+                later,
+                &mut block,
+            );
+            let mut tmp = vec![Complex::ZERO; dim * closing];
+            multiply(
+                &mut tmp,
+                Flat {
+                    elements: &block,
+                    cols: dim,
+                },
+                Flat {
+                    elements: &initial,
+                    cols: closing,
+                },
+            );
+            let mut fixed = vec![Complex::ZERO; ring.ops[1].nrows() * closing];
+            multiply(
+                &mut fixed,
+                Flat {
+                    elements: ring.ops[1].raw(),
+                    cols: ring.ops[1].ncols(),
+                },
+                Flat {
+                    elements: &tmp,
+                    cols: closing,
+                },
+            );
+            initial = fixed;
         }
-        self.walk(before, z, w, p, prev, &mut behind)
+        let mut table: HashMap<Memory, Vec<Complex>> = HashMap::new();
+        table.insert(
+            Memory {
+                start: 0,
+                side: 0,
+                places: [NO_PLACE; 3],
+            },
+            initial,
+        );
+        let mut block: Vec<Complex> = Vec::new();
+        let mut stage1: Vec<Complex> = Vec::new();
+        let mut stage2: Vec<Complex> = Vec::new();
+        let mut scratch: Vec<Complex> = Vec::new();
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        for (k, &w) in order.iter().enumerate() {
+            let route: &[Leg] = if w < p { before } else { after };
+            let previous = k > 0 && order[k - 1] + 1 == w;
+            let following = order.get(k + 1) == Some(&(w + 1)) || k + 1 == order.len();
+            let open: Vec<usize> = (0..chords.len())
+                .filter(|&c| chords[c].0 < w && chords[c].1 >= w)
+                .collect();
+            let kept: Vec<usize> = (0..chords.len())
+                .filter(|&c| chords[c].0 <= w && chords[c].1 > w)
+                .collect();
+            let closing_here: Vec<usize> =
+                (0..chords.len()).filter(|&c| chords[c].1 == w).collect();
+            let dim = hs.sectors[ring.gs[w - 1]].dim;
+            let mut next: HashMap<Memory, Vec<Complex>> = HashMap::new();
+            for (state, value) in table.iter() {
+                let previous_site = previous.then(|| site_of(route, state.places[0]));
+                let (start_leg, from_first) = if previous {
+                    let place = state.places[0];
+                    (place.leg as usize, f64::from_bits(place.bits))
+                } else {
+                    (0, 0.0)
+                };
+                let open_sites: Vec<(usize, Site)> = open
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let a = chords[c].0;
+                        let route_a: &[Leg] = if a < p { before } else { after };
+                        (c, site_of(route_a, state.places[i + usize::from(previous)]))
+                    })
+                    .collect();
+                for (leg, &current) in route.iter().enumerate().skip(start_leg) {
+                    let from = if leg == start_leg { from_first } else { 0.0 };
+                    self.weights.nodes(&mut points, current.length, from);
+                    for &(x, weight) in points.iter() {
+                        let z_w = current.site(x);
+                        let place_w = Place {
+                            leg: leg as u8,
+                            bits: bits(x),
+                        };
+                        let mut start = state.start;
+                        if start == 0 && current.wrapped {
+                            start = w as u8;
+                        }
+                        if start == 0 && pin_wrapped && (w + 1 == p || w > p) {
+                            start = p as u8;
+                        }
+                        let side = if w == 1 { base(leg).1 } else { state.side };
+                        let before_site = match previous_site {
+                            Some(point_of_w) => point_of_w,
+                            None if w == 1 => base(leg).0,
+                            None => pin.0,
+                        };
+                        let later =
+                            later_of(&smooth, z_w, before_site, start == 0 || w != start as usize);
+                        read_block(
+                            &smooth,
+                            self.state.propagators[ring.gs[w - 1]],
+                            dim,
+                            z_w,
+                            before_site,
+                            later,
+                            &mut block,
+                        );
+                        step(
+                            &mut stage1,
+                            value,
+                            &block,
+                            dim,
+                            &ring.ops[w],
+                            closing,
+                            &mut scratch,
+                        );
+                        let last_step = w + 1 == p;
+                        if last_step {
+                            let dim_p = hs.sectors[ring.gs[w]].dim;
+                            let later = later_of(&smooth, pin.0, z_w, p != start as usize);
+                            read_block(
+                                &smooth,
+                                self.state.propagators[ring.gs[w]],
+                                dim_p,
+                                pin.0,
+                                z_w,
+                                later,
+                                &mut block,
+                            );
+                            step(
+                                &mut stage2,
+                                &stage1,
+                                &block,
+                                dim_p,
+                                &ring.ops[p],
+                                closing,
+                                &mut scratch,
+                            );
+                        }
+                        let final_value: &[Complex] = if last_step { &stage2 } else { &stage1 };
+                        let mut scalar = current.measure.scale(weight);
+                        for &c in &closing_here {
+                            let chord = chords[c];
+                            let other = open_sites
+                                .iter()
+                                .find(|&&(index, _)| index == c)
+                                .expect("the chord is open")
+                                .1;
+                            let (a, b) = if chord.2 == w {
+                                (z_w, other)
+                            } else {
+                                (other, z_w)
+                            };
+                            let flag = if start != 0 {
+                                rank(chord.2, start as usize) > rank(chord.3, start as usize)
+                            } else {
+                                chord.2 > chord.3
+                            };
+                            let later = later_of(&smooth, a, b, flag);
+                            scalar *= read_line(&smooth, ring.lines[c].line.bath, a, b, later);
+                        }
+                        let mut places = [NO_PLACE; 3];
+                        let offset = usize::from(following);
+                        if following {
+                            places[0] = place_w;
+                        }
+                        for (j, &c) in kept.iter().enumerate() {
+                            places[offset + j] = if chords[c].0 == w {
+                                place_w
+                            } else {
+                                let at = open
+                                    .iter()
+                                    .position(|&o| o == c)
+                                    .expect("the chord is open");
+                                state.places[at + usize::from(previous)]
+                            };
+                        }
+                        let entry = next
+                            .entry(Memory {
+                                start,
+                                side,
+                                places,
+                            })
+                            .or_insert_with(|| vec![Complex::ZERO; final_value.len()]);
+                        for (dst, src) in entry.iter_mut().zip(final_value.iter()) {
+                            *dst += *src * scalar;
+                        }
+                    }
+                }
+            }
+            table = next;
+        }
+        // The closing propagator from the vertex creation to the last
+        // vertex of the ring, and the trace.
+        let last = *order.last().expect("the program places vertices");
+        let last_route: &[Leg] = if last < p { before } else { after };
+        let mut total = Complex::ZERO;
+        for (state, value) in table.iter() {
+            let z_last = site_of(last_route, state.places[0]);
+            let z_0 = creation(state.side);
+            let later = later_of(&smooth, z_0, z_last, state.start != 0);
+            read_block(
+                &smooth,
+                self.state.propagators[ring.gs[count - 1]],
+                closing,
+                z_0,
+                z_last,
+                later,
+                &mut block,
+            );
+            scratch.resize(closing * closing, Complex::ZERO);
+            multiply(
+                &mut scratch[..closing * closing],
+                Flat {
+                    elements: &block,
+                    cols: closing,
+                },
+                Flat {
+                    elements: value,
+                    cols: closing,
+                },
+            );
+            for i in 0..closing {
+                total += scratch[i * closing + i];
+            }
+        }
+        total * ring.prefactor
     }
 
     /// The third order of `ring` between the forward steps `j <= n`, as
@@ -842,47 +1126,86 @@ impl Green<'_, '_, '_> {
     /// imaginary axis and the forward stretch up to the step `j`. Every
     /// vertex carries the measure of its step with the phase of the
     /// reference kernel: `h` on the forward branch, `-h` on the backward
-    /// one and `-i dtau` on the imaginary axis. The lines are read by
-    /// [`Routed`].
+    /// one and `-i dtau` on the imaginary axis. The integrals follow the
+    /// rule of the third order ([`Self::program`]): over the short
+    /// intervals the subdivision with the interpolation of the window.
     fn routed_real(&self, ring: &Ring<'_>, n: usize, j: usize, greater: bool) -> Complex {
         let (dtau, h) = self.steps;
         let end = self.state.path.ntau();
-        let count = ring.ops.len();
-        let p = ring.p;
-        let tie = if greater || j < n {
-            Coincident::Later
-        } else {
-            Coincident::Earlier
+        let step_size = Complex::new(h, 0.0);
+        let leg = |branch: Branch, first: f64, length: f64, measure: Complex, wrapped: bool| Leg {
+            branch,
+            first,
+            length,
+            measure,
+            wrapped,
         };
-        let mut z = vec![(forward(0), 0u8); count];
-        let (first, pin) = if greater { (j, n) } else { (n, j) };
-        z[0] = (forward(first), 0);
-        z[p] = (forward(pin), p as u8);
-        let step = Complex::new(h, 0.0);
-        let short = [Stretch {
-            points: (j..=n).map(forward).collect(),
-            measure: step,
-        }];
+        let short = [leg(
+            Branch::Forward,
+            j as f64,
+            (n - j) as f64,
+            step_size,
+            false,
+        )];
         let long = [
-            Stretch {
-                points: (0..=n).rev().map(backward).collect(),
-                measure: step.scale(-1.0),
-            },
-            Stretch {
-                points: (0..=end).map(point).collect(),
-                measure: Complex::new(0.0, -dtau),
-            },
-            Stretch {
-                points: (0..=j).map(forward).collect(),
-                measure: step,
-            },
+            leg(
+                Branch::Backward,
+                n as f64,
+                n as f64,
+                step_size.scale(-1.0),
+                false,
+            ),
+            leg(
+                Branch::Imaginary,
+                0.0,
+                end as f64,
+                Complex::new(0.0, -dtau),
+                false,
+            ),
+            leg(Branch::Forward, 0.0, j as f64, step_size, true),
         ];
         let (before, after) = if greater {
             (short.as_slice(), long.as_slice())
         } else {
             (long.as_slice(), short.as_slice())
         };
-        self.routed(ring, tie, before, after, &mut z, 1, (0, 0))
+        let (creation, pin_site, pin_wrapped) = if greater {
+            (
+                site(Branch::Forward, j as f64),
+                site(Branch::Forward, n as f64),
+                false,
+            )
+        } else {
+            (
+                site(Branch::Forward, n as f64),
+                site(Branch::Forward, j as f64),
+                true,
+            )
+        };
+        let pin = (pin_site, ring.p as u8);
+        if ring.p == 1 {
+            self.program(
+                ring,
+                before,
+                after,
+                pin,
+                pin_wrapped,
+                &|_| (creation, 0),
+                &|_| creation,
+                Some(creation),
+            )
+        } else {
+            self.program(
+                ring,
+                before,
+                after,
+                pin,
+                pin_wrapped,
+                &|_| (creation, 0),
+                &|_| creation,
+                None,
+            )
+        }
     }
 
     /// The third order of `ring` between the forward step `n` and the
@@ -894,63 +1217,64 @@ impl Green<'_, '_, '_> {
     /// on the backward branch from the step `n` down to the origin and on
     /// the imaginary axis up to `I(m)`, the ones behind it from `I(m)` up
     /// to the end of the axis and on the forward branch up to the step
-    /// `n`. The phases are those of [`Self::routed_real`].
+    /// `n`. The rule of the third order is that of [`Self::program`], the
+    /// phases those of [`Self::routed_real`].
     fn routed_mixed(&self, ring: &Ring<'_>, n: usize, m: usize) -> Complex {
         let (dtau, h) = self.steps;
         let end = self.state.path.ntau();
-        let count = ring.ops.len();
-        let p = ring.p;
-        let mut z = vec![(forward(0), 0u8); count];
-        z[p] = (point(m), p as u8);
-        let step = Complex::new(h, 0.0);
+        let step_size = Complex::new(h, 0.0);
         let turn = Complex::new(0.0, -dtau);
+        let leg = |branch: Branch, first: f64, length: f64, measure: Complex, wrapped: bool| Leg {
+            branch,
+            first,
+            length,
+            measure,
+            wrapped,
+        };
         let before = [
-            Stretch {
-                points: (0..=n).rev().map(backward).collect(),
-                measure: step.scale(-1.0),
-            },
-            Stretch {
-                points: (0..=m).map(point).collect(),
-                measure: turn,
-            },
+            leg(
+                Branch::Backward,
+                n as f64,
+                n as f64,
+                step_size.scale(-1.0),
+                false,
+            ),
+            leg(Branch::Imaginary, 0.0, m as f64, turn, false),
         ];
         let after = [
-            Stretch {
-                points: (m..=end).map(point).collect(),
-                measure: turn,
-            },
-            Stretch {
-                points: (0..=n).map(forward).collect(),
-                measure: step,
-            },
+            leg(Branch::Imaginary, m as f64, (end - m) as f64, turn, false),
+            leg(Branch::Forward, 0.0, n as f64, step_size, true),
         ];
-        let base = |next: Point| {
-            if next.branch == Branch::Backward {
-                backward(n)
-            } else {
-                forward(n)
-            }
-        };
-        let mut total = Complex::ZERO;
-        if p == 1 {
-            z[0] = (base(point(m)), 0);
-            total = self.routed(ring, Coincident::Later, &before, &after, &mut z, 1, (0, 0));
+        let pin = (site(Branch::Imaginary, m as f64), ring.p as u8);
+        let total = if ring.p == 1 {
+            let creation = site(Branch::Forward, n as f64);
+            self.program(
+                ring,
+                &before,
+                &after,
+                pin,
+                false,
+                &|_| (creation, 1),
+                &|_| creation,
+                Some(creation),
+            )
         } else {
-            for s in 0..before.len() {
-                let points = &before[s].points;
-                for x in 0..points.len() {
-                    let weight = self.weights.at(points.len() - 1, x);
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    z[1] = (points[x], 1);
-                    z[0] = (base(points[x]), 0);
-                    let value =
-                        self.routed(ring, Coincident::Later, &before, &after, &mut z, 2, (s, x));
-                    total += before[s].measure.scale(weight) * value;
+            let base = |leg: usize| -> (Site, u8) {
+                if leg == 0 {
+                    (site(Branch::Backward, n as f64), 0)
+                } else {
+                    (site(Branch::Forward, n as f64), 1)
                 }
-            }
-        }
+            };
+            let creation = |side: u8| -> Site {
+                if side == 0 {
+                    site(Branch::Backward, n as f64)
+                } else {
+                    site(Branch::Forward, n as f64)
+                }
+            };
+            self.program(ring, &before, &after, pin, false, &base, &creation, None)
+        };
         total.conj()
     }
 
@@ -959,20 +1283,37 @@ impl Green<'_, '_, '_> {
     /// takes `1/i`): the vertex creation at the origin, the vertex
     /// annihilation at `I(m)`, the vertices in front of `v_p` between them
     /// and the ones behind it up to the end of the axis, every vertex with
-    /// the step of the axis.
+    /// the step of the axis, by [`Self::program`].
     fn routed_axis(&self, ring: &Ring<'_>, m: usize) -> Complex {
         let end = self.state.path.ntau();
-        let mut z = vec![(point(0), 0u8); ring.ops.len()];
-        z[ring.p] = (point(m), ring.p as u8);
-        let step = Complex::new(self.steps.0, 0.0);
-        let before = [Stretch {
-            points: (0..=m).map(point).collect(),
-            measure: step,
-        }];
-        let after = [Stretch {
-            points: (m..=end).map(point).collect(),
-            measure: step,
-        }];
-        self.routed(ring, Coincident::Later, &before, &after, &mut z, 1, (0, 0))
+        let step_size = Complex::new(self.steps.0, 0.0);
+        let leg = |branch: Branch, first: f64, length: f64, measure: Complex, wrapped: bool| Leg {
+            branch,
+            first,
+            length,
+            measure,
+            wrapped,
+        };
+        let before = [leg(Branch::Imaginary, 0.0, m as f64, step_size, false)];
+        let after = [leg(
+            Branch::Imaginary,
+            m as f64,
+            (end - m) as f64,
+            step_size,
+            false,
+        )];
+        let origin = site(Branch::Imaginary, 0.0);
+        let pin = (site(Branch::Imaginary, m as f64), ring.p as u8);
+        let constant = if ring.p == 1 { Some(origin) } else { None };
+        self.program(
+            ring,
+            &before,
+            &after,
+            pin,
+            false,
+            &|_| (origin, 0),
+            &|_| origin,
+            constant,
+        )
     }
 }

@@ -1718,3 +1718,84 @@ fn density_dimer_xca_nca_oca_vs_exact() {
         assert!(err[0] < budget && err[1] < budget, "XCA({order}): {err:?}");
     }
 }
+
+// --- temporary probe: TCI on the two-band Kanamori dimer against ED ---
+#[test]
+#[ignore = "temporary probe: TCI on the two-band Kanamori dimer against ED"]
+#[allow(clippy::needless_range_loop)]
+fn tmp_tci_twoband_kanamori_vs_ed() {
+    use nqist::ed::{BathCoupling, EdReference};
+    use nqist::hamilton::LocalHamiltonian::TwoBandKanamori;
+    let hs = build(2, SectorClass::SpinResolved);
+    let ham = TwoBandKanamori {
+        mu: 0.0,
+        u: vec![U_HUB; NT + 2],
+        j: vec![J_HUND; NT + 2],
+        delta: vec![CRYSTAL; NT + 2],
+        bz: vec![0.0; NT + 2],
+    };
+    let bath = [
+        BathCoupling {
+            imp_mode: 0,
+            eps: EPS_B1,
+            v: V1,
+        },
+        BathCoupling {
+            imp_mode: 1,
+            eps: EPS_B2,
+            v: V2,
+        },
+    ];
+    let ed = EdReference::build(&ham, &hs, &bath, &[], BETA);
+    let dtau = BETA / NTAU as f64;
+    for order in [1usize, 2] {
+        let (t0, t1) = solve_twoband_ham(&ham, Solver::Tci, order, 200, V1, V2);
+        let (p0, p1) = solve_twoband_ham(&ham, Solver::Ppsc, order, 200, V1, V2);
+        let mut et = [0.0f64; 2];
+        let mut ep = [0.0f64; 2];
+        let mut tp = 0.0f64;
+        for i in 1..NTAU {
+            let tau = dtau * i as f64;
+            let e0 = ed.greens_tau(0, tau);
+            let e1 = ed.greens_tau(1, tau);
+            et[0] = et[0].max((t0[i] - e0).abs());
+            et[1] = et[1].max((t1[i] - e1).abs());
+            ep[0] = ep[0].max((p0[i] - e0).abs());
+            ep[1] = ep[1].max((p1[i] - e1).abs());
+            tp = tp.max((t0[i] - p0[i]).abs()).max((t1[i] - p1[i]).abs());
+        }
+        println!(
+            "tmp TCI two-band order {order}: TCI-ED {:.6e} {:.6e}, Ppsc-ED {:.6e} {:.6e}, |TCI-Ppsc| {:.3e}",
+            et[0], et[1], ep[0], ep[1], tp
+        );
+    }
+}
+
+// --- temporary probe: TCI real-time two-band Kanamori at order 1 ---
+#[test]
+#[ignore = "temporary probe: TCI real-time two-band Kanamori at order 1"]
+fn tmp_tci_twoband_kanamori_realtime_order1() {
+    check_kanamori_dimer_realtime_sel(
+        Solver::Tci,
+        1,
+        40,
+        NTAU,
+        RealtimeChecks::StationarityAndQuench,
+    );
+}
+
+// --- temporary probe: TCI real-time two-band Kanamori at order 2 on a reduced grid ---
+#[test]
+#[ignore = "temporary probe: TCI real-time two-band Kanamori at order 2 (nt=6, ntau=24)"]
+fn tmp_tci_twoband_kanamori_realtime_order2() {
+    let tti = check_kanamori_dimer_realtime_quench(
+        Solver::Tci,
+        2,
+        6,
+        24,
+        RealtimeChecks::Quench,
+        RtQuench::J,
+        1.0e-6,
+    );
+    eprintln!("tmp TCI two-band order 2 realtime tti {tti:.3e}");
+}

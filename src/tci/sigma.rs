@@ -11,7 +11,9 @@ use kadanoffbaym::linalg::DenseMat;
 
 use super::contour::{Branch, Point};
 use super::forms::{Chain, FormOptions, Stretch, integrate};
-use super::integrand::{Coincident, Line, Nested, Skeleton, State, self_energy};
+use super::integrand::{
+    Coincident, Line, Nested, Reader, Skeleton, State, read_block, read_line, self_energy, step,
+};
 use super::interp::{Site, Smooth};
 use super::options::TciError;
 use super::weights::Weights;
@@ -184,6 +186,35 @@ fn forward_point(index: usize) -> Point {
     }
 }
 
+/// Whether the vertex `pa` of a chain read at the sites `z` through
+/// `smooth` comes after the vertex `pb`, as the nested sums of the rule of
+/// the grid order them: on the contour when the two differ; at one point
+/// of the real axis, for the chain that runs against the contour
+/// ([`Coincident::Earlier`]), the vertices named on the backward branch
+/// after the ones named on the forward branch and then in the order of
+/// the positions, the start of the chain the latest of the forward
+/// branch; in the order of the positions for any other pair at one point.
+fn pair_later_at(
+    latest_start: bool,
+    smooth: &Smooth,
+    z: &[(Site, u8)],
+    pa: usize,
+    pb: usize,
+) -> bool {
+    let (a, b) = (z[pa].0, z[pb].0);
+    if !smooth.same(a, b) {
+        return smooth.later(a, b);
+    }
+    if !latest_start || a.branch == Branch::Imaginary || b.branch == Branch::Imaginary {
+        return pa > pb;
+    }
+    let key = |p: usize| {
+        let position = if p == 0 { usize::MAX } else { p };
+        (u8::from(z[p].0.branch == Branch::Backward), position)
+    };
+    key(pa) > key(pb)
+}
+
 impl Sigma<'_, '_, '_> {
     /// The chains of the order `order` that end in the sector `out`.
     fn chains(&self, out: usize, order: usize) -> Vec<Skeleton<'_>> {
@@ -270,7 +301,8 @@ impl Sigma<'_, '_, '_> {
     /// gives of the nested Gregory integral over the vertices running in
     /// their stretches, with `backward` of them on the backward branch
     /// and `forward` on the forward stretch, times its measure and its
-    /// factor of the component `stored`.
+    /// factor of the component `stored`. The third order is taken over
+    /// the stretches by the program along the chain ([`Self::program`]).
     fn on_the_grid(
         &self,
         out: usize,
@@ -292,6 +324,26 @@ impl Sigma<'_, '_, '_> {
                 self.product(&chains, ends, tie, stored.first(), &mut data);
                 continue;
             }
+            if level == 3 {
+                // The third order by the program along the chain, over the
+                // intervals shorter than the window by subdivisions with
+                // the interpolation of the window.
+                let smooth = Smooth::new(self.state.path, self.weights.window());
+                let ends_sites = [
+                    site(ends[0].branch, ends[0].index as f64),
+                    site(ends[1].branch, ends[1].index as f64),
+                ];
+                for (stretch, measure, backward, forward) in runs(inner) {
+                    let mut value = vec![Complex::ZERO; dim * dim];
+                    self.program(&chains, &ends_sites, &stretch, tie, &smooth, &mut value);
+                    accumulate(
+                        &mut data,
+                        &value,
+                        stored.factor(level, backward, forward)? * Complex::new(measure, 0.0),
+                    );
+                }
+                continue;
+            }
             let held: Vec<&Skeleton<'_>> = chains.iter().collect();
             let mut nested = Nested::new(self.state, &held).in_order(tie);
             for (stretch, measure, backward, forward) in runs(inner) {
@@ -304,6 +356,213 @@ impl Sigma<'_, '_, '_> {
             }
         }
         Ok(DenseMat::from_vec(dim, dim, data))
+    }
+
+    /// Adds to `data` the third order of the chains `chains` between the
+    /// two ends `ends` along the stretches `runs`, in the units of the
+    /// grid, by a program along the chain: the sums over the inner
+    /// vertices accumulated in the order of the chain, the places the
+    /// chords still need carried in the state. Over an interval of the
+    /// grid shorter than the window (or one off the grid) a vertex runs
+    /// over `window` sub-intervals with the row of the window, the lines
+    /// between read through the interpolation of the window (`smooth`);
+    /// over a longer interval it runs over the nodes of the grid.
+    #[allow(clippy::too_many_arguments)]
+    fn program(
+        &self,
+        chains: &[Skeleton<'_>],
+        ends: &[Site; 2],
+        runs: &[Run],
+        tie: Coincident,
+        smooth: &Smooth,
+        data: &mut [Complex],
+    ) {
+        use std::collections::HashMap;
+        let hs = self.state.hs;
+        let dim_out = hs.sectors[chains[0].out].dim;
+        let latest_start = tie == Coincident::Earlier;
+        let n = runs.len();
+        let count = n + 2;
+        let bits = |x: f64| if x == 0.0 { 0u64 } else { x.to_bits() };
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut block: Vec<Complex> = Vec::new();
+        let mut stage: Vec<Complex> = Vec::new();
+        let mut scratch: Vec<Complex> = Vec::new();
+        for chain in chains {
+            assert_eq!(chain.ops.len(), count, "a vertex for every op");
+            assert_eq!(
+                chain.gs.len(),
+                count - 1,
+                "a propagator for every op after the first"
+            );
+            // The level at which every chord is read.
+            let settled: Vec<usize> = chain
+                .lines
+                .iter()
+                .map(|chord| {
+                    let (first, last) =
+                        (chord.comes.min(chord.leaves), chord.comes.max(chord.leaves));
+                    if last < count - 1 { last } else { first }
+                })
+                .collect();
+            let mut z: Vec<(Site, u8)> = vec![(ends[0], 0); count];
+            z[count - 1] = (ends[1], (count - 1) as u8);
+            // The operator of the start and the chords read there already.
+            let mut initial = chain.ops[0].raw().to_vec();
+            for (i, chord) in chain.lines.iter().enumerate() {
+                if settled[i] == 0 {
+                    let later = pair_later_at(latest_start, smooth, &z, chord.comes, chord.leaves);
+                    let bath = read_line(
+                        smooth,
+                        chord.line.bath,
+                        z[chord.comes].0,
+                        z[chord.leaves].0,
+                        later,
+                    );
+                    for entry in initial.iter_mut() {
+                        *entry *= bath;
+                    }
+                }
+            }
+            let mut keep_prev: Vec<usize> = Vec::new();
+            let mut table: HashMap<(u64, u64), Vec<Complex>> = HashMap::new();
+            table.insert((0, 0), initial);
+            for k in 1..=n {
+                let run = runs[k - 1];
+                let length = (run.hi - run.lo) as f64;
+                let mut keep: Vec<usize> = (1..k)
+                    .filter(|&a| {
+                        chain.lines.iter().enumerate().any(|(i, chord)| {
+                            let (first, last) =
+                                (chord.comes.min(chord.leaves), chord.comes.max(chord.leaves));
+                            settled[i] > k && first == a && last < count - 1
+                        })
+                    })
+                    .collect();
+                keep.push(k);
+                assert!(keep.len() <= 2, "two places at most");
+                let dim = hs.sectors[chain.gs[k - 1]].dim;
+                let mut next: HashMap<(u64, u64), Vec<Complex>> = HashMap::new();
+                for (key, value) in table.iter() {
+                    let mut old = [0.0f64; 2];
+                    for (i, &a) in keep_prev.iter().enumerate() {
+                        let x = f64::from_bits(if i == 0 { key.0 } else { key.1 });
+                        old[i] = x;
+                        let leg = runs[a - 1];
+                        z[a] = (site(leg.branch, leg.lo as f64 + x), a as u8);
+                    }
+                    let previous = if k > 1 && runs[k - 2].branch == run.branch {
+                        let i = keep_prev
+                            .iter()
+                            .position(|&y| y == k - 1)
+                            .expect("the vertex before is kept");
+                        old[i]
+                    } else {
+                        0.0
+                    };
+                    let (from, stop) = if run.down {
+                        (0.0, previous)
+                    } else {
+                        (previous, length)
+                    };
+                    self.weights.nodes(&mut points, stop, from);
+                    for &(r, weight) in points.iter() {
+                        z[k] = (site(run.branch, run.lo as f64 + r), k as u8);
+                        let later = pair_later_at(latest_start, smooth, &z, k, k - 1);
+                        read_block(
+                            smooth,
+                            self.state.propagators[chain.gs[k - 1]],
+                            dim,
+                            z[k].0,
+                            z[k - 1].0,
+                            later,
+                            &mut block,
+                        );
+                        let mut scalar = Complex::new(weight, 0.0);
+                        for (i, chord) in chain.lines.iter().enumerate() {
+                            if settled[i] == k {
+                                let later = pair_later_at(
+                                    latest_start,
+                                    smooth,
+                                    &z,
+                                    chord.comes,
+                                    chord.leaves,
+                                );
+                                scalar *= read_line(
+                                    smooth,
+                                    chord.line.bath,
+                                    z[chord.comes].0,
+                                    z[chord.leaves].0,
+                                    later,
+                                );
+                            }
+                        }
+                        step(
+                            &mut stage,
+                            value,
+                            &block,
+                            dim,
+                            &chain.ops[k],
+                            dim_out,
+                            &mut scratch,
+                        );
+                        let mut new_key = (0u64, 0u64);
+                        for (i, &a) in keep.iter().enumerate() {
+                            let x = if a == k {
+                                r
+                            } else {
+                                old[keep_prev
+                                    .iter()
+                                    .position(|&y| y == a)
+                                    .expect("a kept vertex was kept before")]
+                            };
+                            if i == 0 {
+                                new_key.0 = bits(x);
+                            } else {
+                                new_key.1 = bits(x);
+                            }
+                        }
+                        let entry = next
+                            .entry(new_key)
+                            .or_insert_with(|| vec![Complex::ZERO; stage.len()]);
+                        for (at, source) in entry.iter_mut().zip(stage.iter()) {
+                            *at += *source * scalar;
+                        }
+                    }
+                }
+                keep_prev = keep;
+                table = next;
+            }
+            // The end of the chain.
+            for (key, value) in table.iter() {
+                let x = f64::from_bits(key.0);
+                let last = runs[n - 1];
+                z[n] = (site(last.branch, last.lo as f64 + x), n as u8);
+                let later = pair_later_at(latest_start, smooth, &z, n + 1, n);
+                let dim = hs.sectors[chain.gs[n]].dim;
+                read_block(
+                    smooth,
+                    self.state.propagators[chain.gs[n]],
+                    dim,
+                    z[n + 1].0,
+                    z[n].0,
+                    later,
+                    &mut block,
+                );
+                step(
+                    &mut stage,
+                    value,
+                    &block,
+                    dim,
+                    &chain.ops[n + 1],
+                    dim_out,
+                    &mut scratch,
+                );
+                for (at, source) in data.iter_mut().zip(stage.iter()) {
+                    *at += *source * chain.prefactor;
+                }
+            }
+        }
     }
 
     /// The nested Gregory integral of the chains between the two ends

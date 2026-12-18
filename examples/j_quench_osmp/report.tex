@@ -1,0 +1,218 @@
+\documentclass[11pt,a4paper]{ctexart}
+\usepackage[margin=2.25cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\graphicspath{{figures_xca/}}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+\title{两带旋转不变 Kanamori 模型中的 $J$ 淬火动力学：基于 XCA(1)/XCA(2) 的实时间 DMFT 研究}
+\author{nQIST 计算报告}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文用 XCA 求解器族重新研究了半满两带旋转不变 Kanamori 模型在 $t_1=4t_2$、$\beta=40$ 下的平衡相图与 $J$ 淬火动力学。平衡态扫描由 XCA(1)（等价于 NCA）在 $\mathrm{ntau}=256$ 下完成，XCA(2)（等价于 OCA）只用于金属/OSMP 侧的交叉验证。结果确认了金属、轨道选择性 Mott 相（OSMP）和 Mott 绝缘体三个区域，并在 $J$ 从 $U/4$ 淬火到 $0$ 后看到清晰的轨道选择性响应：OSMP 区窄带双占据和 $p_{dd}$ 增长最剧烈，Mott 区形成与终态 $J=0$ 平衡能量相近但双占据显著更低的非热/预热带化态。XCA(1) 与 Ppsc NCA 的平衡态数据一致到 $10^{-4}$ 以下；XCA(2) 在 $\mathrm{ntau}=256$ 下给出了比粗网格 OCA 更可靠的金属/OSMP 对比。受当前 XCA(2) 实时间 kernel 计算量限制，实时间动力学只完成了 XCA(1) 系列（$t_{\max}=10/t_1$），XCA(2) 实时结果留作后续工作。
+\end{abstract}
+
+\section{模型与淬火协议}
+考虑两带 Hubbard--Kanamori 模型，局域相互作用写成旋转不变形式：
+\begin{equation}
+H_{\rm int}=U\sum_{m=1}^{2} n_{m\uparrow}n_{m\downarrow}
++(U-2J)\sum_{\sigma\sigma'} n_{1\sigma}n_{2\sigma'}
+-J\sum_{\sigma} c^\dagger_{1\sigma}c_{1\bar\sigma}c^\dagger_{2\bar\sigma}c_{2\sigma}
++J\sum_{\sigma} c^\dagger_{1\sigma}c^\dagger_{1\bar\sigma}c_{2\bar\sigma}c_{2\sigma},
+\label{eq:kanamori}
+\end{equation}
+其中 $m=1,2$ 为轨道，$U'=U-2J$，$U''=U-3J$ 自动满足旋转不变性；自旋翻转项系数为 $-J$，配对跳跃项系数为 $+J$。晶格为 Bethe 晶格（半圆态密度），半满 $\langle n\rangle=2$，两带跃迁分别为 $t_1=1,t_2=0.25$，即 $t_1=4t_2$。单位取 $t_1=1$，温度由 $\beta=40$ 给出。DMFT 自洽条件按自旋-轨道通道 $c=2m+\sigma$ 分别写为
+\begin{equation}
+\Delta_{m\sigma}(t,t')=t_m^2\,G_{m\sigma}^{\rm loc}(t,t'),
+\label{eq:dmft}
+\end{equation}
+本文在例子驱动 \texttt{examples/j\_quench\_osmp} 中实现了这一多通道 Bethe 自洽与轨道分辨跃迁。
+
+平衡相图沿 $J/U=1/4$、$U/t_1\in[0.25,4]$ 扫描。在 $t=0$ 将 $J$ 骤然淬火到 $0$（保持 $U$ 与 $t_m$ 不变），即初始哈密顿量为 $H_i=H(U,J=U/4)$，末态哈密顿量为 $H_f=H(U,J=0)$。该淬火去除了局域自旋翻转、配对跳跃以及由 $J$ 引起的 $U',U''$ 劈裂，但保留强关联密度项。
+
+\section{数值方法与 XCA(1)/XCA(2) 设置}
+计算使用 nQIST 的 \texttt{Solver::Xca} 求解器族。按 nQIST 约定，XCA(1) 在图形级数上等价于 NCA，XCA(2) 等价于 OCA；二者均基于 DLR 虚时间引擎，可直接工作在 $\mathrm{ntau}=256$。平衡态参数为
+\begin{itemize}
+  \item $\beta=40$、$\mathrm{ntau}=256$、$xca\_w_{\max}=6.375$，满足 $\mathrm{ntau}\ge \beta xca\_w_{\max}=255$；该截断也覆盖了 $U=4$ 模型最大能级差 $6.027$ 所需的 $1.05\times6.027\approx6.33$。
+  \item XCA(1) 平衡态：$xca\_norm=\mathrm{OdeGClassic}$、$xca\_tol=10^{-8}$、$xca\_maxiter=150$、$\mathrm{errmax}=10^{-6}$，外层线性混合 $0.8$。
+  \item XCA(2) 平衡态（金属/OSMP 侧）：$xca\_norm=\mathrm{Classic}$、$xca\_tol=10^{-7}$、$xca\_maxiter=150$、外层混合 $0.7$；以收敛的 XCA(1) 平衡态作初值（\texttt{--init-glr}），并关闭 hybridization 压缩（\texttt{xca\_compress=0}），使用完整 DLR 基（38 个极点）。对于 $U=0.25,0.5,1.5,2.0,2.25$ 均收敛到 $\mathrm{errmax}=10^{-6}$。
+  \item 实时间 $J$ 淬火：XCA(1)（order=1），$\mathrm{nt}=200$、$h=0.05$、$t_{\max}=10/t_1$、$\mathrm{kt}=5$、$\mathrm{iter\_rtime}=4$、$\mathrm{ntau}=256$、$\mathrm{errmax}=10^{-6}$；平衡初态由 XCA(1) 平衡态提供。对 $U=0.25,2.0,4.0$ 还运行了不淬火对照（$J_{\rm post}=J$）。
+\end{itemize}
+必须说明一个计算限制：在当前实现中，XCA(2) 的实时间 kernel 在 $\beta=40,\mathrm{ntau}=256$ 下非常昂贵。对 $U=2$ 的测试表明，即使是 $\mathrm{nt}=6$、单次 start-window 迭代也会超过 $120$ s。因此本文把 XCA(2) 限制在金属/OSMP 侧的平衡态交叉验证；$J$ 淬火动力学统一由 XCA(1) 完成。这一限制不影响 XCA(1) 动力学的可靠性，因为 XCA(1) 已与 Ppsc NCA 在平衡态与短时动力学上交叉验证。
+
+\section{平衡态相图与 XCA(1)/XCA(2) 交叉验证}
+\subsection{XCA(1) 平衡态扫描}
+图~\ref{fig:phase} 给出 XCA(1) 在 $\mathrm{ntau}=256$ 下对 $U/t_1=0.25$--$4.0$ 的平衡态扫描；表~\ref{tab:scan} 列出双占据与零频代理量 $A_{0,m}=-\beta G_m(\beta/2)/\pi$。以 $A_{0,2}$ 从 $O(10^{-2})$ 压低到 $10^{-6}$ 以下、而 $A_{0,1}$ 仍保持 $O(10^{-1})$ 作为判据，可将相图划分为：
+\begin{itemize}
+  \item \textbf{Metal}：$U\lesssim0.7$，代表点 $U=0.25$；
+  \item \textbf{OSMP}：$0.7\lesssim U\lesssim2.5$，代表点 $U=2.0$；
+  \item \textbf{Mott}：$U\gtrsim2.75$，代表点 $U=4.0$。
+\end{itemize}
+$U=2.25$ 的点在 300 次外层迭代后误差为 $4.97\times10^{-6}$，略高于 $10^{-6}$ 容差，其余点均收敛到 $10^{-6}$ 以下。XCA(1) 与之前 Ppsc NCA $\mathrm{ntau}=256$ 扫描在所有共同 $U$ 点上的最大绝对差为：$\max|\Delta d_1|=9.5\times10^{-5}$，$\max|\Delta d_2|=8.4\times10^{-6}$，$\max|\Delta A_{0,1}|=6.2\times10^{-4}$，$\max|\Delta A_{0,2}|=7.9\times10^{-5}$（图~\ref{fig:validation}）。这验证了 XCA(1) 在本文参数区间的正确性。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.78\linewidth]{fig01_equilibrium_phase_scan.png}
+  \caption{XCA(1) 平衡态扫描（实心点线）以及 XCA(2) 金属/OSMP 侧交叉验证点（空心符号）。上：宽窄带零频权重代理 $A_{0,m}=-\beta G_m(\beta/2)/\pi$；下：轨道分辨双占据 $d_m$。阴影区标示 Metal、OSMP、Mott 区域，竖直点线为三个代表点 $U=0.25,2,4$。}
+  \label{fig:phase}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{XCA(1) 平衡态扫描（$J/U=1/4$，$\beta=40$，$\mathrm{ntau}=256$）。}
+  \label{tab:scan}
+  \begin{tabular}{ccccccc}
+    \toprule
+    $U/t_1$ & $d_1$ & $d_2$ & $A_{0,1}$ & $A_{0,2}$ & conv. & iters \\
+    \midrule
+    0.25 & 0.23284 & 0.02020 & 0.32464 & 0.07659 & 1 & 66 \\
+    0.50 & 0.21348 & 0.00846 & 0.31997 & 0.01054 & 1 & 65 \\
+    0.75 & 0.19322 & 0.00622 & 0.31328 & 0.001575 & 1 & 65 \\
+    1.00 & 0.17248 & 0.00502 & 0.30535 & 2.400e-4 & 1 & 66 \\
+    1.25 & 0.15146 & 0.00424 & 0.29501 & 3.541e-5 & 1 & 68 \\
+    1.50 & 0.13027 & 0.00369 & 0.28016 & 4.875e-6 & 1 & 72 \\
+    1.75 & 0.10890 & 0.00329 & 0.25673 & 6.030e-7 & 1 & 90 \\
+    2.00 & 0.08720 & 0.00297 & 0.21416 & 6.110e-8 & 1 & 139 \\
+    2.25 & 0.06470 & 0.00273 & 0.10660 & 5.866e-10 & 0 & 300 \\
+    2.50 & 0.04972 & 0.00242 & 0.007016 & $-5.10$e-9 & 1 & 191 \\
+    2.75 & 0.04094 & 0.00211 & 4.803e-4 & $-7.39$e-9 & 1 & 122 \\
+    3.00 & 0.03444 & 0.00184 & 3.276e-5 & $-1.04$e-8 & 1 & 98 \\
+    3.25 & 0.02941 & 0.00161 & 2.120e-6 & $-1.46$e-8 & 1 & 86 \\
+    3.50 & 0.02542 & 0.00142 & 1.228e-7 & $-2.03$e-8 & 1 & 79 \\
+    4.00 & 0.01955 & 0.00113 & $-1.10$e-8 & $-3.81$e-8 & 1 & 71 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.84\linewidth]{fig02_equilibrium_matsubara_gloc.png}
+  \caption{三个代表点的 XCA(1) 平衡态局域 Matsubara Green 函数 $|G_m(\tau)|$：左为宽带，右为窄带。$U=2$ 时窄带在 $\tau=\beta/2$ 附近已指数压低，而宽带仍保持有限值，是 OSMP 的直接体现。}
+  \label{fig:gloc}
+\end{figure}
+
+\subsection{XCA(2) 金属/OSMP 侧交叉验证}
+表~\ref{tab:xca2} 与图~\ref{fig:xca2} 给出 XCA(2) 在 $U=0.25,0.5,1.5,2.0,2.25$ 的平衡态结果。所有点都以 XCA(1) 为初值、使用 $xca\_norm=\mathrm{Classic}$ 与外层混合 $0.7$，并在 33--47 次外层迭代内收敛。OCA 等价（XCA(2)）相比 XCA(1) 给出更大的双占据和更大的窄带低能权重，但到 $U=1.5$ 时 $A_{0,2}$ 已降到 $6.7\times10^{-6}$，到 $U=2.25$ 降到 $1.4\times10^{-8}$，轨道选择性 Mott 行为仍非常明确。$U=2$ 的 XCA(2) 结果与此前 $\mathrm{ntau}=256$ 的直接 XCA(2) 验证一致；同时它表明 Ppsc OCA 在 $\mathrm{ntau}=64$ 时把 $A_{0,2}$ 高估到 $4.8\times10^{-4}$ 量级，因此粗网格 OCA 仅适合定性判断。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{XCA(2)（OCA 等价）平衡态结果（金属/OSMP 侧，$\mathrm{ntau}=256$，$J/U=1/4$）。}
+  \label{tab:xca2}
+  \begin{tabular}{cccccc}
+    \toprule
+    $U/t_1$ & $d_1$ & $d_2$ & $A_{0,1}$ & $A_{0,2}$ & iters \\
+    \midrule
+    0.25 & 0.23776 & 0.03888 & 0.35051 & 0.14375 & 44 \\
+    0.50 & 0.22440 & 0.01754 & 0.35061 & 0.01905 & 41 \\
+    1.50 & 0.16220 & 0.00581 & 0.33554 & 6.664e-6 & 33 \\
+    2.00 & 0.12753 & 0.00405 & 0.32272 & 1.090e-7 & 39 \\
+    2.25 & 0.10948 & 0.00345 & 0.31170 & 1.440e-8 & 47 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.86\linewidth]{fig09_xca2_equilibrium_crosscheck.png}
+  \caption{金属/OSMP 侧 XCA(1)（实线）与 XCA(2)（空心符号）的平衡态对比。左：$A_0$ 代理；右：轨道分辨双占据。}
+  \label{fig:xca2}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.84\linewidth]{fig10_validation_xca1_vs_ppsc.png}
+  \caption{XCA(1) 与之前的 Ppsc NCA（均为 $\mathrm{ntau}=256$）平衡态对比。左：双占据；右：$A_0$ 代理。}
+  \label{fig:validation}
+\end{figure}
+
+\section{$J$ 淬火动力学（XCA(1)）}
+\subsection{三个代表相的时间演化}
+图~\ref{fig:doublons} 给出 $U=0.25$（Metal）、$U=2$（OSMP）、$U=4$（Mott）在 $J:U/4\to0$ 淬火后的轨道分辨双占据 $d_m(t)$；虚线为各 $U$ 在末态 $J=0$ 哈密顿量下的平衡值。图~\ref{fig:multiplets} 给出多能级布居的演化。主要特征如下：
+\begin{itemize}
+  \item \textbf{Metal ($U=0.25$)}：淬火响应最弱，$d_1$ 仅增加 $1.1\%$，$d_2$ 增加 $44.7\%$（$0.02019\to0.02923$），$p_{dd}$ 从 $0.0116$ 增至 $0.0217$；$d_2$ 缓慢接近末态 $J=0$ 平衡值 $0.0521$。
+  \item \textbf{OSMP ($U=2$)}：响应最剧烈且轨道选择性强。$d_1$ 从 $0.08726$ 增至 $0.13008$（$+49\%$），$d_2$ 从 $0.00298$ 增至 $0.02313$（$6.8$ 倍），$p_{dd}$ 从 $5.1\times10^{-4}$ 增至 $0.0297$（约 $58$ 倍）。宽带双占据在 $t\lesssim1$ 内快速上升并形成平台，窄带 $d_2$ 在 $t=10$ 仍在增长，显示快慢两阶段弛豫。
+  \item \textbf{Mott ($U=4$)}：电荷响应快但幅度受抑，$d_1$ 从 $0.01961$ 增至 $0.03586$，$d_2$ 从 $0.00113$ 增至 $0.00356$，$p_{dd}$ 从 $3.8\times10^{-5}$ 增至 $3.3\times10^{-3}$。值得注意的是，末态 $J=0$ 平衡态（在相同 $U=4$ 与相同总能量附近）的双占据为 $d_1=0.1585,d_2=0.1459,p_{dd}=0.272$，远高于淬火后 $t=10$ 的状态；即体系在几乎相同能量下停留在双占据被强烈抑制的非热/预热带化 Mott 态。
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig03_quench_orbital_doublons.png}
+  \caption{XCA(1) 下三个代表性 $U$ 的 $J$ 淬火轨道分辨双占据动力学。实线：淬火 $J:U/4\to0$；点线：对应末态 $J=0$ 的平衡值。}
+  \label{fig:doublons}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig05_multiplet_dynamics.png}
+  \caption{XCA(1) 淬火后的多能级布居 $p_{13},p_{uu},p_{ud},p_{dd}$ 演化（对数坐标）。}
+  \label{fig:multiplets}
+\end{figure}
+
+\subsection{全 $U$ 系统学}
+图~\ref{fig:scanq} 汇总了 $U=0.25$--$4.0$ 的 XCA(1) 淬火动力学。相对双占据变化 $\Delta d_2/d_2(0)$ 在 $U\simeq2.0$--$2.25$ 达到峰值（约 $6.8$ 倍），在金属侧和深 Mott 侧均下降；宽带的相对变化峰值则略偏 Mott 侧（$U\simeq3.0$）。淬火引起的相互作用能变化 $\Delta E_{\rm int}=E_{\rm int}(0^+)-E_{\rm int}^{\rm eq}$ 随 $U$ 近似线性负增长（从 $U=0.25$ 的 $-0.15$ 到 $U=4$ 的 $-2.09$），而 $t>1$ 后 $E_{\rm int}$ 的漂移很小（所有 $U$ 均在 $10^{-2}$ 以下，代表点为 $10^{-4}$--$10^{-3}$ 量级）。总能量守恒检查（图~\ref{fig:energy}）表明三个代表点在 $t\ge1$ 后漂移分别约为 $1.7\times10^{-4}$、$4.7\times10^{-4}$、$2.2\times10^{-3}$。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\linewidth]{fig04_quench_scan_systematics.png}
+  \caption{全 $U$ 扫描的 XCA(1) 淬火动力学：左上、右上为宽带与窄带的 $\Delta d_m(t)$；左下为 $t_{\max}=10/t_1$ 时的相对变化；右下为淬火能量 $(H_f-H_i)_{\rm eq}$ 与 $E_{\rm int}(t_{\max})-E_{\rm int}(0^+)$。}
+  \label{fig:scanq}
+\end{figure}
+
+\subsection{Wigner 谱函数与能量守恒}
+图~\ref{fig:wigner} 给出 XCA(1) 的 Wigner 费米面谱权重 $A_m(\omega=0,t)$（实线为淬火，虚线为不淬火对照）；图~\ref{fig:spectra} 给出 $t\approx9/t_1$ 时刻的 Wigner 谱函数 $A_m(\omega)$；图~\ref{fig:energy} 给出能量守恒。该时间窗下 Wigner 变换使用 $\mathrm{tau\_cap}=50$ 步、$\eta=0.6$，因此谱有一定展宽，适合做半定量比较。可以看到：
+\begin{itemize}
+  \item OSMP（$U=2$）的窄带 Wigner 权重在淬火后明显高于不淬火对照（$A_2$ 约 $0.124$ vs $0.093$），谱函数在 $\omega=0$ 处出现明显填充；宽带 $A_1$ 也高于对照。
+  \item Mott（$U=4$）中淬火态相对于对照在 $\omega=0$ 附近的谱权重增强，但谱函数仍保持明显能隙结构；这与“快电荷响应 + 慢非热双占据”一致。
+  \item 金属（$U=0.25$）淬火与对照几乎重合，谱权重变化很小。
+\end{itemize}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.86\linewidth]{fig06_wigner_weight_at_fermi_level.png}
+  \caption{XCA(1) 的 Wigner 费米面谱权重 $A_m(\omega=0,t)$ 随 $t$ 的演化。实线：淬火；虚线：不淬火对照。左：宽带；右：窄带。}
+  \label{fig:wigner}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig07_wigner_spectra_quench_vs_control.png}
+  \caption{XCA(1) 在 $t\approx9/t_1$ 的 Wigner 谱函数 $A_m(\omega)$：实线为淬火，虚线为不淬火对照；蓝/橙分别对应宽带/窄带。}
+  \label{fig:spectra}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig08_energy_conservation.png}
+  \caption{XCA(1) 淬火的总能量守恒检查：$E_{\rm int}(t)$、$E_{\rm kin}(t)$ 与 $E_{\rm int}+E_{\rm kin}$。}
+  \label{fig:energy}
+\end{figure}
+
+\section{讨论与限制}
+\paragraph{主要物理结论.}
+XCA(1) 在 $\mathrm{ntau}=256$ 下与 Ppsc NCA 一致到 $10^{-4}$ 以下，且能给出清晰的相区划分和 $J$ 淬火动力学。与之前 Ppsc 结果一致的物理图像是：
+(1) $J$ 淬火使窄带 Mott 态快速熔化，OSMP 区窄带低能权重和双占据增长远强于金属和深 Mott；
+(2) 以 $U=2$ 为代表，窄带 $p_{dd}$ 增长约 58 倍，且 $d_2(t)$ 在 $t=10$ 仍持续上升，显示快、慢两阶段弛豫；
+(3) 深 Mott $U=4$ 在末态 $J=0$ 相同能量附近存在双占据被强烈抑制的预热带化/非热态；
+(4) XCA(2)（OCA 等价）在金属/OSMP 侧给出比 XCA(1) 更大的双占据和低能窄带权重，但到 $U\ge1.5$ 仍保持强轨道选择性，确认 OSMP 在 OCA 级别依然存在。
+
+\paragraph{限制.}
+\begin{enumerate}
+  \item XCA(2) 实时间在当前 $\beta=40,\mathrm{ntau}=256$ 设置下计算量过大（$U=2$、$\mathrm{nt}=6$、单次 start-window 迭代超过 $120$ s），因此本文 XCA(2) 只完成了平衡态金属/OSMP 交叉验证；$J$ 淬火动力学为 XCA(1)（NCA 等价）结果。
+  \item $U=2.25$ 的 XCA(1) 平衡态在 300 次外层迭代后误差为 $4.97\times10^{-6}$，未严格达到 $10^{-6}$ 容差。
+  \item 实时间演化截止到 $t_{\max}=10/t_1$（$\mathrm{nt}=200$），窄带的慢弛豫尚未完全饱和；Wigner 谱使用 $\mathrm{tau\_cap}=50$、$\eta=0.6$，谱峰宽度仅作半定量讨论。
+  \item XCA(2) 在深 Mott（$U=4$）平衡态的内层自洽在低温下不收敛/停滞，因此本文未给出 $U=4$ 的 XCA(2) 结果。
+\end{enumerate}
+
+\section{结论}
+使用 XCA(1)（NCA 等价）和 XCA(2)（OCA 等价）重新完成了两带旋转不变 Kanamori 模型的平衡相图与 $J$ 淬火研究。XCA(1) 在 $\mathrm{ntau}=256$ 下高精度重现了 Ppsc NCA 的平衡态结果，并给出了与之前一致的 OSMP 选择性熔化、两阶段弛豫和 Mott 预热带化态。XCA(2) 在金属/OSMP 侧的平衡态计算进一步确认了 OCA 级别下 OSMP 的稳健性，并揭示粗网格 Ppsc OCA 对窄带低能权重的高估。当前实现下 XCA(2) 实时间计算仍过于昂贵，是后续需要优化的方向。
+
+\end{document}

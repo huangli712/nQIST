@@ -1,0 +1,4 @@
+xca: 6 iterations, diff 2.231543516639789e-8
+eq: n1=9.99999999e-1 n2=1.00000000e0 d1=2.54219886e-2 d2=1.42294114e-3 a0_1=1.23005106e-7 a0_2=-2.03162905e-8 conv=true iters=1 err=8.088e-7
+quench: eq_conv=true start_conv=true start_err=1.397e-8 elapsed=224.1s
+time 224.07
