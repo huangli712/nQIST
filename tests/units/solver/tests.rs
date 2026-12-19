@@ -34,9 +34,8 @@ fn bench_solver(nt: usize, ntau: usize, kt: usize) -> ImpuritySolver {
 
 /// The real-time two-time correlators
 /// ([`ImpuritySolver::get_correlator_tstp`]) refuse what they cannot
-/// compute, before anything is evaluated: a solver that is not
-/// `Solver::Xca`, lists of different lengths, a step off the
-/// real-time axis, and a pair of both fermion parities.
+/// compute, before anything is evaluated: lists of different lengths,
+/// a step off the real-time axis, and a pair of both fermion parities.
 #[test]
 fn correlator_tstp_refuses_what_it_cannot_compute() {
     use crate::xca::bridge::Operator;
@@ -50,11 +49,6 @@ fn correlator_tstp_refuses_what_it_cannot_compute() {
     let n_up = Operator::number(&hs, 0, 0).unwrap();
     let n_dn = Operator::number(&hs, 0, 1).unwrap();
     let c_up = Operator::from_terms(&hs, &[(Complex::ONE, vec![(0, false)])]).unwrap();
-    let ppsc = bench_solver(6, 32, 3);
-    let err = ppsc
-        .get_correlator_tstp(&[&n_up], &[&n_dn], 0, &[])
-        .unwrap_err();
-    assert!(err.contains("Solver::Xca"), "{err}");
     let xca = ImpuritySolver::with_solver(6, 64, 5.0, 0.02, 3, Solver::Xca, 1, hs.clone(), ham);
     let err = xca
         .get_correlator_tstp(&[&n_up], &[&n_dn, &n_up], 0, &[])

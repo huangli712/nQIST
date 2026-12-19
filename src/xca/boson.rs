@@ -165,6 +165,35 @@ impl BosonLine {
     }
 }
 
+/// One bosonic line in physical units, before the DLR basis is chosen:
+/// `D(tau) = sum_l coefs[l] exp(-poles[l] tau)`. Every pole must lie
+/// inside the DLR cutoff of the solver it is used with
+/// ([`BosonLine::new`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BosonPoleLine {
+    /// The physical poles `omega_l`.
+    pub poles: Vec<f64>,
+    /// The coefficients `c_l`, one per pole.
+    pub coefs: Vec<f64>,
+}
+
+impl BosonPoleLine {
+    /// A line from its physical poles and one coefficient per pole.
+    pub fn new(poles: Vec<f64>, coefs: Vec<f64>) -> Result<Self, String> {
+        if poles.len() != coefs.len() || poles.is_empty() {
+            return Err(format!(
+                "the bosonic line needs one coefficient per pole: {} poles, {} coefficients",
+                poles.len(),
+                coefs.len()
+            ));
+        }
+        if poles.iter().any(|w| !w.is_finite()) || coefs.iter().any(|c| !c.is_finite()) {
+            return Err("the bosonic line has a non-finite pole or coefficient".to_string());
+        }
+        Ok(Self { poles, coefs })
+    }
+}
+
 /// A bosonic bath: the lines (every line a channel, as the native kernels
 /// count them) and the sector-diagonal vertex operator they attach to.
 #[derive(Clone, Debug, PartialEq)]

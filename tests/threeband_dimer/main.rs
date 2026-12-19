@@ -564,6 +564,14 @@ fn threeband_dimer_nca_vs_ed() {
     check_dimer_vs_ed(Solver::Ppsc, 1, density_ham(), 2.0e-2);
 }
 
+/// Density-density three-band dimer: TCI order 1 (the NCA equivalent),
+/// same budget as `threeband_dimer_nca_vs_ed`; exercises the TCI core
+/// on a genuine three-band sector decomposition.
+#[test]
+fn threeband_dimer_tci_nca_vs_ed() {
+    check_dimer_vs_ed(Solver::Tci, 1, density_ham(), 2.0e-2);
+}
+
 /// Density-density three-band dimer: OCA. Measured ~145 s in release
 /// (the Matsubara OCA kernel costs ~30 s per pseudo-particle
 /// iteration at ntau = 64), so it is a default gate. Measured error
@@ -593,6 +601,14 @@ fn threeband_dimer_xca_oca_vs_ed() {
 #[test]
 fn threeband_kanamori_bz_nca_vs_ed() {
     check_dimer_vs_ed(Solver::Ppsc, 1, kanamori_bz_ham(), 2.5e-2);
+}
+
+/// Full Kanamori three-band dimer with Bz = 0.2: TCI order 1, same
+/// budget as `threeband_kanamori_bz_nca_vs_ed`; covers the off-diagonal
+/// interaction strings on the TCI path.
+#[test]
+fn threeband_kanamori_bz_tci_nca_vs_ed() {
+    check_dimer_vs_ed(Solver::Tci, 1, kanamori_bz_ham(), 2.5e-2);
 }
 
 /// Full Kanamori three-band dimer with Bz = 0.2: OCA. Measured ~230 s

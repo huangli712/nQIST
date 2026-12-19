@@ -757,3 +757,257 @@ fn a_search_on_a_slice_with_one_nonzero_column_keeps_a_pivot() {
     assert!(!found.rows.is_empty(), "{found:?}");
     assert!(found.error <= 1e-12, "{:e}", found.error);
 }
+
+#[test]
+fn backward_channels_and_the_xca_input_conventions_are_checked() {
+    use crate::dmft::set_bwd_from_fwd_mat;
+    use crate::hamilton::LocalHamiltonian;
+    use crate::hilbert::{SectorClass, build};
+    use crate::ppsc::nca::Hybridization;
+    use crate::solver::{ImpuritySolver, Solver};
+    use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign};
+
+    let (nt, ntau, beta, h) = (2usize, 8usize, 4.0f64, 0.05f64);
+    let new_solver = || {
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = LocalHamiltonian::SingleBand {
+            mu: 0.0,
+            u: vec![2.0; nt + 2],
+            eps_up: vec![0.0; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        };
+        let mut solver = ImpuritySolver::with_solver(nt, ntau, beta, h, 2, Solver::Tci, 1, hs, ham);
+        solver.solve_atomic();
+        solver
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut fwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for m in 0..=ntau {
+        let tau = beta * m as f64 / ntau as f64;
+        fwd.mat.block_mut(m)[0] = Complex::new(-0.1 * (-tau).exp(), 0.0);
+    }
+    let mut bwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    set_bwd_from_fwd_mat(&mut bwd, &fwd);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ann = hs.flavor(0, 0, false);
+    let cre = hs.flavor(0, 0, true);
+    let forward = || Hybridization {
+        delta: &fwd,
+        op_cre_fl: cre,
+        op_ann_fl: ann,
+        fermion: true,
+        backward: false,
+    };
+    let backward = || Hybridization {
+        delta: &bwd,
+        op_cre_fl: ann,
+        op_ann_fl: cre,
+        fermion: true,
+        backward: true,
+    };
+    let mut s_fwd = new_solver();
+    s_fwd.pp_step(MATSUBARA, &[forward()]);
+    let mut s_bwd = new_solver();
+    s_bwd.pp_step(MATSUBARA, &[backward()]);
+    let mut s_both = new_solver();
+    s_both.pp_step(MATSUBARA, &[forward(), backward()]);
+    let diff = |a: &[Complex], b: &[Complex]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let sig_f = s_fwd.pp_sigma[0].mat.raw();
+    let sig_b = s_bwd.pp_sigma[0].mat.raw();
+    let sig_both = s_both.pp_sigma[0].mat.raw();
+    assert!(diff(sig_f, sig_b) < 1e-12, "forward-only vs backward-only");
+    assert!(diff(sig_f, sig_both) < 1e-12, "forward-only vs both");
+    let message = |payload: Box<dyn std::any::Any + Send>| -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else {
+            String::new()
+        }
+    };
+    let mut s_bosonic = new_solver();
+    let bosonic = Hybridization {
+        delta: &fwd,
+        op_cre_fl: cre,
+        op_ann_fl: ann,
+        fermion: false,
+        backward: false,
+    };
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s_bosonic.pp_step(MATSUBARA, &[bosonic]);
+    }))
+    .unwrap_err();
+    assert!(
+        message(payload).contains("bosonic hybridization channel"),
+        "bosonic pp_ints must be rejected"
+    );
+    let mut bwd_bad = bwd.clone();
+    for m in 0..=ntau {
+        let v = bwd_bad.mat.block(m)[0];
+        bwd_bad.mat.block_mut(m)[0] = v + Complex::new(0.5, 0.0);
+    }
+    let mismatch = Hybridization {
+        delta: &bwd_bad,
+        op_cre_fl: ann,
+        op_ann_fl: cre,
+        fermion: true,
+        backward: true,
+    };
+    let mut s_mismatch = new_solver();
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s_mismatch.pp_step(MATSUBARA, &[forward(), mismatch]);
+    }))
+    .unwrap_err();
+    assert!(
+        message(payload).contains("violates Delta_cc"),
+        "an inconsistent backward channel must be rejected"
+    );
+    let mut d0 = ContourGreen::new(&contour, Sign::Bose, Complex::ZERO);
+    for m in 0..=ntau {
+        let tau = beta * m as f64 / ntau as f64;
+        d0.mat.block_mut(m)[0] = Complex::new(0.2 * (-tau).exp() + 0.2 * (tau - beta).exp(), 0.0);
+    }
+    let mut d0_cc = d0.clone();
+    d0_cc.mat.block_mut(0)[0] += Complex::new(0.5, 0.0);
+    let mut s_d0cc = new_solver();
+    s_d0cc.set_boson_bath(Some(crate::ppsc::nca::BosonBath {
+        d0,
+        d0_cc,
+        blocks: Vec::new(),
+    }));
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s_d0cc.pp_step(MATSUBARA, &[]);
+    }))
+    .unwrap_err();
+    assert!(
+        message(payload).contains("d0_cc violates"),
+        "an inconsistent bosonic d0_cc must be rejected"
+    );
+}
+
+#[test]
+fn tci_realtime_options_reach_the_rows_and_the_rings() {
+    use crate::dmft::set_bwd_from_fwd_mat;
+    use crate::dmft::set_bwd_from_fwd_tstp;
+    use crate::hamilton::LocalHamiltonian;
+    use crate::hilbert::{SectorClass, build};
+    use crate::ppsc::nca::{GfVertex, Hybridization};
+    use crate::solver::{ImpuritySolver, Solver};
+    use crate::tci::TciRealtimeOptions;
+    use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign};
+
+    let (nt, ntau, beta, h, kt) = (2usize, 16usize, 4.0f64, 0.05f64, 2usize);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = LocalHamiltonian::SingleBand {
+        mu: 0.0,
+        u: vec![2.0; nt + 2],
+        eps_up: vec![0.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut fwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for m in 0..=ntau {
+        let tau = beta * m as f64 / ntau as f64;
+        fwd.mat.block_mut(m)[0] = Complex::new(-0.1 * (-tau).exp(), 0.0);
+    }
+    for t in 0..=nt as i64 {
+        for j in 0..=t {
+            fwd.ret.raw_block_at_mut(t, j)[0] =
+                Complex::new(-0.1 * (-(t - j) as f64 * h).exp(), 0.0);
+            fwd.less.raw_block_at_mut(j, t)[0] = Complex::new(-0.05, 0.0);
+        }
+        for tau in 0..=ntau as i64 {
+            fwd.lmix.raw_block_at_mut(t, tau)[0] = Complex::new(-0.03, 0.0);
+        }
+    }
+    let mut bwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    set_bwd_from_fwd_mat(&mut bwd, &fwd);
+    for t in 0..=nt as i64 {
+        set_bwd_from_fwd_tstp(t, &mut bwd, &fwd);
+    }
+    let ann = hs.flavor(0, 0, false);
+    let cre = hs.flavor(0, 0, true);
+    let ann_dn = hs.flavor(0, 1, false);
+    let cre_dn = hs.flavor(0, 1, true);
+    let ints = [
+        Hybridization {
+            delta: &fwd,
+            op_cre_fl: cre,
+            op_ann_fl: ann,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: &bwd,
+            op_cre_fl: ann,
+            op_ann_fl: cre,
+            fermion: true,
+            backward: true,
+        },
+        Hybridization {
+            delta: &fwd,
+            op_cre_fl: cre_dn,
+            op_ann_fl: ann_dn,
+            fermion: true,
+            backward: false,
+        },
+        Hybridization {
+            delta: &bwd,
+            op_cre_fl: ann_dn,
+            op_ann_fl: cre_dn,
+            fermion: true,
+            backward: true,
+        },
+    ];
+    let verts = [GfVertex {
+        op_ann_fl: ann,
+        op_cre_fl: cre,
+    }];
+    let run = |opts: TciRealtimeOptions| -> Vec<Complex> {
+        let mut solver = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            Solver::Tci,
+            2,
+            hs.clone(),
+            ham.clone(),
+        );
+        solver.tci_realtime = opts;
+        solver.solve_atomic();
+        solver.pp_step(MATSUBARA, &ints).unwrap();
+        solver.set_t0();
+        for n in 0..=kt as i64 {
+            solver.pp_step(n, &ints);
+        }
+        let gf = solver.get_spgf(&verts, kt as i64, &ints);
+        let g = &gf[0];
+        let mut values = vec![g.ret.raw_block_at(0, 0)[0], g.less.raw_block_at(0, 0)[0]];
+        values.extend((0..=ntau as i64).map(|m| g.lmix.raw_block_at(0, m)[0]));
+        values
+    };
+    let base = run(TciRealtimeOptions::default());
+    assert!(base.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    let changed = run(TciRealtimeOptions {
+        window: Some(1),
+        degree: Some(1),
+    });
+    assert!(changed.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    let diff = base
+        .iter()
+        .zip(&changed)
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        diff > 1e-14,
+        "the real-time options must reach the rows/rings: {diff:e}"
+    );
+}

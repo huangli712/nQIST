@@ -877,7 +877,7 @@ where
                 crate::io::fmt_g6(obs.m),
                 crate::io::fmt_g6(obs.q)
             )
-        } else {
+        } else if solver.hs.norb == 2 {
             let obs = crate::observable::update_exp_vals_two_band(solver, tstp);
             format!(
                 "obs: {} {} {} {} {} {} {} {} {}",
@@ -891,6 +891,27 @@ where
                 crate::io::fmt_g6(obs.n1 + obs.n2),
                 crate::io::fmt_g6(obs.q)
             )
+        } else {
+            // generic orbital-resolved format: `obs: tstp t n m e_int q
+            // n_0 d_0 n_1 d_1 ...`
+            let obs = crate::observable::update_exp_vals_multiband(solver, tstp);
+            let mut line = format!(
+                "obs: {} {} {} {} {} {}",
+                tstp,
+                crate::io::fmt_g6(tstp as f64 * solver.h),
+                crate::io::fmt_g6(obs.n.iter().sum::<f64>()),
+                crate::io::fmt_g6(obs.m),
+                crate::io::fmt_g6(obs.e_int),
+                crate::io::fmt_g6(obs.q)
+            );
+            for orb in 0..solver.hs.norb {
+                line.push_str(&format!(
+                    " {} {}",
+                    crate::io::fmt_g6(obs.n[orb]),
+                    crate::io::fmt_g6(obs.d[orb])
+                ));
+            }
+            line
         };
         probe(tstp, solver);
         tstp_lines.push(tstp_line(tstp as usize));

@@ -204,3 +204,65 @@ fn terms_models_have_the_fixed_models_observables() {
         assert!(dev <= 1e-13, "{name}: {dev:e}");
     }
 }
+
+#[test]
+fn multiband_observables_for_four_orbitals_match_the_density_matrix() {
+    use crate::hamilton::{LocalHamiltonian, Term};
+    use kadanoffbaym::complex::Complex;
+
+    let norb = 4usize;
+    let (nt, ntau, beta, h, kt) = (4usize, 256usize, 5.0f64, 0.02f64, 3usize);
+    let hs = build(norb, SectorClass::SpinResolved);
+    let eps = [0.05f64, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4];
+    let terms: Vec<Term> = (0..2 * norb)
+        .map(|mode| Term {
+            coeff: vec![Complex::new(eps[mode], 0.0); nt + 2],
+            ops: vec![(mode, true), (mode, false)],
+        })
+        .collect();
+    let ham = LocalHamiltonian::from_terms(&hs, terms).unwrap();
+    let mut solver = ImpuritySolver::new(nt, ntau, beta, h, kt, 1, hs, ham);
+    solver.solve_atomic();
+    solver.pp_step(MATSUBARA, &[]);
+    let obs = update_exp_vals_multiband(&solver, MATSUBARA);
+
+    let rho = &solver.rho[(MATSUBARA + 1) as usize];
+    let mut want_up = [0.0f64; 4];
+    let mut want_dn = [0.0f64; 4];
+    let mut want_n = [0.0f64; 4];
+    let mut want_d = [0.0f64; 4];
+    let mut want_m = 0.0f64;
+    let mut want_e = 0.0f64;
+    let mut want_q = 0.0f64;
+    for s in 0..solver.hs.ns() {
+        let dim = solver.hs.sectors[s].dim;
+        let h = solver.ham.sector_block(&solver.hs, s, MATSUBARA);
+        for i in 0..dim {
+            let w = rho[s].get(i, i).re;
+            let state = solver.hs.sectors[s].states[i];
+            want_q += rho[s].get(i, i).re;
+            for orb in 0..norb {
+                let up = ((state >> orb) & 1) as f64;
+                let dn = ((state >> (norb + orb)) & 1) as f64;
+                want_up[orb] += w * up;
+                want_dn[orb] += w * dn;
+                want_n[orb] += w * (up + dn);
+                want_d[orb] += w * up * dn;
+                want_m += w * (up - dn);
+            }
+            for j in 0..dim {
+                want_e += (rho[s].get(i, j) * h.get(j, i)).re;
+            }
+        }
+    }
+    assert!((obs.q - want_q).abs() < 1e-12);
+    assert!((obs.q - 1.0).abs() < 1e-12);
+    assert!((obs.e_int - want_e).abs() < 1e-12);
+    assert!((obs.m - want_m).abs() < 1e-12);
+    for orb in 0..norb {
+        assert!((obs.n_up[orb] - want_up[orb]).abs() < 1e-12);
+        assert!((obs.n_dn[orb] - want_dn[orb]).abs() < 1e-12);
+        assert!((obs.n[orb] - want_n[orb]).abs() < 1e-12);
+        assert!((obs.d[orb] - want_d[orb]).abs() < 1e-12);
+    }
+}

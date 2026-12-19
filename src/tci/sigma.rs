@@ -328,20 +328,7 @@ impl Sigma<'_, '_, '_> {
                 // The third order by the program along the chain, over the
                 // intervals shorter than the window by subdivisions with
                 // the interpolation of the window.
-                let smooth = Smooth::new(self.state.path, self.weights.window());
-                let ends_sites = [
-                    site(ends[0].branch, ends[0].index as f64),
-                    site(ends[1].branch, ends[1].index as f64),
-                ];
-                for (stretch, measure, backward, forward) in runs(inner) {
-                    let mut value = vec![Complex::ZERO; dim * dim];
-                    self.program(&chains, &ends_sites, &stretch, tie, &smooth, &mut value);
-                    accumulate(
-                        &mut data,
-                        &value,
-                        stored.factor(level, backward, forward)? * Complex::new(measure, 0.0),
-                    );
-                }
+                self.third_order(&chains, ends, tie, stored, runs, &self.weights, &mut data)?;
                 continue;
             }
             let held: Vec<&Skeleton<'_>> = chains.iter().collect();
@@ -356,6 +343,50 @@ impl Sigma<'_, '_, '_> {
             }
         }
         Ok(DenseMat::from_vec(dim, dim, data))
+    }
+
+    /// Adds to `data` the third order of the chains `chains` between the
+    /// two ends `ends` along the stretches `runs` returns, by the program
+    /// along the chain and the factor of the component `stored`.
+    fn third_order(
+        &self,
+        chains: &[Skeleton<'_>],
+        ends: &[Point; 2],
+        tie: Coincident,
+        stored: Stored,
+        runs: &dyn Fn(usize) -> Vec<(Vec<Run>, f64, usize, usize)>,
+        weights: &Weights,
+        data: &mut [Complex],
+    ) -> Result<(), TciError> {
+        let most = if self.state.path.nt() == 0 {
+            self.state.path.ntau()
+        } else {
+            self.state.path.nt().min(self.state.path.ntau())
+        };
+        let degree = weights.window().min(most).max(1);
+        let smooth = Smooth::new(self.state.path, degree);
+        let ends_sites = [
+            site(ends[0].branch, ends[0].index as f64),
+            site(ends[1].branch, ends[1].index as f64),
+        ];
+        for (stretch, measure, backward, forward) in runs(4) {
+            let mut value = vec![Complex::ZERO; data.len()];
+            self.program(
+                chains,
+                &ends_sites,
+                &stretch,
+                tie,
+                &smooth,
+                weights,
+                &mut value,
+            );
+            accumulate(
+                data,
+                &value,
+                stored.factor(3, backward, forward)? * Complex::new(measure, 0.0),
+            );
+        }
+        Ok(())
     }
 
     /// Adds to `data` the third order of the chains `chains` between the
@@ -375,6 +406,7 @@ impl Sigma<'_, '_, '_> {
         runs: &[Run],
         tie: Coincident,
         smooth: &Smooth,
+        weights: &Weights,
         data: &mut [Complex],
     ) {
         use std::collections::HashMap;
@@ -465,7 +497,7 @@ impl Sigma<'_, '_, '_> {
                     } else {
                         (previous, length)
                     };
-                    self.weights.nodes(&mut points, stop, from);
+                    weights.nodes(&mut points, stop, from);
                     for &(r, weight) in points.iter() {
                         z[k] = (site(run.branch, run.lo as f64 + r), k as u8);
                         let later = pair_later_at(latest_start, smooth, &z, k, k - 1);
@@ -650,7 +682,10 @@ impl Sigma<'_, '_, '_> {
     /// over the orders `1..=order`: the chains from the origin to `I(m)`,
     /// the product of the first order and the integrals of the others on
     /// the ordered simplex between the two points, every order times
-    /// `1/i`.
+    /// `1/i`. The second order keeps the integral on the unit cube; the
+    /// third order runs along the chain over the nodes of the grid, over
+    /// an interval shorter than the window subdivided into five
+    /// sub-intervals, with the weights of the window five.
     ///
     /// # Errors
     ///
@@ -666,24 +701,76 @@ impl Sigma<'_, '_, '_> {
         let ends = [point(0), point(m)];
         let dtau = self.steps.0;
         // Without a stretch there is no simplex to integrate on.
+        let cubes = |inner: usize| {
+            if m == 0 {
+                Vec::new()
+            } else {
+                vec![(
+                    Chain::along(Stretch::new(Branch::Imaginary, 0.0, m as f64), inner),
+                    dtau.powi(inner as i32),
+                    0,
+                    0,
+                )]
+            }
+        };
+        if order.get() == 3 {
+            // The first two orders keep the integrals on the unit cube; the
+            // third runs along the chain over the grid nodes, subdividing an
+            // interval shorter than the window five.
+            let dim = self.state.hs.sectors[out].dim;
+            let two = NonZeroUsize::new(2).unwrap();
+            let lower = self.between(
+                out,
+                two,
+                &ends,
+                Coincident::Later,
+                Stored::Matsubara,
+                &cubes,
+            )?;
+            let mut data = lower.raw().to_vec();
+            let chains = self.chains(out, 3);
+            if !chains.is_empty() {
+                let runs = |inner: usize| {
+                    if m == 0 {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            vec![
+                                Run {
+                                    branch: Branch::Imaginary,
+                                    lo: 0,
+                                    hi: m,
+                                    down: false,
+                                };
+                                inner
+                            ],
+                            dtau.powi(inner as i32),
+                            0,
+                            0,
+                        )]
+                    }
+                };
+                let fast_weights =
+                    Weights::new(5, self.state.path.nt().max(self.state.path.ntau()));
+                self.third_order(
+                    &chains,
+                    &ends,
+                    Coincident::Later,
+                    Stored::Matsubara,
+                    &runs,
+                    &fast_weights,
+                    &mut data,
+                )?;
+            }
+            return Ok(DenseMat::from_vec(dim, dim, data));
+        }
         self.between(
             out,
             order,
             &ends,
             Coincident::Later,
             Stored::Matsubara,
-            &|inner| {
-                if m == 0 {
-                    Vec::new()
-                } else {
-                    vec![(
-                        Chain::along(Stretch::new(Branch::Imaginary, 0.0, m as f64), inner),
-                        dtau.powi(inner as i32),
-                        0,
-                        0,
-                    )]
-                }
-            },
+            &cubes,
         )
     }
 

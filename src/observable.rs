@@ -271,6 +271,74 @@ pub fn update_exp_vals_three_band(solver: &ImpuritySolver, tstp: i64) -> ThreeBa
     obs
 }
 
+/// Local observables of any number of orbitals at a timestep: the
+/// density-matrix trace, the interaction energy `Re tr(rho H(tstp))`,
+/// spin-resolved and total orbital densities, the total magnetization
+/// `sum_orb (n_up - n_dn)`, and orbital doublons.
+#[derive(Clone, Debug)]
+pub struct MultibandObservables {
+    /// Density-matrix trace (conservation monitor).
+    pub q: f64,
+    /// `Re tr(rho H(tstp))`.
+    pub e_int: f64,
+    /// `n_{orb,up}` for every orbital.
+    pub n_up: Vec<f64>,
+    /// `n_{orb,dn}` for every orbital.
+    pub n_dn: Vec<f64>,
+    /// `n_orb = n_{orb,up} + n_{orb,dn}` for every orbital.
+    pub n: Vec<f64>,
+    /// Total magnetization `sum_orb (n_{orb,up} - n_{orb,dn})`.
+    pub m: f64,
+    /// Orbital doublon occupations `n_{orb,up} n_{orb,dn}`.
+    pub d: Vec<f64>,
+}
+
+/// Evaluate the local observables of an arbitrary number of orbitals at
+/// `tstp` from the solver's density matrix: the Fock-state occupations
+/// are read with the bit convention `spin * norb + orb`, the energy as
+/// `Re tr(rho_s H_s(tstp))`; no model variant beyond the solver's own
+/// sector blocks is assumed.
+pub fn update_exp_vals_multiband(solver: &ImpuritySolver, tstp: i64) -> MultibandObservables {
+    let hs = &solver.hs;
+    let norb = hs.norb;
+    let rho = &solver.rho[(tstp + 1) as usize];
+    let mut obs = MultibandObservables {
+        q: 0.0,
+        e_int: 0.0,
+        n_up: vec![0.0; norb],
+        n_dn: vec![0.0; norb],
+        n: vec![0.0; norb],
+        m: 0.0,
+        d: vec![0.0; norb],
+    };
+    for s in 0..hs.ns() {
+        let d = hs.sectors[s].dim;
+        let h = solver.ham.sector_block(hs, s, tstp);
+        let mut tr = kadanoffbaym::complex::Complex::ZERO;
+        for i in 0..d {
+            for j in 0..d {
+                tr += rho[s].get(i, j) * h.get(j, i);
+            }
+        }
+        obs.e_int += tr.re;
+        obs.q += rho[s].trace().re;
+        for i in 0..d {
+            let w = rho[s].get(i, i).re;
+            let state = hs.sectors[s].states[i];
+            for orb in 0..norb {
+                let up = occupation(hs, state, orb, 0);
+                let dn = occupation(hs, state, orb, 1);
+                obs.n_up[orb] += w * up;
+                obs.n_dn[orb] += w * dn;
+                obs.n[orb] += w * (up + dn);
+                obs.m += w * (up - dn);
+                obs.d[orb] += w * up * dn;
+            }
+        }
+    }
+    obs
+}
+
 // ------------------------------------------------------------------
 // tests
 // ------------------------------------------------------------------

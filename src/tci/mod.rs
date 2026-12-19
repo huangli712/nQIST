@@ -66,7 +66,7 @@ pub mod weights;
 
 pub use cross::{Found, Limits, PrrLu, Shape, Slice, block_rook, cross_residual, prr_lu};
 pub use fit::Fit;
-pub use options::{PivotSearch, TciError, TciOptions, TciStats, Termination};
+pub use options::{PivotSearch, TciError, TciOptions, TciRealtimeOptions, TciStats, Termination};
 pub use rng::Rng;
 pub use tt::{CoreError, TensorTrain};
 pub use value::Value;

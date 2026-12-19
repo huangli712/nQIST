@@ -78,6 +78,22 @@ impl TciOptions {
     }
 }
 
+/// The integration and interpolation settings of the real-time rule of
+/// the grid of `Solver::Tci` ([`crate::tci::solver::rows`] and the rings
+/// of [`crate::tci::green::Green`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TciRealtimeOptions {
+    /// The Gregory window of the rule of the grid, kept in `1..=5` by the
+    /// weights. `None` uses the `kt` of the solver. It also sets the
+    /// Lagrange degree of the rings of the Green's function.
+    pub window: Option<usize>,
+    /// The Lagrange degree of the reader of the real-time rows of the
+    /// chains between grid points. `None` uses 16, capped by the shorter
+    /// branch as before; a value is capped the same way and kept at least
+    /// one.
+    pub degree: Option<usize>,
+}
+
 /// Why an interpolation stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Termination {

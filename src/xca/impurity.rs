@@ -22,7 +22,7 @@ use crate::xca;
 use crate::xca::solver::Normalization;
 use crate::xca::twotime::TwoTimeLine;
 use kadanoffbaym::complex::Complex;
-use kadanoffbaym::types::{Contour, GreenTimeStep, MATSUBARA, Sign};
+use kadanoffbaym::types::{Contour, ContourGreen, GreenTimeStep, MATSUBARA, Sign};
 use kadanoffbaym::weights::Integrator;
 
 /// The margin that [`XcaSettings::auto_w_max`] and
@@ -289,13 +289,33 @@ impl ImpuritySolver {
             engine.maxiter = self.xca_maxiter;
             engine.hyb_tol = self.xca_compress.then_some(self.xca_hyb_tol);
             // the bosonic bath (Holstein) on the basis of the engine: the
-            // lines enter the diagrams of every order
-            let boson = self
-                .boson
-                .as_ref()
-                .map(|bath| crate::xca::bridge::boson_on_basis(&engine.itops, bath, &engine.model))
-                .transpose()
-                .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+            // lines enter the diagrams of every order; explicit multi-pole
+            // lines replace the single-Einstein fit of `d0`/`d0_cc`
+            let boson = if let Some(lines) = self.xca_boson_lines.as_ref() {
+                self.boson
+                    .as_ref()
+                    .ok_or_else(|| {
+                        "explicit XCA boson lines need the vertex blocks of set_boson_bath"
+                            .to_string()
+                    })
+                    .and_then(|bath| {
+                        crate::xca::bridge::boson_lines_on_basis(
+                            &engine.itops,
+                            lines,
+                            &bath.blocks,
+                            &engine.model,
+                        )
+                    })
+                    .map(Some)
+            } else {
+                self.boson
+                    .as_ref()
+                    .map(|bath| {
+                        crate::xca::bridge::boson_on_basis(&engine.itops, bath, &engine.model)
+                    })
+                    .transpose()
+            }
+            .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
             let solution = engine
                 .solve(pp_ints, boson.as_ref())
                 .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
@@ -313,7 +333,7 @@ impl ImpuritySolver {
         eprintln!("xca: {iterations} iterations, diff {diff:e}");
         // the premise of the real-time orders >= 3, said once, before a
         // real-time step stops on it
-        if self.order >= 3 && !self.chain_grid_warned {
+        if self.order >= 3 && !self.chain_grid_warned && self.xca_boson_lines.is_none() {
             let functions = self.sigma_chain_functions(pp_ints);
             if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
                 self.chain_grid_warned = true;
@@ -333,7 +353,11 @@ impl ImpuritySolver {
     /// steps ([`LineCache`]): a step completes them from the window of
     /// the previous one by the new row of the bath, and the
     /// single-particle Green's functions of the step share them.
-    pub(crate) fn set_sigma_tstp_xca(&mut self, tstp: i64, pp_ints: &[Hybridization]) {
+    pub(crate) fn set_sigma_tstp_xca(
+        &mut self,
+        tstp: i64,
+        pp_ints: &[Hybridization],
+    ) -> Result<(), String> {
         // fresh timestep: zero the touched rows (the stock
         // set_sigma_tstp semantics; the evaluators accumulate only)
         for si in 0..self.hs.ns() {
@@ -406,7 +430,7 @@ impl ImpuritySolver {
             // the chains read: said before anything is fitted
             let functions = self.chain_functions(pp_ints, sks.iter().map(|sk| &sk.chain));
             if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
-                panic!("{report}");
+                return Err(report);
             }
             xca::chain::add_sigma_tstp_chain(
                 tstp,
@@ -420,6 +444,7 @@ impl ImpuritySolver {
                 &mut self.pp_sigma,
             );
         }
+        Ok(())
     }
 
     /// Real-time steps need `nt >= kt`: the start window solves the
@@ -429,13 +454,19 @@ impl ImpuritySolver {
     /// lacks the rows they need (an equilibrium-only run may use any
     /// `nt`; the native kernels of `Solver::Ppsc` read the rows up to
     /// `tstp` only).
+    pub(crate) fn real_time_grid_error(&self) -> Option<String> {
+        ((self.nt as i64) < self.kt as i64).then(|| {
+            format!(
+                "real-time steps need nt >= kt (the start window covers 0..=kt): nt = {}, kt = {}",
+                self.nt, self.kt
+            )
+        })
+    }
+
     pub(crate) fn check_real_time_grid(&self) {
-        assert!(
-            self.nt as i64 >= self.kt as i64,
-            "real-time steps need nt >= kt (the start window covers 0..=kt): nt = {}, kt = {}",
-            self.nt,
-            self.kt
-        );
+        if let Some(error) = self.real_time_grid_error() {
+            panic!("{error}");
+        }
     }
 
     /// The propagators and the bath lines the self-energy skeletons of
@@ -529,8 +560,8 @@ impl ImpuritySolver {
     ) -> Option<String> {
         let (props, deltas) = functions;
         let (beta, eps, ntau) = (self.beta, self.rt_twotime_tol, self.ntau);
-        let engine = self.xca.as_ref().expect("Solver::Xca without its engine");
-        let n = engine.model.fock.n;
+        let engine = self.xca.as_ref();
+        let n = self.hs.norb * 2;
         // the bosonic lines of the bath behind the channels of `pp_ints`
         let boson: [Option<&kadanoffbaym::types::ContourGreen>; 2] = self
             .boson
@@ -585,6 +616,7 @@ impl ImpuritySolver {
                     .map(|&s| self.pp_g[s].mat.raw().to_vec())
                     .collect()
             } else {
+                let engine = engine.expect("Solver::Xca without its engine");
                 let taus: Vec<f64> = (0..=points)
                     .map(|m| beta * m as f64 / points as f64)
                     .collect();
@@ -617,6 +649,7 @@ impl ImpuritySolver {
                 let series: Vec<Complex> = if points == ntau {
                     g.mat.raw()[..=points].to_vec()
                 } else if let Some(ab) = ab {
+                    let engine = engine.expect("Solver::Xca without its engine");
                     let value = |tau: f64| -> Complex {
                         engine
                             .itops
@@ -677,6 +710,28 @@ impl ImpuritySolver {
         if coarse == 0 {
             return None;
         }
+        if engine.is_none() {
+            let (mut what, lines) = (
+                Vec::new(),
+                bad.1.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+            );
+            if !bad.0.is_empty() {
+                what.push(format!("the propagators of the sectors {:?}", bad.0));
+            }
+            if !lines.is_empty() {
+                what.push(format!("the bath lines {lines:?}"));
+            }
+            let family = match self.solver {
+                Solver::Ppsc => "Solver::Ppsc",
+                Solver::Tci => "Solver::Tci",
+                _ => "Solver::Xca",
+            };
+            return Some(format!(
+                "{family}: the real-time orders >= 3 need an imaginary-time grid that resolves the Matsubara components: {ntau} points cannot represent {coarse} of them within a hundredfold the tolerance {eps:.1e} ({}); raise `ntau` or loosen `rt_twotime_tol`",
+                what.join(" and ")
+            ));
+        }
+        let engine = engine.expect("Solver::Xca without its engine");
         // the hybridization on the grid of the solver, on the basis of the engine
         let coefs: Vec<Vec<Complex>> = if channels.is_empty() {
             Vec::new()
@@ -738,19 +793,126 @@ impl ImpuritySolver {
     }
 
     /// The one-time correlators `<T A_i(tau_m) B_j(0)>` of the solution
-    /// of the last Matsubara step on the imaginary-time grid, `m = 0..=ntau`
-    /// (`Solver::Xca`): one row per `tau_m`, one column per pair `(i, j)`
-    /// of the operators ([`crate::xca::bridge::Operator`]).
+    /// of the last Matsubara step on the imaginary-time grid, `m = 0..=ntau`:
+    /// one row per `tau_m`, one column per pair `(i, j)` of the operators
+    /// ([`crate::xca::bridge::Operator`]). `Solver::Xca` reads its engine;
+    /// `Solver::Ppsc` and `Solver::Tci` fit their pseudo-particle
+    /// propagator and hybridization of the last Matsubara step to the DLR
+    /// basis and evaluate the same skeleton topologies with the XCA
+    /// evaluator (orders 1..=3; the bosonic bath of the correlator path is
+    /// the single Einstein mode of [`crate::xca::bridge::boson_on_basis`]).
     pub fn get_correlator(
         &self,
         ops_tau: &[&crate::xca::bridge::Operator],
         ops_0: &[&crate::xca::bridge::Operator],
     ) -> Result<Vec<Vec<Complex>>, String> {
-        let engine = self
-            .xca
-            .as_ref()
-            .ok_or_else(|| "one-time correlators need Solver::Xca".to_string())?;
-        engine.correlator_on_grid(ops_tau, ops_0)
+        match self.solver {
+            Solver::Xca => self
+                .xca
+                .as_ref()
+                .ok_or_else(|| "one-time correlators need Solver::Xca".to_string())?
+                .correlator_on_grid(ops_tau, ops_0),
+            Solver::Ppsc | Solver::Tci => self.correlator_from_matsubara(ops_tau, ops_0),
+            Solver::Ipt => {
+                Err("one-time correlators are not available for Solver::Ipt".to_string())
+            }
+        }
+    }
+
+    /// The one-time correlators of `Solver::Ppsc` and `Solver::Tci` from
+    /// the pseudo-particle propagator and the hybridization of the last
+    /// Matsubara step, fitted to the DLR basis and evaluated by the XCA
+    /// evaluator's skeleton topologies of the orders `1..=order`.
+    fn correlator_from_matsubara(
+        &self,
+        ops_tau: &[&crate::xca::bridge::Operator],
+        ops_0: &[&crate::xca::bridge::Operator],
+    ) -> Result<Vec<Vec<Complex>>, String> {
+        let channels = self.last_matsubara.as_ref().ok_or_else(|| {
+            "one-time correlators of Solver::Ppsc and Solver::Tci need a Matsubara step".to_string()
+        })?;
+        let n = 2 * self.hs.norb;
+        let deltas: Vec<ContourGreen> = channels.iter().map(|c| c.contour(self.beta)).collect();
+        let pp_ints: Vec<Hybridization> = channels
+            .iter()
+            .zip(&deltas)
+            .map(|(c, d)| Hybridization {
+                delta: d,
+                op_cre_fl: c.op_cre_fl,
+                op_ann_fl: c.op_ann_fl,
+                fermion: c.fermion,
+                backward: c.backward,
+            })
+            .collect();
+        let model = crate::xca::bridge::Model::new(&self.hs, &self.ham, MATSUBARA)?;
+        let itops =
+            crate::xca::imtime::ImTimeOps::new(self.beta, self.beta * self.xca_w_max, self.xca_eps);
+        let delta_grid = crate::xca::bridge::hybridization_on_grid(&pp_ints, n, self.ntau)?;
+        let (poles, coeffs) = crate::xca::bridge::hybridization_on_basis(&itops, &delta_grid)?;
+        let mut ev = crate::xca::solver::Solver::new(
+            &itops,
+            &model.fock,
+            &model.h_loc,
+            &poles,
+            &coeffs,
+            self.order,
+        )?;
+        if let Some(bath) = &self.boson {
+            let dlr_bath = crate::xca::bridge::boson_on_basis(&itops, bath, &model)?;
+            ev.set_boson_bath(Some(dlr_bath))?;
+        }
+        let taus: Vec<f64> = (0..=self.ntau)
+            .map(|m| self.beta * m as f64 / self.ntau as f64)
+            .collect();
+        let mut ppgf = crate::xca::sectors::Ppgf::zeros(&model.fock, itops.r);
+        for b in 0..model.fock.n_blocks() {
+            let sector = model.sector_of_block[b];
+            let d = model.fock.blocks[b].len();
+            let k = d * d;
+            let mut vals = vec![Complex::ZERO; (self.ntau + 1) * k];
+            for m in 0..=self.ntau {
+                vals[m * k..(m + 1) * k].copy_from_slice(&self.pp_g[sector].mat.block(m)[..k]);
+            }
+            let coefs = itops.fit_coefs_columns(&taus, &vals, k).map_err(|e| {
+                format!("the DLR fit of the pseudo-particle propagator of sector {sector}: {e}")
+            })?;
+            for (t, &tau) in itops.tau.iter().enumerate() {
+                itops.coefs2eval_columns_into(
+                    &coefs,
+                    k,
+                    tau,
+                    &mut ppgf.blocks[b][t * k..(t + 1) * k],
+                );
+            }
+        }
+        let sc = crate::xca::solver::SelfConsistent {
+            ppgf,
+            sigma: crate::xca::sectors::Ppgf::zeros(&model.fock, itops.r),
+            eta: 0.0,
+            z: 1.0,
+            diff: 0.0,
+            iterations: 0,
+            history: Vec::new(),
+        };
+        let ops_tau: Vec<_> = ops_tau.iter().map(|o| o.block_op(&model)).collect();
+        let ops_0: Vec<_> = ops_0.iter().map(|o| o.block_op(&model)).collect();
+        let refs_tau: Vec<_> = ops_tau.iter().collect();
+        let refs_0: Vec<_> = ops_0.iter().collect();
+        let raw = ev.one_time_correlator(&sc, &refs_tau, &refs_0)?;
+        let k = ops_tau.len() * ops_0.len();
+        let mut coefs = vec![Complex::ZERO; itops.r * k];
+        itops.vals2coefs_columns_into(&raw, k, &mut coefs);
+        let mut out = Vec::with_capacity(self.ntau + 1);
+        for m in 0..=self.ntau {
+            let tau = self.beta * m as f64 / self.ntau as f64;
+            let mut row = vec![Complex::ZERO; k];
+            itops.coefs2eval_columns_into(&coefs, k, tau, &mut row);
+            for z in row.iter_mut() {
+                *z = -*z;
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     /// The default set of one-time correlators of the model
@@ -779,14 +941,14 @@ impl ImpuritySolver {
 
     /// Real-time two-time correlators of the operator pairs
     /// `(A, B) = (ops_tau[k], ops_0[k])` at the real-time step `tstp >= 0`
-    /// (`Solver::Xca`): one step per pair, the loops of the orders 1 to
-    /// `order` through the chain evaluator of `xca::chain` on the
-    /// propagators and the bath of the last step, like the crossing
-    /// orders of [`Self::get_spgf`]. The operators of a pair must share
-    /// one fermion parity. The components are those of a Green's
-    /// function with `A` and `B` in the roles of the annihilation and
-    /// the creation operator (`s = -1` for a fermionic pair, `+1` for a
-    /// bosonic one), stored the way the steps of [`Self::get_spgf`] are:
+    /// (`Solver::Xca`, `Solver::Ppsc`, `Solver::Tci`): one step per pair,
+    /// the loops of the orders 1 to `order` through the chain evaluator of
+    /// `xca::chain` on the propagators and the bath of the last step, like
+    /// the crossing orders of [`Self::get_spgf`]. The operators of a pair
+    /// must share one fermion parity. The components are those of a Green's
+    /// function with `A` and `B` in the roles of the annihilation and the
+    /// creation operator (`s = -1` for a fermionic pair, `+1` for a bosonic
+    /// one), stored the way the steps of [`Self::get_spgf`] are:
     /// `less(j, tstp) = i <B(t_tstp) A(t_j)>`;
     /// `ret(tstp, j) - conj(less(j, tstp)) = i s <A(t_tstp) B(t_j)>`;
     /// `lmix(0, ntau - m)` is the conjugate of
@@ -803,8 +965,10 @@ impl ImpuritySolver {
         tstp: i64,
         pp_ints: &[Hybridization],
     ) -> Result<Vec<GreenTimeStep>, String> {
-        if !matches!(self.solver, Solver::Xca) {
-            return Err("two-time correlators in real time need Solver::Xca".to_string());
+        if matches!(self.solver, Solver::Ipt) {
+            return Err(
+                "two-time correlators in real time are not available for Solver::Ipt".to_string(),
+            );
         }
         if ops_tau.len() != ops_0.len() {
             return Err(format!(
@@ -826,7 +990,9 @@ impl ImpuritySolver {
             self.nt as f64 * self.h,
             self.beta,
         );
-        self.check_real_time_grid();
+        if let Some(error) = self.real_time_grid_error() {
+            return Err(error);
+        }
         self.get_correlator_xca(&contour, ops_tau, ops_0, tstp, pp_ints)
     }
 
@@ -869,7 +1035,7 @@ impl ImpuritySolver {
         verts: &[GfVertex],
         tstp: i64,
         pp_ints: &[Hybridization],
-    ) -> Vec<GreenTimeStep> {
+    ) -> Result<Vec<GreenTimeStep>, String> {
         let sk = crate::skeleton::lines(pp_ints, self.boson.as_ref());
         let n = tstp.max(self.kt as i64) as usize;
         let lines = self.rt_two_time_lines(&sk, n);
@@ -895,7 +1061,7 @@ impl ImpuritySolver {
             let mut loops = Vec::new();
             for k in 3..=self.order {
                 let skeletons = crate::skeleton::green_k(&self.hs, verts, &sk, k)
-                    .unwrap_or_else(|e| panic!("Solver::Xca: {e}"));
+                    .map_err(|e| format!("Solver::Xca: {e}"))?;
                 for g in &skeletons {
                     loops.push(xca::chain::GreenLoop::from_green_k(g, &self.pp_g));
                 }
@@ -904,7 +1070,7 @@ impl ImpuritySolver {
             // the loops read: said before anything is fitted
             let functions = self.chain_functions(pp_ints, loops.iter().map(|l| &l.chain));
             if let Some(report) = self.chain_grid_report(pp_ints, &functions) {
-                panic!("{report}");
+                return Err(report);
             }
             xca::chain::add_green_tstp_chain(
                 tstp,
@@ -918,7 +1084,7 @@ impl ImpuritySolver {
                 &mut out,
             );
         }
-        out
+        Ok(out)
     }
 
     /// The correlator loops of the orders 1 to `order` through the chain
@@ -982,50 +1148,184 @@ impl ImpuritySolver {
     }
 
     /// The single-particle Green's function of the last Matsubara
-    /// solution of `Solver::Xca` in pole form
-    /// ([`crate::xca::bridge::Engine::green_poles`]):
-    /// `G(i nu) = sum_k c_k / (i nu - om_k)` with one `n x n` residue
-    /// matrix per pole (rows annihilated, columns created flavours, the
-    /// mode `spin * norb + orb`).
+    /// solution in pole form: for `Solver::Xca`
+    /// ([`crate::xca::bridge::Engine::green_poles`]); for `Solver::Ppsc`
+    /// and `Solver::Tci` the `n x n` Matsubara Green's function of the
+    /// last Matsubara step on the imaginary-time grid fitted to the DLR
+    /// basis (`xca_w_max`, `xca_eps`). `G(i nu) = sum_k c_k / (i nu - om_k)`
+    /// with one `n x n` residue matrix per pole (rows annihilated,
+    /// columns created flavours, the mode `spin * norb + orb`).
     ///
     /// The poles are DLR frequencies, not physical poles: the form serves
     /// on the Matsubara axis ([`Self::get_gf_iw`]), not as a spectral
     /// function near the real axis (see
     /// [`crate::xca::bridge::Engine::green_poles`]).
     pub fn get_gf_poles(&self) -> Result<xca::compress::SumOfPoles, String> {
-        self.xca
-            .as_ref()
-            .ok_or_else(|| "the pole form of the Green's function needs Solver::Xca".to_string())?
-            .green_poles()
+        match self.solver {
+            Solver::Xca => self
+                .xca
+                .as_ref()
+                .ok_or_else(|| {
+                    "the pole form of the Green's function needs Solver::Xca".to_string()
+                })?
+                .green_poles(),
+            Solver::Ppsc | Solver::Tci => self.assembled_gf_poles(),
+            Solver::Ipt => Err(
+                "the pole form of the Green's function is not available for Solver::Ipt"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// The Green's function `G^M(tau_m)` of `Solver::Ppsc` and
+    /// `Solver::Tci` on the whole imaginary-time grid, fitted to the DLR
+    /// basis as a sum of poles, from the Matsubara hybridization of the
+    /// last Matsubara step.
+    fn assembled_gf_poles(&self) -> Result<xca::compress::SumOfPoles, String> {
+        let channels = self.last_matsubara.as_ref().ok_or_else(|| {
+            "the frequency-axis entries of Solver::Ppsc and Solver::Tci need a Matsubara step"
+                .to_string()
+        })?;
+        let n = 2 * self.hs.norb;
+        let mut verts = Vec::with_capacity(n * n);
+        for a in 0..n {
+            for b in 0..n {
+                verts.push(GfVertex {
+                    op_ann_fl: a,
+                    op_cre_fl: n + b,
+                });
+            }
+        }
+        let deltas: Vec<ContourGreen> = channels.iter().map(|c| c.contour(self.beta)).collect();
+        let pp_ints: Vec<Hybridization> = channels
+            .iter()
+            .zip(&deltas)
+            .map(|(c, d)| Hybridization {
+                delta: d,
+                op_cre_fl: c.op_cre_fl,
+                op_ann_fl: c.op_ann_fl,
+                fermion: c.fermion,
+                backward: c.backward,
+            })
+            .collect();
+        let samples = self.get_spgf_mat(&verts, &pp_ints);
+        let itops =
+            crate::xca::imtime::ImTimeOps::new(self.beta, self.beta * self.xca_w_max, self.xca_eps);
+        let taus: Vec<f64> = (0..=self.ntau)
+            .map(|m| self.beta * m as f64 / self.ntau as f64)
+            .collect();
+        let mut residues = vec![vec![Complex::ZERO; n * n]; itops.r];
+        for a in 0..n {
+            for b in 0..n {
+                let vals = &samples[a * n + b];
+                if vals.iter().all(|z| *z == Complex::ZERO) {
+                    continue;
+                }
+                let coefs = itops
+                    .fit_coefs(&taus, vals)
+                    .map_err(|e| format!("the DLR fit of G(tau) ({a}, {b}): {e}"))?;
+                for (l, &c) in coefs.iter().enumerate() {
+                    residues[l][a * n + b] = c;
+                }
+            }
+        }
+        let poles = itops.rf.iter().map(|&w| w / self.beta).collect();
+        Ok(xca::compress::SumOfPoles::new(poles, residues, n))
+    }
+
+    /// The hybridization poles of `Solver::Ppsc` and `Solver::Tci` for the
+    /// Dyson equation of [`Self::get_sigma_iw`], from the Matsubara
+    /// hybridization channels of the last Matsubara step.
+    fn assembled_hybridization_poles(&self) -> Result<xca::compress::SumOfPoles, String> {
+        let channels = self.last_matsubara.as_ref().ok_or_else(|| {
+            "the frequency-axis entries of Solver::Ppsc and Solver::Tci need a Matsubara step"
+                .to_string()
+        })?;
+        let n = 2 * self.hs.norb;
+        let deltas: Vec<ContourGreen> = channels.iter().map(|c| c.contour(self.beta)).collect();
+        let pp_ints: Vec<Hybridization> = channels
+            .iter()
+            .zip(&deltas)
+            .map(|(c, d)| Hybridization {
+                delta: d,
+                op_cre_fl: c.op_cre_fl,
+                op_ann_fl: c.op_ann_fl,
+                fermion: c.fermion,
+                backward: c.backward,
+            })
+            .collect();
+        let delta_grid = crate::xca::bridge::hybridization_on_grid(&pp_ints, n, self.ntau)?;
+        let itops =
+            crate::xca::imtime::ImTimeOps::new(self.beta, self.beta * self.xca_w_max, self.xca_eps);
+        let (poles, residues) = crate::xca::bridge::hybridization_on_basis(&itops, &delta_grid)?;
+        Ok(xca::compress::SumOfPoles::new(poles, residues, n))
+    }
+
+    /// The one-particle block of the local Hamiltonian for the Dyson
+    /// equation of [`Self::get_sigma_iw`], in the flavour order of
+    /// [`crate::xca::bridge::Engine::one_body_levels`].
+    fn physical_one_body_levels(&self) -> Vec<Complex> {
+        let n = 2 * self.hs.norb;
+        let dim = self.hs.nh();
+        let h = crate::ed::hamiltonian_at(&self.ham, &self.hs, &[], &[], MATSUBARA)
+            .raw()
+            .to_vec();
+        let mut out = vec![Complex::ZERO; n * n];
+        for a in 0..n {
+            for b in 0..n {
+                out[a * n + b] = h[(1usize << a) * dim + (1usize << b)];
+            }
+        }
+        out
     }
 
     /// `G(i nu)` on the Matsubara frequencies `nu` (the real parts; the
     /// points are `i nu`), one `n x n` matrix (row-major) per frequency
     /// in the layout of [`Self::get_gf_poles`]: the Lehmann form of the
-    /// XCA solution, exact to the accuracy of its DLR representation.
+    /// solution (for Ppsc and TCI the DLR fit of the Matsubara Green's
+    /// function of the last Matsubara step), exact to the accuracy of its
+    /// DLR representation.
     pub fn get_gf_iw(&self, nu: &[f64]) -> Result<Vec<Vec<Complex>>, String> {
         let g = self.get_gf_poles()?;
         Ok(nu.iter().map(|&x| g.value(Complex::new(0.0, x))).collect())
     }
 
     /// The self-energy on the Matsubara frequencies `nu` (the layout of
-    /// [`Self::get_gf_iw`]), by the Dyson equation of the XCA solution,
+    /// [`Self::get_gf_iw`]), by the Dyson equation of the solution,
     /// `Sigma(i nu) = i nu - h - Delta(i nu) - G(i nu)^{-1}`: `h` is the
     /// one-particle block of the local Hamiltonian
     /// ([`crate::xca::bridge::Engine::one_body_levels`]; the Hartree
     /// shifts of the nQIST models are part of it), `Delta` the
     /// hybridization of the solution
-    /// ([`crate::xca::bridge::Engine::hybridization_poles`]). So
-    /// `i nu - h - Delta - Sigma` inverts to `G`; in the atomic limit
+    /// ([`crate::xca::bridge::Engine::hybridization_poles`]; for Ppsc and
+    /// TCI the DLR fit of the Matsubara hybridization of the last step).
+    /// So `i nu - h - Delta - Sigma` inverts to `G`; in the atomic limit
     /// `Sigma` tends to `U <n_{-sigma}>` at high frequency for the
     /// single band.
     pub fn get_sigma_iw(&self, nu: &[f64]) -> Result<Vec<Vec<Complex>>, String> {
-        let engine = self
-            .xca
-            .as_ref()
-            .ok_or_else(|| "the self-energy on the frequency axis needs Solver::Xca".to_string())?;
-        let g = engine.green_poles()?;
-        let (delta, h) = (engine.hybridization_poles(), engine.one_body_levels());
+        let (g, delta, h) = match self.solver {
+            Solver::Xca => {
+                let engine = self.xca.as_ref().ok_or_else(|| {
+                    "the self-energy on the frequency axis needs Solver::Xca".to_string()
+                })?;
+                (
+                    engine.green_poles()?,
+                    engine.hybridization_poles(),
+                    engine.one_body_levels(),
+                )
+            }
+            Solver::Ppsc | Solver::Tci => (
+                self.get_gf_poles()?,
+                self.assembled_hybridization_poles()?,
+                self.physical_one_body_levels(),
+            ),
+            Solver::Ipt => {
+                return Err(
+                    "the self-energy on the frequency axis is not available for Solver::Ipt"
+                        .to_string(),
+                );
+            }
+        };
         let n = g.n;
         let mut out = Vec::with_capacity(nu.len());
         for &x in nu {

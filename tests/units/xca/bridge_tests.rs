@@ -1447,6 +1447,27 @@ fn solver_refuses_real_time_steps_on_a_contour_shorter_than_the_start_window() {
     solver.pp_step(0, &pp_ints);
 }
 
+/// The fallible real-time entry points of `Solver::Xca` report the same
+/// failures as the panicking ones as `Err`: the `nt >= kt` precondition
+/// of the start window and the Matsubara-step refusal of `update_sigma`.
+#[test]
+fn solver_xca_try_methods_report_the_realtime_failures_as_errors() {
+    let (nt, ntau, beta, h, kt) = (4, 128, 5.0, 0.02, 5);
+    let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);
+    let mut solver = ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Family::Xca, 1, hs, ham);
+    solver.solve_atomic();
+    let pp_ints = get_pp_ints(&delta, &delta_cc, &solver);
+    let verts = get_gf_verts(&solver);
+    let sigma = solver.try_update_sigma(0, &pp_ints).unwrap_err();
+    assert!(sigma.contains("real-time steps need nt >= kt"), "{sigma}");
+    let gf = solver.try_get_spgf(&verts, 0, &pp_ints).unwrap_err();
+    assert!(gf.contains("real-time steps need nt >= kt"), "{gf}");
+    let mat = solver.try_update_sigma(MATSUBARA, &pp_ints).unwrap_err();
+    assert!(mat.contains("has no Matsubara step"), "{mat}");
+    let negative = solver.try_get_spgf(&verts, -1, &pp_ints).unwrap_err();
+    assert!(negative.contains("real-time axis"), "{negative}");
+}
+
 /// Real-time steps of `Solver::Xca` at the orders >= 3 take a boson
 /// bath: the chain evaluator reads its two lines as the two-time
 /// kernels of the orders 1 and 2 do, each with the statistics sign
@@ -2079,4 +2100,99 @@ fn spin_correlator_matches_triqs_xca_and_ed() {
         assert!(err <= [9.1e-2, 4.0e-2][order - 1], "order {order}: {err:e}");
         err_previous = err;
     }
+}
+
+/// Explicit multi-pole bosonic lines on `Solver::Xca`: a two-mode
+/// propagator passed through `set_xca_boson_lines` reproduces the native
+/// NCA+Holstein solution (the single-mode bridge fit is not used).
+#[test]
+fn solver_xca_explicit_multipole_boson_lines_match_the_native_nca() {
+    use crate::xca::boson::BosonPoleLine;
+
+    let (nt, ntau, beta, h, kt) = (4, 256, 8.0, 0.02, 5);
+    let (hs, ham, delta, delta_cc) = dimer(nt, ntau, beta, h);
+    let modes = [(0.7f64, 0.1f64), (1.2f64, 0.05f64)];
+    let mk_bath = || {
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+        let mut d0 = ContourGreen::new(&contour, Sign::Bose, Complex::ZERO);
+        for m in 0..=ntau {
+            let tau = beta * m as f64 / ntau as f64;
+            let mut v = 0.0f64;
+            for &(omega, s) in &modes {
+                let nb = 1.0 / ((beta * omega).exp() - 1.0);
+                v += -s * ((nb + 1.0) * (-omega * tau).exp() + nb * (omega * tau).exp());
+            }
+            d0.mat.block_mut(m)[0] = Complex::new(v, 0.0);
+        }
+        let mut d0_cc = ContourGreen::new(&contour, Sign::Bose, Complex::ZERO);
+        crate::boson::set_bwd_from_fwd_boson_mat(&mut d0_cc, &d0);
+        crate::ppsc::nca::BosonBath {
+            d0,
+            d0_cc,
+            blocks: crate::boson::docc_blocks(&hs),
+        }
+    };
+    let mut native_solver = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Family::Ppsc,
+        1,
+        hs.clone(),
+        ham.clone(),
+    );
+    native_solver.set_boson_bath(Some(mk_bath()));
+    native_solver.solve_atomic();
+    let pp_ints = get_pp_ints(&delta, &delta_cc, &native_solver);
+    let verts = get_gf_verts(&native_solver);
+    let (mut g_native, _) = iterate_native(&mut native_solver, &pp_ints, &verts);
+    let g_native = g_native.remove(0);
+    let mu_native = native_solver.pp_mu;
+
+    let mut poles = Vec::new();
+    let mut coefs = Vec::new();
+    for &(omega, s) in &modes {
+        let nb = 1.0 / ((beta * omega).exp() - 1.0);
+        poles.push(omega);
+        coefs.push(-0.5 * s * (nb + 1.0));
+        poles.push(-omega);
+        coefs.push(-0.5 * s * nb);
+    }
+    let line = BosonPoleLine::new(poles, coefs).unwrap();
+    let mut xca_solver = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Family::Xca,
+        1,
+        hs.clone(),
+        ham.clone(),
+    );
+    xca_solver.set_boson_bath(Some(mk_bath()));
+    xca_solver.set_xca_boson_lines(Some(vec![line.clone(), line]));
+    xca_solver.solve_atomic();
+    let line_log = xca_solver.pp_step(MATSUBARA, &pp_ints).unwrap();
+    let g_xca = xca_solver.get_spgf_mat(&verts, &pp_ints).remove(0);
+    let dev_sigma = native_solver
+        .pp_sigma
+        .iter()
+        .zip(&xca_solver.pp_sigma)
+        .map(|(x, y)| {
+            (0..=ntau)
+                .map(|m| worst(x.mat.block(m), y.mat.block(m)))
+                .fold(0.0f64, f64::max)
+        })
+        .fold(0.0f64, f64::max);
+    let dev_g = worst(&g_native, &g_xca);
+    let dev_mu = (mu_native - xca_solver.pp_mu).abs();
+    eprintln!(
+        "explicit two-mode boson lines: {line_log}; max |G_native - G_xca| = {dev_g:e}, max |Sigma_native - Sigma_xca| = {dev_sigma:e}, |pp_mu diff| = {dev_mu:e}"
+    );
+    assert!(dev_g <= 1e-7, "G {dev_g:e}");
+    assert!(dev_sigma <= 1e-6, "Sigma {dev_sigma:e}");
+    assert!(dev_mu <= 1e-8, "pp_mu {dev_mu:e}");
 }

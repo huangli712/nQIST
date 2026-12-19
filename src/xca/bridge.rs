@@ -32,7 +32,7 @@ use crate::ed;
 use crate::hamilton::LocalHamiltonian;
 use crate::hilbert::HilbertSpace;
 use crate::ppsc::nca::{GfVertex, Hybridization};
-use crate::xca::boson::{BosonBath as DlrBosonBath, BosonLine};
+use crate::xca::boson::{BosonBath as DlrBosonBath, BosonLine, BosonPoleLine};
 use crate::xca::compress::{self, SumOfPoles};
 use crate::xca::grid;
 use crate::xca::imtime::ImTimeOps;
@@ -321,11 +321,21 @@ pub fn boson_on_basis(
     if lines.is_empty() {
         return Err("the bosonic bath has no propagator".to_string());
     }
-    let mut blocks = Vec::with_capacity(model.fock.n_blocks());
+    Ok(DlrBosonBath::new(
+        lines,
+        BlockOp {
+            blocks: boson_vertex_blocks(model, &bath.blocks),
+        },
+    ))
+}
+
+/// The vertex blocks of the nQIST boson bath on the Fock-space blocks of
+/// `model`.
+fn boson_vertex_blocks(model: &Model, blocks: &[(usize, DenseMat)]) -> Vec<Option<OpBlock>> {
+    let mut out = Vec::with_capacity(model.fock.n_blocks());
     for b in 0..model.fock.n_blocks() {
         let sector = model.sector_of_block[b];
-        let blk = bath
-            .blocks
+        let blk = blocks
             .iter()
             .find(|(s, _)| *s == sector)
             .map(|(_, m)| OpBlock {
@@ -334,9 +344,37 @@ pub fn boson_on_basis(
                 cols: m.ncols(),
                 data: m.raw().to_vec(),
             });
-        blocks.push(blk);
+        out.push(blk);
     }
-    Ok(DlrBosonBath::new(lines, BlockOp { blocks }))
+    out
+}
+
+/// The bosonic bath of the solver on the DLR basis of `itops` from
+/// explicit multi-pole lines: every [`BosonPoleLine`] becomes one
+/// [`BosonLine`] ([`BosonLine::new`]), and the vertex blocks are taken
+/// from the nQIST boson bath `blocks` (the blocks of [`boson_on_basis`]'s
+/// input).
+pub fn boson_lines_on_basis(
+    itops: &ImTimeOps,
+    lines: &[BosonPoleLine],
+    blocks: &[(usize, DenseMat)],
+    model: &Model,
+) -> Result<DlrBosonBath, String> {
+    if lines.is_empty() {
+        return Err("the bosonic bath has no line".to_string());
+    }
+    let mut built = Vec::with_capacity(lines.len());
+    for (k, line) in lines.iter().enumerate() {
+        let made = BosonLine::new(itops, &line.poles, &line.coefs)
+            .map_err(|e| format!("the bosonic line {k}: {e}"))?;
+        built.push(made);
+    }
+    Ok(DlrBosonBath::new(
+        built,
+        BlockOp {
+            blocks: boson_vertex_blocks(model, blocks),
+        },
+    ))
 }
 
 /// An operator on the impurity Hilbert space for one-time correlators: a

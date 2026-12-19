@@ -7,9 +7,9 @@
 use std::num::NonZeroUsize;
 
 use kadanoffbaym::complex::Complex;
-use kadanoffbaym::types::{Contour, GreenTimeStep, MATSUBARA, Sign};
+use kadanoffbaym::types::{Contour, ContourGreen, GreenTimeStep, MATSUBARA, Sign};
 
-use super::contour::{Path, Stored};
+use super::contour::{Element, Path, Stored};
 use super::green::Green;
 use super::integrand::{Line, Operator, Pair, State};
 use super::options::TciError;
@@ -26,34 +26,227 @@ fn stop(error: TciError) -> ! {
 
 /// The order of the solver as the chains and the rings take it.
 fn order(solver: &ImpuritySolver) -> NonZeroUsize {
-    NonZeroUsize::new(solver.order).expect("Solver::Tci needs the order 1 or 2")
+    NonZeroUsize::new(solver.order).expect("Solver::Tci needs the order 1, 2 or 3")
+}
+
+/// A backward channel read as its forward partner: on the imaginary
+/// axis `Delta(tau) = -Delta_cc(beta - tau)`, and on the real-time
+/// components the inverse of `set_bwd_from_fwd_tstp`. The blocks of a
+/// TCI bath line are scalar.
+struct BackwardAsForward<'a> {
+    bwd: &'a ContourGreen,
+}
+
+impl<'a> BackwardAsForward<'a> {
+    fn new(bwd: &'a ContourGreen) -> Self {
+        Self { bwd }
+    }
+
+    fn scalar(at: Element) {
+        assert_eq!(
+            at,
+            Element::SCALAR,
+            "BackwardAsForward: the blocks of a TCI bath line are scalar"
+        );
+    }
+
+    fn ret(&self, t1: usize, t2: usize) -> Complex {
+        let v = self.bwd.ret.raw_block_at(t1 as i64, t2 as i64)[0];
+        if t1 == t2 { -v } else { v.conj() }
+    }
+
+    fn less(&self, t1: usize, t2: usize) -> Complex {
+        let v = self.bwd.less.raw_block_at(t1 as i64, t2 as i64)[0];
+        if t1 == t2 {
+            v + self.ret(t1, t1).conj()
+        } else {
+            (self.ret(t2, t1) - v).conj()
+        }
+    }
+}
+
+impl Stored for BackwardAsForward<'_> {
+    fn greater(&self, at: Element, t1: usize, t2: usize) -> Complex {
+        Self::scalar(at);
+        if t1 > t2 {
+            self.ret(t1, t2) + self.lesser(at, t1, t2)
+        } else if t1 == t2 {
+            self.ret(t1, t1) + self.lesser(at, t1, t1)
+        } else {
+            -self.ret(t2, t1).conj() + self.lesser(at, t1, t2)
+        }
+    }
+
+    fn lesser(&self, at: Element, t1: usize, t2: usize) -> Complex {
+        Self::scalar(at);
+        if t1 <= t2 {
+            self.less(t1, t2)
+        } else {
+            -self.less(t2, t1).conj()
+        }
+    }
+
+    fn left(&self, at: Element, t: usize, tau: usize) -> Complex {
+        Self::scalar(at);
+        self.bwd
+            .lmix
+            .raw_block_at(t as i64, (self.bwd.ntau - tau) as i64)[0]
+            .conj()
+    }
+
+    fn right(&self, at: Element, tau: usize, t: usize) -> Complex {
+        Self::scalar(at);
+        -Complex::new(self.bwd.sign.as_i64() as f64, 0.0)
+            * self.bwd.lmix.raw_block_at(t as i64, tau as i64)[0]
+    }
+
+    fn matsubara(&self, at: Element, s: usize) -> Complex {
+        Self::scalar(at);
+        -self.bwd.mat.block(self.bwd.ntau - s)[0]
+    }
+
+    fn exchange(&self) -> f64 {
+        self.bwd.sign.as_i64() as f64
+    }
+}
+
+/// The prepared lines of a TCI call, owning the wrappers of backward-only
+/// channels while the lines borrow them.
+struct PreparedLines<'a> {
+    lines: Vec<PreparedLine<'a>>,
+}
+
+enum BathStore<'a> {
+    Borrowed(&'a dyn Stored),
+    Owned(Box<dyn Stored + 'a>),
+}
+
+struct PreparedLine<'a> {
+    bath: BathStore<'a>,
+    ann: Operator<'a>,
+    cre: Operator<'a>,
+    fermion: bool,
+}
+
+impl<'a> PreparedLines<'a> {
+    fn as_lines(&self) -> Vec<Line<'_>> {
+        self.lines
+            .iter()
+            .map(|line| {
+                let bath: &dyn Stored = match &line.bath {
+                    BathStore::Borrowed(stored) => *stored,
+                    BathStore::Owned(stored) => stored.as_ref(),
+                };
+                Line {
+                    bath,
+                    ann: line.ann,
+                    cre: line.cre,
+                    fermion: line.fermion,
+                }
+            })
+            .collect()
+    }
 }
 
 /// The hybridization channels of `pp_ints` and the boson bath as the
-/// lines of the chains and the rings: one line per forward fermion
-/// channel and, for a bosonic bath, its free propagator with the
-/// diagonal vertex blocks; the enumeration covers both directions of
-/// every line.
-fn lines<'a>(pp_ints: &[Hybridization<'a>], boson: Option<&'a BosonBath>) -> Vec<Line<'a>> {
-    let mut out: Vec<Line<'a>> = pp_ints
-        .iter()
-        .filter(|h| h.fermion && !h.backward)
-        .map(|h| Line {
-            bath: h.delta,
-            ann: Operator::Flavor(h.op_ann_fl),
-            cre: Operator::Flavor(h.op_cre_fl),
-            fermion: true,
-        })
-        .collect();
+/// lines of the chains and the rings, with the forward/backward
+/// convention of `Solver::Xca`: bosonic `pp_ints` are rejected, backward
+/// fermion channels are checked against their forward partners
+/// (`Delta_cc(tau) = -Delta(beta - tau)`) and reconstructed when no
+/// forward channel is present; the bosonic `d0_cc` is checked against
+/// the periodic mirror of `d0`. The enumeration covers both directions
+/// of every line.
+fn prepare_lines<'a>(
+    ntau: usize,
+    pp_ints: &[Hybridization<'a>],
+    boson: Option<&'a BosonBath>,
+) -> Result<PreparedLines<'a>, String> {
+    let mut forward: Vec<(usize, usize, &ContourGreen)> = Vec::new();
+    let mut backward: Vec<(usize, usize, &ContourGreen)> = Vec::new();
+    for h in pp_ints {
+        if !h.fermion {
+            return Err(
+                "a bosonic hybridization channel in pp_ints; pass the bosonic bath through set_boson_bath"
+                    .to_string(),
+            );
+        }
+        if h.delta.ntau != ntau {
+            return Err(format!(
+                "a hybridization channel on {} imaginary-time points, the solver has {ntau}",
+                h.delta.ntau
+            ));
+        }
+        if h.backward {
+            backward.push((h.op_cre_fl, h.op_ann_fl, h.delta));
+        } else {
+            forward.push((h.op_ann_fl, h.op_cre_fl, h.delta));
+        }
+    }
+    const BACKWARD_TOL: f64 = 1e-8;
+    for &(ann, cre, bwd) in &backward {
+        if let Some(&(_, _, fwd)) = forward.iter().find(|&&(a, c, _)| a == ann && c == cre) {
+            let scale = (0..=ntau)
+                .map(|m| fwd.mat.block(m)[0].abs())
+                .fold(0.0f64, f64::max);
+            let worst = (0..=ntau)
+                .map(|m| (fwd.mat.block(m)[0] + bwd.mat.block(ntau - m)[0]).abs())
+                .fold(0.0f64, f64::max);
+            if worst > BACKWARD_TOL * scale {
+                return Err(format!(
+                    "the backward channel ({ann}, {cre}) violates Delta_cc(tau) = -Delta(beta - tau) by {worst:e}"
+                ));
+            }
+        }
+    }
     if let Some(bath) = boson {
-        out.push(Line {
-            bath: &bath.d0,
+        if bath.d0.ntau != ntau || bath.d0_cc.ntau != ntau {
+            return Err(format!(
+                "the bosonic propagators are on {} and {} imaginary-time points, the solver has {ntau}",
+                bath.d0.ntau, bath.d0_cc.ntau
+            ));
+        }
+        let fwd = &bath.d0;
+        let bwd = &bath.d0_cc;
+        let scale = (0..=ntau)
+            .map(|m| fwd.mat.block(m)[0].abs())
+            .fold(0.0f64, f64::max);
+        let worst = (0..=ntau)
+            .map(|m| (bwd.mat.block(m)[0] - fwd.mat.block(ntau - m)[0]).abs())
+            .fold(0.0f64, f64::max);
+        if worst > BACKWARD_TOL * scale {
+            return Err(format!(
+                "the bosonic d0_cc violates d0_cc(tau) = d0(beta - tau) by {worst:e}"
+            ));
+        }
+    }
+    let mut lines = PreparedLines { lines: Vec::new() };
+    for &(ann, cre, fwd) in &forward {
+        lines.lines.push(PreparedLine {
+            bath: BathStore::Borrowed(fwd),
+            ann: Operator::Flavor(ann),
+            cre: Operator::Flavor(cre),
+            fermion: true,
+        });
+    }
+    for &(ann, cre, bwd) in &backward {
+        if !forward.iter().any(|&(a, c, _)| a == ann && c == cre) {
+            lines.lines.push(PreparedLine {
+                bath: BathStore::Owned(Box::new(BackwardAsForward::new(bwd))),
+                ann: Operator::Flavor(ann),
+                cre: Operator::Flavor(cre),
+                fermion: true,
+            });
+        }
+    }
+    if let Some(bath) = boson {
+        lines.lines.push(PreparedLine {
+            bath: BathStore::Borrowed(&bath.d0),
             ann: Operator::Diag(&bath.blocks),
             cre: Operator::Diag(&bath.blocks),
             fermion: false,
         });
     }
-    out
+    Ok(lines)
 }
 
 /// The propagators of `solver` as the chains and the rings read them.
@@ -77,6 +270,7 @@ fn rings<'a, 'p, 'l>(
     lines: &'a [Line<'l>],
 ) -> Green<'a, 'p, 'l> {
     let ntau = solver.ntau;
+    let window = solver.tci_realtime.window.unwrap_or(solver.kt);
     Green {
         state,
         lines,
@@ -87,16 +281,17 @@ fn rings<'a, 'p, 'l>(
                 cre: v.op_cre_fl,
             })
             .collect(),
-        weights: Weights::new(solver.kt, solver.nt.max(ntau)),
-        start: StartUp::new(solver.kt),
+        weights: Weights::new(window, solver.nt.max(ntau)),
+        start: StartUp::new(window),
         steps: (solver.beta / ntau as f64, solver.h),
     }
 }
 
 /// The step of the self-energy of `Solver::Tci` at `tstp`: on the
 /// Matsubara axis the self-energy of every sector on every point of the
-/// imaginary axis by the chains of the orders `1..=order`, the integrals
-/// of Form S, written into `pp_sigma`; at a real time `tstp` the row
+/// imaginary axis by the chains of the orders `1..=order`, the second
+/// order by the integrals of Form S and the third along the chain over
+/// the grid, written into `pp_sigma`; at a real time `tstp` the row
 /// `tstp` of every sector by the rule of the grid on every stretch of
 /// the real times, the rows beyond the first order. An integral that
 /// fails ends the step with a panic that names the solver family.
@@ -104,7 +299,9 @@ pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hy
     let order = order(solver);
     if tstp == MATSUBARA {
         let energies = {
-            let lines = lines(pp_ints, solver.boson.as_ref());
+            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
+                .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+            let lines = prepared.as_lines();
             self_energies(solver, &lines, order, &solver.tci_options).unwrap_or_else(|e| stop(e))
         };
         for (s, sector) in energies.iter().enumerate() {
@@ -122,7 +319,9 @@ pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hy
     } else {
         let n = tstp as usize;
         let the_rows = {
-            let lines = lines(pp_ints, solver.boson.as_ref());
+            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
+                .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+            let lines = prepared.as_lines();
             rows(solver, &lines, order, &solver.tci_options, n, n).unwrap_or_else(|e| stop(e))
         };
         write_rows(solver, n, the_rows);
@@ -138,7 +337,9 @@ pub(crate) fn green_matsubara(
     verts: &[GfVertex],
     pp_ints: &[Hybridization<'_>],
 ) -> Vec<Vec<Complex>> {
-    let lines = lines(pp_ints, solver.boson.as_ref());
+    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
+        .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+    let lines = prepared.as_lines();
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);
@@ -174,7 +375,9 @@ pub(crate) fn green_time_step(
         nt as f64 * solver.h,
         solver.beta,
     );
-    let lines = lines(pp_ints, solver.boson.as_ref());
+    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
+        .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+    let lines = prepared.as_lines();
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);

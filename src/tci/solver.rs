@@ -173,29 +173,38 @@ pub(crate) fn rows(
     last: usize,
 ) -> Result<Vec<Vec<Row>>, TciError> {
     let ntau = solver.ntau;
+    let window = solver.tci_realtime.window.unwrap_or(solver.kt);
     // The rule of the grid on every stretch of the real times, the
     // interpolation being off the reach of a step.
-    with_chains(solver, lines, options, solver.nt + 1, |sigma| {
-        (0..solver.hs.ns())
-            .map(|s| {
-                (first..=last)
-                    .map(|n| {
-                        Ok(Row {
-                            greater: (0..=n)
-                                .map(|j| sigma.greater(s, order, n, j))
-                                .collect::<Result<_, _>>()?,
-                            lesser: (0..=n)
-                                .map(|j| sigma.lesser(s, order, n, j))
-                                .collect::<Result<_, _>>()?,
-                            left: (0..=ntau)
-                                .map(|m| sigma.left(s, order, n, m))
-                                .collect::<Result<_, _>>()?,
+    with_chains(
+        solver,
+        lines,
+        options,
+        solver.nt + 1,
+        window,
+        solver.tci_realtime.degree,
+        |sigma| {
+            (0..solver.hs.ns())
+                .map(|s| {
+                    (first..=last)
+                        .map(|n| {
+                            Ok(Row {
+                                greater: (0..=n)
+                                    .map(|j| sigma.greater(s, order, n, j))
+                                    .collect::<Result<_, _>>()?,
+                                lesser: (0..=n)
+                                    .map(|j| sigma.lesser(s, order, n, j))
+                                    .collect::<Result<_, _>>()?,
+                                left: (0..=ntau)
+                                    .map(|m| sigma.left(s, order, n, m))
+                                    .collect::<Result<_, _>>()?,
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .collect()
-    })
+                        .collect()
+                })
+                .collect()
+        },
+    )
 }
 
 /// The self-energy of every sector on every point of the imaginary axis
@@ -206,7 +215,7 @@ pub(crate) fn self_energies(
     order: NonZeroUsize,
     options: &FormOptions,
 ) -> Result<Vec<Vec<DenseMat>>, TciError> {
-    with_chains(solver, lines, options, 0, |sigma| {
+    with_chains(solver, lines, options, 0, solver.kt, None, |sigma| {
         (0..solver.hs.ns())
             .map(|s| {
                 (0..=solver.ntau)
@@ -224,13 +233,15 @@ fn with_chains<'s, 'l, T>(
     lines: &'s [Line<'l>],
     options: &FormOptions,
     layer: usize,
+    window: usize,
+    degree: Option<usize>,
     use_them: impl for<'a> FnOnce(&'a Sigma<'a, 's, 'l>) -> T,
 ) -> T {
     let (nt, ntau) = (solver.nt, solver.ntau);
     let path = Path::new(nt, ntau);
-    // The reader of the degree 16 where both branches have that many
-    // steps, below that of the shorter branch.
-    let degree = 16.min(nt).min(ntau);
+    // The reader of degree 16 where both branches have that many steps,
+    // capped by the shorter branch; the real-time options can lower it.
+    let degree = degree.unwrap_or(16).min(nt).min(ntau).max(1);
     let state = State {
         hs: &solver.hs,
         propagators: (0..solver.hs.ns())
@@ -250,9 +261,10 @@ fn with_chains<'s, 'l, T>(
             seed: options.seed,
         },
         steps: (solver.beta / ntau as f64, solver.h),
-        // The rule of the grid of the window of the solver, over every
-        // interval of the two axes, without the start-up rows.
-        weights: Weights::new(solver.kt, nt.max(ntau)),
+        // The rule of the grid of the window of the solver (or of the
+        // real-time options), over every interval of the two axes,
+        // without the start-up rows.
+        weights: Weights::new(window, nt.max(ntau)),
         layer,
     };
     use_them(&sigma)

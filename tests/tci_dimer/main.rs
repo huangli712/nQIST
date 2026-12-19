@@ -1203,8 +1203,9 @@ fn the_interval_view_integrates_the_loops_like_the_nested_sum() {
 #[test]
 fn the_matsubara_self_energy_is_the_one_of_the_xca_engine() {
     // The Matsubara self-energy of the chains on the propagators of a
-    // frozen XCA state, the product of the first order and the integrals
-    // of the orders 2 and 3 on the unit cube, is the self-energy the XCA
+    // frozen XCA state, the product of the first order, the integral of
+    // the second order on the unit cube and the third order along the
+    // chain over the grid (the window five), is the self-energy the XCA
     // engine wrote back into the state, to the accuracy of both
     // discretizations. The states of the orders 1, 2 and 3 are frozen
     // separately, so every order is compared on its own propagators: the
@@ -1219,9 +1220,9 @@ fn the_matsubara_self_energy_is_the_one_of_the_xca_engine() {
     for level in 1..=3usize {
         let frozen = equilibrium(&case, &grid, Solver::Xca, level);
         let (lines, state) = primitive(&frozen);
-        // The third order costs a four-dimensional interpolation per
-        // point: three points at a looser tolerance, against every point
-        // of the list at the tolerance 1e-8 for the first two orders.
+        // The third-order call keeps the second order on the unit cube:
+        // three points at a looser tolerance, against every point of the
+        // list at the tolerance 1e-8 for the first two orders.
         let (points, tolerance): (&[usize], f64) = if level == 3 {
             (&[1, 16, 63], 1e-4)
         } else {

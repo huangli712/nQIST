@@ -247,6 +247,34 @@ impl ImTimeOps {
         Ok(super::spectral::JacobiSvd::new(columns)?.solve(vals, 1, FIT_RCOND))
     }
 
+    /// [`Self::fit_coefs`] for `k` columns at once: `vals` is the
+    /// row-major matrix `(sample, column)` and the returned coefficients
+    /// are row-major `(basis function, column)`. One SVD is shared by
+    /// all columns.
+    pub fn fit_coefs_columns(
+        &self,
+        taus: &[f64],
+        vals: &[Complex],
+        k: usize,
+    ) -> Result<Vec<Complex>, String> {
+        let r = self.r;
+        if vals.len() != taus.len() * k {
+            return Err(format!(
+                "{} sample values for {} sample times and {k} columns",
+                vals.len(),
+                taus.len()
+            ));
+        }
+        if taus.len() < r {
+            return Err(format!("{} samples for {r} basis functions", taus.len()));
+        }
+        let rows: Vec<Vec<f64>> = taus.iter().map(|&t| self.basis(t)).collect();
+        let columns: Vec<Vec<f64>> = (0..r)
+            .map(|i| rows.iter().map(|row| row[i]).collect())
+            .collect();
+        Ok(super::spectral::JacobiSvd::new(columns)?.solve(vals, k, FIT_RCOND))
+    }
+
     /// The matrix-valued time-ordered convolution of two functions given
     /// by their DLR coefficients, `h(tau) = int_0^tau f(tau - t) g(t) dt`
     /// with the matrix product at every `t`: `f` is `a x n`, `g` is
