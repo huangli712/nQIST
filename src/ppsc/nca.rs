@@ -432,6 +432,7 @@ pub(crate) fn accumulate_sigma_tstp(
 /// [`crate::solver::ImpuritySolver::set_boson_bath`] counts the
 /// vertex once by scaling each channel with 1/2, so `g` in
 /// `boson::scale_phonon` is the Hamiltonian coupling `lambda`.
+#[derive(Clone)]
 pub struct BosonBath {
     pub d0: ContourGreen,
     pub d0_cc: ContourGreen,

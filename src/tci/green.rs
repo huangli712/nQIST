@@ -4,16 +4,18 @@
 //           expansion on a state of propagators, anchor by anchor.
 
 use std::num::NonZeroUsize;
+use std::cell::RefCell;
 
 use kadanoffbaym::complex::Complex;
 
 use super::contour::{Branch, Element, OnPath, Path, Point, Stored};
+use super::forms::{Chain, FormOptions, Stretch, integrate};
 use super::integrand::{
     Coincident, Flat, Line, OnGrid, Pair, Reader, Ring, State, green, later_of, multiply,
     read_block, read_line, step,
 };
 use super::interp::{Site, Smooth, lagrange};
-use super::options::TciError;
+use super::options::{TciError, TciOptions, TciReport};
 use super::weights::{StartUp, Weights};
 
 /// The factor that turns the rings, read in the primitive convention,
@@ -285,6 +287,515 @@ fn site_of(route: &[Leg], place: Place) -> Site {
 }
 
 impl Green<'_, '_, '_> {
+    /// The Matsubara component of the rings by Form S: the second and
+    /// higher orders are integrated on the continuous ordered simplexes
+    /// with tensor cross interpolation, and their statistics are added
+    /// to `report`. The grid-rule [`Self::matsubara`] stays as the fast
+    /// discrete path used by the tight ring gates and supports orders up
+    /// to three.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
+    /// the interpolation.
+    pub fn matsubara_forms(
+        &self,
+        pair: usize,
+        order: NonZeroUsize,
+        m: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        if order.get() > 3 {
+            return Err(TciError::BadOptions(BEYOND));
+        }
+        let rings = |level| green(self.state.hs, &self.pairs, self.lines, level);
+        let mut data = Complex::ZERO;
+        for ring in rings(1).iter().filter(|ring| ring.vertex == pair) {
+            data += ring.value(self.state, &[point(0), point(m)], Coincident::Later);
+        }
+        for level in 2..=order.get() {
+            for ring in rings(level).iter().filter(|ring| ring.vertex == pair) {
+                data += self.matsubara_ring_forms(ring, m, options, fit, report)?;
+            }
+        }
+        Ok(data * STORED)
+    }
+
+    /// One Matsubara ring by Form S: the vertices before the vertex
+    /// annihilation on the ordered simplex `[0, m]`, the vertices after
+    /// it on `[m, ntau]`, the creation at the origin and the annihilation
+    /// at `I(m)`.
+    fn matsubara_ring_forms(
+        &self,
+        ring: &Ring<'_>,
+        m: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        let count = ring.ops.len();
+        let p = ring.p;
+        let end = self.state.path.ntau();
+        let before = p - 1;
+        let after = count - 1 - p;
+        if (before > 0 && m == 0) || (after > 0 && end == m) {
+            return Ok(Complex::ZERO);
+        }
+        let dtau = self.steps.0;
+        let first = Stretch::new(Branch::Imaginary, 0.0, m as f64);
+        let second = Stretch::new(Branch::Imaginary, m as f64, end as f64);
+        let origin = site(Branch::Imaginary, 0.0);
+        let anchor = site(Branch::Imaginary, m as f64);
+        let chain = Chain {
+            start: origin,
+            end: anchor,
+            stretches: vec![(before, first), (after, second)],
+        };
+        let degree = self.weights.window().max(1);
+        let smooth = Smooth::new(self.state.path, degree);
+        let integrand = |sites: &[Site]| -> Complex {
+            let mut z = vec![origin; count];
+            z[0] = sites[0];
+            for j in 1..p {
+                z[j] = sites[j];
+            }
+            z[p] = sites[count - 1];
+            for j in (p + 1)..count {
+                z[j] = sites[j - 1];
+            }
+            ring.read(self.state, &smooth, &z, Coincident::Later)
+        };
+        if let Some(integral) = integrate(&chain, &integrand, options, fit)? {
+            report.borrow_mut().record(
+                integral.termination,
+                &integral.ranks,
+                integral.error,
+                integral.pointwise,
+                integral.evaluations,
+            );
+            let dim = count - 2;
+            Ok(integral.value * Complex::new(dtau.powi(dim as i32), 0.0))
+        } else {
+            Ok(Complex::ZERO)
+        }
+    }
+
+    /// The nondecreasing assignments of `count` ordered vertices to
+    /// the legs of a route that have positive length.
+    fn route_assignments(count: usize, legs: &[Leg]) -> Vec<Vec<usize>> {
+        let available: Vec<usize> = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.length > 0.0)
+            .map(|(i, _)| i)
+            .collect();
+        if count == 0 {
+            return vec![Vec::new()];
+        }
+        if available.is_empty() {
+            return Vec::new();
+        }
+        fn grow(
+            count: usize,
+            available: &[usize],
+            start: usize,
+            current: &mut Vec<usize>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            if current.len() == count {
+                out.push(current.clone());
+                return;
+            }
+            for &leg in available.iter().filter(|&&leg| leg >= start) {
+                current.push(leg);
+                grow(count, available, leg, current, out);
+                current.pop();
+            }
+        }
+        let mut out = Vec::new();
+        grow(count, &available, 0, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// The per-vertex measure of a leg in the Form S chain: a backward
+    /// leg uses a negative stretch length, which already carries the
+    /// orientation sign, so its measure loses the minus sign.
+    fn leg_measure(leg: &Leg) -> Complex {
+        if leg.branch == Branch::Backward {
+            -leg.measure
+        } else {
+            leg.measure
+        }
+    }
+
+    /// Appends the stretches of one leg assignment, grouped into
+    /// maximal runs of the same leg.
+    fn push_assignment_stretches(
+        legs: &[Leg],
+        assignment: &[usize],
+        stretches: &mut Vec<(usize, Stretch)>,
+    ) {
+        let mut i = 0;
+        while i < assignment.len() {
+            let leg_index = assignment[i];
+            let mut j = i + 1;
+            while j < assignment.len() && assignment[j] == leg_index {
+                j += 1;
+            }
+            let leg = &legs[leg_index];
+            let hi = if leg.branch == Branch::Backward {
+                leg.first - leg.length
+            } else {
+                leg.first + leg.length
+            };
+            stretches.push((j - i, Stretch::new(leg.branch, leg.first, hi)));
+            i = j;
+        }
+    }
+
+    /// The Form S integral of a third-order ring on the routes of the
+    /// real-time and mixed components: the inner vertices before `p`
+    /// run on `before`, the ones after it on `after`, each ordered along
+    /// its legs. `creation` returns the site of the vertex creation for
+    /// the assignment of the before vertices (the mixed component picks
+    /// the branch of the creation from the side of the first vertex).
+    #[allow(clippy::too_many_arguments)]
+    fn routes_ring_forms(
+        &self,
+        ring: &Ring<'_>,
+        before: &[Leg],
+        after: &[Leg],
+        creation: &dyn Fn(&[usize]) -> Site,
+        pin: Site,
+        tie: Coincident,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+        conjugate: bool,
+    ) -> Result<Complex, TciError> {
+        let count = ring.ops.len();
+        let p = ring.p;
+        let before_count = p - 1;
+        let after_count = count - 1 - p;
+        let degree = self.weights.window().max(1);
+        let smooth = Smooth::new(self.state.path, degree);
+        let before_assignments = Self::route_assignments(before_count, before);
+        let after_assignments = Self::route_assignments(after_count, after);
+        let mut total = Complex::ZERO;
+        for before_assignment in &before_assignments {
+            for after_assignment in &after_assignments {
+                let mut stretches = Vec::new();
+                Self::push_assignment_stretches(before, before_assignment, &mut stretches);
+                Self::push_assignment_stretches(after, after_assignment, &mut stretches);
+                if stretches.is_empty() {
+                    continue;
+                }
+                let creation_site = creation(before_assignment);
+                let chain = Chain {
+                    start: creation_site,
+                    end: pin,
+                    stretches,
+                };
+                let integrand = |sites: &[Site]| -> Complex {
+                    let mut z = vec![creation_site; count];
+                    z[0] = creation_site;
+                    z[p] = pin;
+                    let inner = &sites[1..sites.len() - 1];
+                    let mut at = 0;
+                    for w in 1..count {
+                        if w == p {
+                            continue;
+                        }
+                        z[w] = inner[at];
+                        at += 1;
+                    }
+                    ring.read(self.state, &smooth, &z, tie)
+                };
+                if let Some(integral) = integrate(&chain, &integrand, options, fit)? {
+                    report.borrow_mut().record(
+                        integral.termination,
+                        &integral.ranks,
+                        integral.error,
+                        integral.pointwise,
+                        integral.evaluations,
+                    );
+                    let mut measure = Complex::ONE;
+                    for &leg in before_assignment {
+                        measure *= Self::leg_measure(&before[leg]);
+                    }
+                    for &leg in after_assignment {
+                        measure *= Self::leg_measure(&after[leg]);
+                    }
+                    total += integral.value * measure;
+                }
+            }
+        }
+        Ok(if conjugate { total.conj() } else { total })
+    }
+
+    /// The third-order real-time ring by Form S on the routes of
+    /// [`Self::routed_real`].
+    #[allow(clippy::too_many_arguments)]
+    fn real_ring_forms(
+        &self,
+        ring: &Ring<'_>,
+        n: usize,
+        j: usize,
+        greater: bool,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        let (dtau, h) = self.steps;
+        let end = self.state.path.ntau();
+        let step_size = Complex::new(h, 0.0);
+        let turn = Complex::new(0.0, -dtau);
+        let leg = |branch: Branch, first: f64, length: f64, measure: Complex, wrapped: bool| Leg {
+            branch,
+            first,
+            length,
+            measure,
+            wrapped,
+        };
+        let short = [leg(
+            Branch::Forward,
+            j as f64,
+            (n - j) as f64,
+            step_size,
+            false,
+        )];
+        let long = [
+            leg(
+                Branch::Backward,
+                n as f64,
+                n as f64,
+                step_size.scale(-1.0),
+                false,
+            ),
+            leg(Branch::Imaginary, 0.0, end as f64, turn, false),
+            leg(Branch::Forward, 0.0, j as f64, step_size, true),
+        ];
+        let (before, after) = if greater {
+            (short.as_slice(), long.as_slice())
+        } else {
+            (long.as_slice(), short.as_slice())
+        };
+        let (creation, pin) = if greater {
+            (
+                site(Branch::Forward, j as f64),
+                site(Branch::Forward, n as f64),
+            )
+        } else {
+            (
+                site(Branch::Forward, n as f64),
+                site(Branch::Forward, j as f64),
+            )
+        };
+        let tie = if greater {
+            Coincident::Later
+        } else {
+            Coincident::Earlier
+        };
+        self.routes_ring_forms(
+            ring,
+            before,
+            after,
+            &|_| creation,
+            pin,
+            tie,
+            options,
+            fit,
+            report,
+            false,
+        )
+    }
+
+    /// The third-order mixed ring by Form S on the routes of
+    /// [`Self::routed_mixed`], conjugated as [`Self::left`] stores it.
+    fn mixed_ring_forms(
+        &self,
+        ring: &Ring<'_>,
+        n: usize,
+        m: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        let (dtau, h) = self.steps;
+        let end = self.state.path.ntau();
+        let step_size = Complex::new(h, 0.0);
+        let turn = Complex::new(0.0, -dtau);
+        let leg = |branch: Branch, first: f64, length: f64, measure: Complex, wrapped: bool| Leg {
+            branch,
+            first,
+            length,
+            measure,
+            wrapped,
+        };
+        let before = [
+            leg(
+                Branch::Backward,
+                n as f64,
+                n as f64,
+                step_size.scale(-1.0),
+                false,
+            ),
+            leg(Branch::Imaginary, 0.0, m as f64, turn, false),
+        ];
+        let after = [
+            leg(
+                Branch::Imaginary,
+                m as f64,
+                (end - m) as f64,
+                turn,
+                false,
+            ),
+            leg(Branch::Forward, 0.0, n as f64, step_size, true),
+        ];
+        let pin = site(Branch::Imaginary, m as f64);
+        let p = ring.p;
+        let creation = |before_assignment: &[usize]| -> Site {
+            if p == 1 {
+                site(Branch::Forward, n as f64)
+            } else {
+                let side = if before_assignment.first().copied().unwrap_or(1) == 0 {
+                    0
+                } else {
+                    1
+                };
+                if side == 0 {
+                    site(Branch::Backward, n as f64)
+                } else {
+                    site(Branch::Forward, n as f64)
+                }
+            }
+        };
+        self.routes_ring_forms(
+            ring,
+            &before,
+            &after,
+            &creation,
+            pin,
+            Coincident::Later,
+            options,
+            fit,
+            report,
+            true,
+        )
+    }
+
+    /// The real-time rings of the third order by Form S, with the first
+    /// two orders kept on the grid-rule path.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
+    /// the interpolation.
+    pub fn greater_forms(
+        &self,
+        pair: usize,
+        order: NonZeroUsize,
+        n: usize,
+        j: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        if order.get() <= 2 {
+            return self.greater(pair, order, n, j);
+        }
+        if order.get() > 3 {
+            return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
+        }
+        let mut data = self.greater(pair, NonZeroUsize::new(2).unwrap(), n, j)?;
+        report.borrow_mut().record_grid(2);
+        for level in [3usize] {
+            for ring in green(self.state.hs, &self.pairs, self.lines, level)
+                .iter()
+                .filter(|ring| ring.vertex == pair)
+            {
+                data += self.real_ring_forms(ring, n, j, true, options, fit, report)?;
+            }
+        }
+        Ok(data)
+    }
+
+    /// The lesser rings of the third order by Form S, with the first two
+    /// orders kept on the grid-rule path.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
+    /// the interpolation.
+    pub fn lesser_forms(
+        &self,
+        pair: usize,
+        order: NonZeroUsize,
+        n: usize,
+        j: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        if order.get() <= 2 {
+            return self.lesser(pair, order, n, j);
+        }
+        if order.get() > 3 {
+            return Err(TciError::BadOptions(ON_THE_REAL_TIMES));
+        }
+        let mut data = self.lesser(pair, NonZeroUsize::new(2).unwrap(), n, j)?;
+        report.borrow_mut().record_grid(2);
+        for level in [3usize] {
+            for ring in green(self.state.hs, &self.pairs, self.lines, level)
+                .iter()
+                .filter(|ring| ring.vertex == pair)
+            {
+                data += self.real_ring_forms(ring, n, j, false, options, fit, report)?;
+            }
+        }
+        Ok(data)
+    }
+
+    /// The mixed rings of the third order by Form S, with the first two
+    /// orders kept on the grid-rule path.
+    ///
+    /// # Errors
+    ///
+    /// [`TciError::BadOptions`] beyond the third order, and the errors of
+    /// the interpolation.
+    pub fn left_forms(
+        &self,
+        pair: usize,
+        order: NonZeroUsize,
+        n: usize,
+        k: usize,
+        options: &FormOptions,
+        fit: &TciOptions,
+        report: &RefCell<TciReport>,
+    ) -> Result<Complex, TciError> {
+        if order.get() <= 2 {
+            return self.left(pair, order, n, k);
+        }
+        if order.get() > 3 {
+            return Err(TciError::BadOptions(ON_THE_MIXED));
+        }
+        let e = self.state.path.ntau();
+        let m = e - k;
+        let mut data = self.left(pair, NonZeroUsize::new(2).unwrap(), n, k)?;
+        report.borrow_mut().record_grid(2);
+        for level in [3usize] {
+            for ring in green(self.state.hs, &self.pairs, self.lines, level)
+                .iter()
+                .filter(|ring| ring.vertex == pair)
+            {
+                data += self.mixed_ring_forms(ring, n, m, options, fit, report)?;
+            }
+        }
+        Ok(data)
+    }
+
     /// The Matsubara component of the Green's function of the pair `pair`
     /// at the point `m` of the imaginary axis, as nQIST stores it, summed
     /// over the orders `1..=order`: the rings from the origin to `I(m)`.

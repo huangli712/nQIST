@@ -51,6 +51,20 @@ impl Default for TciOptions {
 }
 
 impl TciOptions {
+    /// The defaults of the solver family: the settings that reproduce
+    /// the integrals of `Solver::Tci` before the fit options moved to
+    /// this struct (the relative tolerance 1e-6, the rank limit 512,
+    /// 20 sweeps, the block rook search, 12 rounds and the seed of the
+    /// solver's sample).
+    pub const SOLVER_DEFAULT: Self = Self {
+        tolerance: 1e-6,
+        max_rank: 512,
+        max_sweeps: 20,
+        search: PivotSearch::BlockRook,
+        rook_sweeps: 12,
+        seed: 0x5EED_0008,
+    };
+
     /// Whether the settings can be used.
     ///
     /// # Errors
@@ -122,8 +136,108 @@ pub struct TciStats {
     pub max_abs: f64,
 }
 
-/// Why an interpolation cannot be built or continued.
+/// Which rule evaluated a TCI step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TciRule {
+    /// The tensor-cross-interpolation integral on the unit cube.
+    FormS,
+    /// The rule of the grid.
+    Grid,
+}
+
+/// The cumulative report of the TCI integrals of the solver: the Form S
+/// tensor cross interpolation statistics and the count of paths taken by
+/// the rule of the grid, which has no interpolation certificate.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TciReport {
+    /// The number of Form S integrals that did not vanish on their sample.
+    pub integrals: usize,
+    /// How many of them ended in [`Termination::Converged`].
+    pub converged: usize,
+    /// How many reached the sweep limit before the tolerance.
+    pub max_sweeps: usize,
+    /// How many reached the rank limit above the tolerance.
+    pub rank_limits: usize,
+    /// The largest bond dimension among their tensor trains.
+    pub max_rank: usize,
+    /// The largest error estimate of their cores.
+    pub max_error: f64,
+    /// The largest deviation on their random checks.
+    pub max_pointwise: f64,
+    /// The total number of evaluations of their integrands.
+    pub evaluations: usize,
+    /// The termination of the last integral.
+    pub last_termination: Option<Termination>,
+    /// How many paths were evaluated by the rule of the grid instead of
+    /// Form S.
+    pub grid_calls: usize,
+    /// The largest order evaluated by the rule of the grid.
+    pub grid_max_order: usize,
+    /// Which rule evaluated the last recorded path.
+    pub last_rule: Option<TciRule>,
+}
+
+impl TciReport {
+    /// Adds the result of one Form S integral.
+    pub fn record(
+        &mut self,
+        termination: Termination,
+        ranks: &[usize],
+        error: f64,
+        pointwise: f64,
+        evaluations: usize,
+    ) {
+        self.integrals += 1;
+        match termination {
+            Termination::Converged => self.converged += 1,
+            Termination::MaxSweeps => self.max_sweeps += 1,
+            Termination::RankLimit => self.rank_limits += 1,
+        }
+        for &rank in ranks {
+            self.max_rank = self.max_rank.max(rank);
+        }
+        self.max_error = self.max_error.max(error);
+        self.max_pointwise = self.max_pointwise.max(pointwise);
+        self.evaluations += evaluations;
+        self.last_termination = Some(termination);
+        self.last_rule = Some(TciRule::FormS);
+    }
+
+    /// Adds one path evaluated by the rule of the grid at `order`.
+    pub fn record_grid(&mut self, order: usize) {
+        self.grid_calls += 1;
+        self.grid_max_order = self.grid_max_order.max(order);
+        self.last_rule = Some(TciRule::Grid);
+    }
+
+    /// Whether every recorded integral converged.
+    pub fn all_converged(&self) -> bool {
+        self.integrals > 0 && self.converged == self.integrals
+    }
+
+    /// Adds the entries of another report.
+    pub fn merge(&mut self, other: &Self) {
+        self.integrals += other.integrals;
+        self.converged += other.converged;
+        self.max_sweeps += other.max_sweeps;
+        self.rank_limits += other.rank_limits;
+        self.max_rank = self.max_rank.max(other.max_rank);
+        self.max_error = self.max_error.max(other.max_error);
+        self.max_pointwise = self.max_pointwise.max(other.max_pointwise);
+        self.evaluations += other.evaluations;
+        if other.last_termination.is_some() {
+            self.last_termination = other.last_termination;
+        }
+        self.grid_calls += other.grid_calls;
+        self.grid_max_order = self.grid_max_order.max(other.grid_max_order);
+        if other.last_rule.is_some() {
+            self.last_rule = other.last_rule;
+        }
+    }
+}
+
+/// Why an interpolation cannot be built or continued.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TciError {
     /// The index space has no site `at`, or a site without index values.
     EmptyDimension { at: usize },
@@ -140,6 +254,9 @@ pub enum TciError {
     UnequalPivots { bond: usize },
     /// A setting cannot be used.
     BadOptions(&'static str),
+    /// The hybridization channels or the bosonic bath cannot be used by
+    /// the TCI solver.
+    BadInput(String),
 }
 
 impl Display for TciError {
@@ -169,6 +286,7 @@ impl Display for TciError {
                 write!(f, "the two pivot lists of bond {bond} differ in length")
             }
             TciError::BadOptions(what) => write!(f, "{what}"),
+            TciError::BadInput(what) => write!(f, "{what}"),
         }
     }
 }

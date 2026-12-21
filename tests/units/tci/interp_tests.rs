@@ -8,6 +8,7 @@ use kadanoffbaym::complex::Complex;
 use super::{Site, Smooth};
 use crate::tci::contour::{Branch, Element, OnPath, Path, Point, Stored};
 use crate::tci::integrand::{OnGrid, Reader};
+use crate::tci::interp::lagrange;
 
 /// One fermionic level, `H = eps c^dag c`, at the inverse temperature
 /// `beta` on a grid of the step `h` in real time and `dtau` in imaginary
@@ -332,4 +333,50 @@ fn a_degree_below_one_is_refused() {
 #[should_panic = "Smooth::new: the degree 6 leaves the 3 intervals of a branch"]
 fn a_degree_beyond_a_branch_is_refused() {
     let _ = Smooth::new(Path::new(3, 5), 6);
+}
+
+/// The weights of `lagrange` are those of their definition, the products
+/// of the Lagrange polynomial of the degree `p`: its single-product form
+/// agrees with the direct products to the rounding, on the nodes and in
+/// between, wherever the stencil starts, and the weights sum to one.
+#[test]
+fn the_lagrange_weights_are_their_definition() {
+    for p in [1, 2, 3, 8, 16, 24] {
+        for start in [0, 3, 17] {
+            for step in 0..=4 * p {
+                let x = start as f64 + step as f64 / 4.0;
+                let direct: Vec<f64> = (0..=p)
+                    .map(|i| {
+                        (0..=p)
+                            .filter(|&j| j != i)
+                            .map(|j| (x - (start + j) as f64) / (i as f64 - j as f64))
+                            .product()
+                    })
+                    .collect();
+                let fast = lagrange(x, start, p);
+                let scale = fast
+                    .iter()
+                    .chain(&direct)
+                    .fold(1.0f64, |m: f64, w| m.max(w.abs()));
+                let worst = fast
+                    .iter()
+                    .zip(&direct)
+                    .map(|(a, b)| (a - b).abs() / scale)
+                    .fold(0.0, f64::max);
+                let sum: f64 = fast.iter().sum();
+                let total: f64 = fast.iter().map(|w| w.abs()).sum();
+                // Measured: at most 1.0e-15 for a weight (the degree 24)
+                // and 1.5e-16 on the sum, both relative to the weights
+                // (those of the degree 24 reach 2.1e4).
+                assert!(
+                    worst < 1.0e-13,
+                    "lagrange({x}, {start}, {p}): {fast:?} against {direct:?}"
+                );
+                assert!(
+                    (sum - 1.0).abs() < 1.0e-13 * total,
+                    "lagrange({x}, {start}, {p}) sums to {sum}"
+                );
+            }
+        }
+    }
 }

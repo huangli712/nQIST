@@ -158,7 +158,7 @@ impl LocalHamiltonian {
     /// Hermitian on every sector at every time index (within the
     /// tolerance of the Hermitian eigensolvers, `1e-12`).
     pub fn from_terms(hs: &HilbertSpace, terms: Vec<Term>) -> Result<LocalHamiltonian, String> {
-        let nmode = 2 * hs.norb;
+        let nmode = hs.nflavor();
         let len = terms.first().map_or(0, |term| term.coeff.len());
         for (k, term) in terms.iter().enumerate() {
             if term.coeff.len() != len {
@@ -227,7 +227,7 @@ impl LocalHamiltonian {
                 h.len()
             ));
         }
-        let nmode = 2 * hs.norb;
+        let nmode = hs.nflavor();
         let occupied = |state: usize, b: usize| (state >> b) & 1 == 1;
         let mut terms = Vec::new();
         for col in 0..dim {

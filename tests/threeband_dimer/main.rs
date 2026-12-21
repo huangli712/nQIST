@@ -583,6 +583,15 @@ fn threeband_dimer_oca_vs_ed() {
     check_dimer_vs_ed(Solver::Ppsc, 2, density_ham(), 2.0e-3);
 }
 
+/// Density-density three-band dimer: TCI order 2 (the OCA equivalent),
+/// same budget as the native OCA gate. Heavy: the chain and ring
+/// integrals of sixteen sectors; run via `scripts/heavy_gates.sh`.
+#[test]
+#[ignore = "heavy: three-band TCI(2) equilibrium dimer; registered in scripts/heavy_gates.list"]
+fn threeband_dimer_tci_oca_vs_ed() {
+    check_dimer_vs_ed(Solver::Tci, 2, density_ham(), 2.0e-3);
+}
+
 /// Density-density three-band dimer: XCA order 1 (the NCA
 /// equivalent), same budget as `threeband_dimer_nca_vs_ed`.
 #[test]
@@ -618,6 +627,14 @@ fn threeband_kanamori_bz_tci_nca_vs_ed() {
 #[test]
 fn threeband_kanamori_bz_oca_vs_ed() {
     check_dimer_vs_ed(Solver::Ppsc, 2, kanamori_bz_ham(), 1.5e-3);
+}
+
+/// Full Kanamori three-band dimer with Bz = 0.2: TCI order 2, same
+/// budget as the native OCA gate. Heavy.
+#[test]
+#[ignore = "heavy: three-band TCI(2) full Kanamori equilibrium dimer; registered in scripts/heavy_gates.list"]
+fn threeband_kanamori_bz_tci_oca_vs_ed() {
+    check_dimer_vs_ed(Solver::Tci, 2, kanamori_bz_ham(), 1.5e-3);
 }
 
 /// Full Kanamori three-band dimer with Bz = 0.2: XCA order 1, same
@@ -1201,6 +1218,22 @@ fn threeband_dimer_realtime_nca_vs_ed() {
 #[test]
 fn threeband_dimer_realtime_xca_nca_vs_ed() {
     check_threeband_dimer_realtime_sel(Solver::Xca, 1, 24, 128, true, false, RtQuench::J);
+}
+
+/// Three-band real-time dimer: TCI order 1 (the NCA equivalent), the
+/// same stationarity and J-quench gates as the native NCA run. Heavy.
+#[test]
+#[ignore = "heavy: three-band TCI(1) real-time dimer; registered in scripts/heavy_gates.list"]
+fn threeband_dimer_realtime_tci_nca_vs_ed() {
+    check_threeband_dimer_realtime_sel(Solver::Tci, 1, 24, 128, true, false, RtQuench::J);
+}
+
+/// Three-band real-time dimer: TCI order 2 over the chains and rings
+/// with the OCA budgets of the native gate. Heavy.
+#[test]
+#[ignore = "heavy: three-band TCI(2) real-time dimer; registered in scripts/heavy_gates.list"]
+fn threeband_dimer_realtime_tci_oca_vs_ed() {
+    check_threeband_dimer_realtime_sel(Solver::Tci, 2, 24, 64, true, false, RtQuench::J);
 }
 
 /// Tier 2 gate: three-band real-time OCA with the full dimer

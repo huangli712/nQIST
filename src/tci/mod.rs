@@ -1,10 +1,10 @@
 // Project : nQIST
 // File    : src/tci/mod.rs
-// Purpose : the TCI/QTCI impurity solver, its numerical core first: the
+// Purpose : the TCI impurity solver, its numerical core first: the
 //           tensor cross interpolation of a function of several indices
 //           (TCI2 of Núñez Fernández et al., arXiv:2407.02454) and its
 //
-//! The TCI/QTCI impurity solver of nQIST: an impurity solver independent
+//! The TCI impurity solver of nQIST: an impurity solver independent
 //! of NCA/OCA, IPT and XCA that evaluates the skeleton diagrams of the
 //! hybridization expansion with tensor cross interpolation. This module
 //! first holds its numerical core, written without a dependency from the
@@ -66,7 +66,10 @@ pub mod weights;
 
 pub use cross::{Found, Limits, PrrLu, Shape, Slice, block_rook, cross_residual, prr_lu};
 pub use fit::Fit;
-pub use options::{PivotSearch, TciError, TciOptions, TciRealtimeOptions, TciStats, Termination};
+pub use options::{
+    PivotSearch, TciError, TciOptions, TciRealtimeOptions, TciReport, TciRule, TciStats,
+    Termination,
+};
 pub use rng::Rng;
 pub use tt::{CoreError, TensorTrain};
 pub use value::Value;

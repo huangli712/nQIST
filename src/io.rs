@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use crate::solver::Solver;
+use crate::solver::{ImpuritySolver, Solver};
+use crate::tci::forms::FormOptions;
+use crate::tci::options::{PivotSearch, TciOptions, TciRealtimeOptions};
 use crate::xca::XcaSettings;
 use crate::xca::solver::Normalization;
 
@@ -104,12 +106,30 @@ impl TomlTable {
         }
     }
 
+    /// Read an optional non-negative integer.
+    pub fn get_opt_usize(&self, key: &str) -> Result<Option<usize>, String> {
+        if self.get(key).is_none() {
+            Ok(None)
+        } else {
+            self.get_usize(key).map(Some)
+        }
+    }
+
     /// Read a float (integers coerce).
     pub fn get_f64(&self, key: &str) -> Result<f64, String> {
         match self.get(key) {
             Some(Value::Int(v)) => Ok(*v as f64),
             Some(Value::Float(v)) => Ok(*v),
             _ => Err(self.want(key, "a float")),
+        }
+    }
+
+    /// Read an optional float.
+    pub fn get_opt_f64(&self, key: &str) -> Result<Option<f64>, String> {
+        if self.get(key).is_none() {
+            Ok(None)
+        } else {
+            self.get_f64(key).map(Some)
         }
     }
 
@@ -153,6 +173,19 @@ impl TomlTable {
                 _ => Err(format!("key '{key}': expected {known}, got \"{s}\"")),
             },
             Some(_) => Err(self.want(key, "a string")),
+        }
+    }
+
+    /// Read a pivot search: `"full"` or `"block_rook"`.
+    pub fn get_pivot_search(&self, key: &str) -> Result<PivotSearch, String> {
+        match self.get(key) {
+            Some(Value::Str(s)) if s == "full" => Ok(PivotSearch::Full),
+            Some(Value::Str(s)) if s == "block_rook" => Ok(PivotSearch::BlockRook),
+            Some(Value::Str(s)) => Err(format!(
+                "key '{key}': expected \"full\" or \"block_rook\", got \"{s}\""
+            )),
+            Some(_) => Err(self.want(key, "a string")),
+            None => Err(format!("key '{key}': the key is missing")),
         }
     }
 
@@ -381,11 +414,27 @@ pub struct CaseConfig {
     pub kt: usize,
     /// Solver family of the case (`solver = "ppsc"`, the default,
     /// `solver = "xca"` or `solver = "tci"`) with its settings (`xca_*`,
-    /// see [`XcaSettings::from_doc`]).
+    /// see [`XcaSettings::from_doc`]; `tci_*` and `rt_twotime_*`, see
+    /// [`TciOptions::from_doc`], [`FormOptions::from_doc`] and
+    /// [`TciRealtimeOptions::from_doc`]).
     pub solver: Solver,
     pub xca: XcaSettings,
+    pub normalization: Normalization,
+    pub tci_options: FormOptions,
+    pub tci_fit: TciOptions,
+    pub tci_realtime: TciRealtimeOptions,
+    /// Optional bosonic modes `(omega_k, lambda_k^2)` attached through
+    /// [`ImpuritySolver::set_boson_modes`]; both arrays must have the
+    /// same length (`boson_omega` and `boson_lambda_sq`).
+    pub boson_omega: Vec<f64>,
+    pub boson_lambda_sq: Vec<f64>,
+    /// Tolerance and rank cap of the two-time lines of the real-time
+    /// steps (`rt_twotime_tol` default 1e-9, `rt_twotime_max_rank`
+    /// default uncapped).
+    pub rt_twotime_tol: f64,
+    pub rt_twotime_max_rank: usize,
     /// Expansion order of the solver family: `Ppsc` 1 = NCA, 2 = OCA;
-    /// `Xca` any order >= 1; `Tci` 1 and 2.
+    /// `Xca` any order >= 1; `Tci` 1, 2 and 3.
     pub order: usize,
     /// OpenMP thread count of the C++ code; kept for input fidelity,
     /// the Rust solver is sequential.
@@ -425,6 +474,22 @@ impl CaseConfig {
             kt: t.get_usize("kt")?,
             solver: t.get_solver("solver")?,
             xca: XcaSettings::from_doc(t)?,
+            normalization: t.get_normalization("normalization")?,
+            tci_options: FormOptions::from_doc(t)?,
+            tci_fit: TciOptions::from_doc(t)?,
+            tci_realtime: TciRealtimeOptions::from_doc(t)?,
+            boson_omega: match t.get("boson_omega") {
+                Some(_) => t.get_f64_vec("boson_omega")?,
+                None => Vec::new(),
+            },
+            boson_lambda_sq: match t.get("boson_lambda_sq") {
+                Some(_) => t.get_f64_vec("boson_lambda_sq")?,
+                None => Vec::new(),
+            },
+            rt_twotime_tol: t.get_opt_f64("rt_twotime_tol")?.unwrap_or(1e-9),
+            rt_twotime_max_rank: t
+                .get_opt_usize("rt_twotime_max_rank")?
+                .unwrap_or(usize::MAX),
             order: t.get_usize("order")?,
             nomp: t.get_usize("nomp").unwrap_or(1),
             store_pp: t.get_bool("store_pp").unwrap_or(false),
@@ -437,6 +502,43 @@ impl CaseConfig {
             u: t.get_f64_vec("U")?,
             eps: t.get_f64_vec("eps")?,
         })
+    }
+
+    /// Apply the solver settings of the case to `solver`: the XCA
+    /// settings, the TCI options and the two-time-line settings.
+    pub fn apply_to(&self, solver: &mut ImpuritySolver) {
+        if let Err(error) = self.try_apply_to(solver) {
+            panic!("{error}");
+        }
+    }
+
+    /// [`Self::apply_to`] as a `Result`: the bosonic modes are validated
+    /// and installed through [`ImpuritySolver::set_boson_modes`].
+    pub fn try_apply_to(&self, solver: &mut ImpuritySolver) -> Result<(), String> {
+        solver.set_xca_settings(self.xca);
+        solver.normalization = self.normalization;
+        solver.tci_options = self.tci_options;
+        solver.tci_fit = self.tci_fit;
+        solver.tci_realtime = self.tci_realtime;
+        solver.rt_twotime_tol = self.rt_twotime_tol;
+        solver.rt_twotime_max_rank = self.rt_twotime_max_rank;
+        if self.boson_omega.len() != self.boson_lambda_sq.len() {
+            return Err(format!(
+                "the boson_omega and boson_lambda_sq keys have {} and {} entries",
+                self.boson_omega.len(),
+                self.boson_lambda_sq.len()
+            ));
+        }
+        if !self.boson_omega.is_empty() {
+            let modes: Vec<(f64, f64)> = self
+                .boson_omega
+                .iter()
+                .copied()
+                .zip(self.boson_lambda_sq.iter().copied())
+                .collect();
+            solver.set_boson_modes(&modes)?;
+        }
+        Ok(())
     }
 }
 
@@ -456,6 +558,54 @@ impl XcaSettings {
             maxiter: t.get_usize("xca_maxiter").unwrap_or(d.maxiter),
             normalization: t.get_normalization("xca_normalization")?,
             auto_w_max: t.get_bool("xca_auto_w_max").unwrap_or(d.auto_w_max),
+        })
+    }
+}
+
+impl FormOptions {
+    /// Read the `tci_sites` and `tci_checks` keys of a case; an absent
+    /// key keeps its value of [`FormOptions::DEFAULT`].
+    pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
+        let d = Self::DEFAULT;
+        Ok(Self {
+            sites: t.get_opt_usize("tci_sites")?.unwrap_or(d.sites),
+            checks: t.get_opt_usize("tci_checks")?.unwrap_or(d.checks),
+        })
+    }
+}
+
+impl TciOptions {
+    /// Read the `tci_*` keys of a case (`tci_tolerance`, `tci_max_rank`,
+    /// `tci_max_sweeps`, `tci_search`, `tci_rook_sweeps`, `tci_seed`);
+    /// an absent key keeps its value of [`TciOptions::SOLVER_DEFAULT`].
+    pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
+        let d = Self::SOLVER_DEFAULT;
+        let out = Self {
+            tolerance: t.get_opt_f64("tci_tolerance")?.unwrap_or(d.tolerance),
+            max_rank: t.get_opt_usize("tci_max_rank")?.unwrap_or(d.max_rank),
+            max_sweeps: t.get_opt_usize("tci_max_sweeps")?.unwrap_or(d.max_sweeps),
+            search: match t.get("tci_search") {
+                Some(_) => t.get_pivot_search("tci_search")?,
+                None => d.search,
+            },
+            rook_sweeps: t
+                .get_opt_usize("tci_rook_sweeps")?
+                .unwrap_or(d.rook_sweeps),
+            seed: t.get_opt_usize("tci_seed")?.unwrap_or(d.seed as usize) as u64,
+        };
+        out.validate()
+            .map_err(|e| format!("the tci_* keys: {e}"))?;
+        Ok(out)
+    }
+}
+
+impl TciRealtimeOptions {
+    /// Read the `tci_window` and `tci_degree` keys of a case; an absent
+    /// key keeps the solver default (`None`).
+    pub fn from_doc(t: &TomlTable) -> Result<Self, String> {
+        Ok(Self {
+            window: t.get_opt_usize("tci_window")?,
+            degree: t.get_opt_usize("tci_degree")?,
         })
     }
 }

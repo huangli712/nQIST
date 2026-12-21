@@ -1234,14 +1234,18 @@ fn the_matsubara_self_energy_is_the_one_of_the_xca_engine() {
             reader: Smooth::new(state.path, 16),
             options: nqist::tci::forms::FormOptions {
                 sites: 32,
+                checks: 200,
+            },
+            fit: nqist::tci::TciOptions {
                 tolerance,
                 search: nqist::tci::PivotSearch::BlockRook,
-                checks: 200,
                 seed: 0x5EED_0003,
+                ..nqist::tci::TciOptions::default()
             },
             steps: (BETA / grid.ntau as f64, grid.h),
             weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
             layer: 4,
+            report: Default::default(),
         };
         for s in 0..frozen.hs.ns() {
             let stored: &dyn Stored = &frozen.pp_sigma[s];
@@ -1295,14 +1299,18 @@ fn sigma_of<'a, 'p, 'l>(
         reader: Smooth::new(state.path, 16),
         options: nqist::tci::forms::FormOptions {
             sites: 64,
+            checks: 200,
+        },
+        fit: nqist::tci::TciOptions {
             tolerance: 1e-6,
             search: nqist::tci::PivotSearch::BlockRook,
-            checks: 200,
             seed: 0x5EED_0004,
+            ..nqist::tci::TciOptions::default()
         },
         steps: (BETA / grid.ntau as f64, grid.h),
         weights: nqist::tci::weights::Weights::new(grid.kt, grid.nt.max(grid.ntau)),
         layer,
+        report: Default::default(),
     }
 }
 
@@ -1576,6 +1584,7 @@ fn relaxed(
     grid: &Grid,
     order: usize,
     options: nqist::tci::forms::FormOptions,
+    fit: nqist::tci::TciOptions,
     tolerance: f64,
 ) -> (usize, f64, f64, f64) {
     let native = equilibrium(case, grid, Solver::Ppsc, order);
@@ -1592,6 +1601,7 @@ fn relaxed(
         native.hs.clone(),
         fixture::hamiltonian(case, grid.nt),
     );
+    run.tci_fit = fit;
     run.solve_atomic();
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
@@ -1673,12 +1683,15 @@ fn the_equilibrium_loop_of_the_chains_is_the_native_one() {
     let grid = Grid::small();
     let options = nqist::tci::forms::FormOptions {
         sites: 32,
+        checks: 200,
+    };
+    let fit = nqist::tci::TciOptions {
         tolerance: 1e-8,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_0007,
+        ..nqist::tci::TciOptions::default()
     };
-    let (iterations, native, engine, apart) = relaxed(&case, &grid, 1, options, 1e-12);
+    let (iterations, native, engine, apart) = relaxed(&case, &grid, 1, options, fit, 1e-12);
     println!(
         "the equilibrium of the chains at the first order: {iterations} iterations; against the native nca {native:.3e}, against the xca engine {engine:.3e}; the two apart {apart:.3e}"
     );
@@ -1702,12 +1715,15 @@ fn the_equilibrium_of_the_chains_at_the_second_order_is_the_xca_one() {
     let grid = Grid::small();
     let options = nqist::tci::forms::FormOptions {
         sites: 32,
+        checks: 200,
+    };
+    let fit = nqist::tci::TciOptions {
         tolerance: 1e-6,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_0008,
+        ..nqist::tci::TciOptions::default()
     };
-    let (iterations, native, engine, apart) = relaxed(&case, &grid, 2, options, 1e-10);
+    let (iterations, native, engine, apart) = relaxed(&case, &grid, 2, options, fit, 1e-10);
     println!(
         "the equilibrium of the chains at the second order: {iterations} iterations; against the native oca {native:.3e}, against the xca engine {engine:.3e}; the two apart {apart:.3e}"
     );
@@ -1727,6 +1743,7 @@ fn propagated(
     grid: &Grid,
     order: usize,
     options: &nqist::tci::forms::FormOptions,
+    fit: &nqist::tci::TciOptions,
     tolerance: f64,
 ) -> (f64, f64, f64, f64, f64) {
     let native = freeze(case, grid, Solver::Ppsc, order, &grid.steps());
@@ -1742,6 +1759,7 @@ fn propagated(
         native.hs.clone(),
         fixture::hamiltonian(case, grid.nt),
     );
+    run.tci_fit = *fit;
     run.solve_atomic();
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
@@ -1836,14 +1854,17 @@ fn the_real_time_steps_of_the_chains_are_the_native_ones_at_the_first_order() {
     let grid = Grid::small();
     let options = nqist::tci::forms::FormOptions {
         sites: 32,
+        checks: 200,
+    };
+    let fit = nqist::tci::TciOptions {
         tolerance: 1e-8,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_0009,
+        ..nqist::tci::TciOptions::default()
     };
     for name in ["steady", "switch"] {
         let (propagators, greens, anticommutator, observables, drift) =
-            propagated(&named(name), &grid, 1, &options, 1e-12);
+            propagated(&named(name), &grid, 1, &options, &fit, 1e-12);
         println!(
             "{name}: the propagators {propagators:.3e}, the green's functions {greens:.3e}, the equal-time anticommutator {anticommutator:.3e} against the sector weights off one by {drift:.3e}, the observables {observables:.3e}"
         );
@@ -1873,10 +1894,13 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
     let order = std::num::NonZeroUsize::new(2).unwrap();
     let options = nqist::tci::forms::FormOptions {
         sites: 32,
+        checks: 200,
+    };
+    let fit = nqist::tci::TciOptions {
         tolerance: 1e-6,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_000A,
+        ..nqist::tci::TciOptions::default()
     };
     let native = freeze(&case, &grid, Solver::Ppsc, 2, &grid.steps());
     let first_order = freeze(&case, &grid, Solver::Ppsc, 1, &grid.steps());
@@ -1894,6 +1918,7 @@ fn the_real_time_steps_of_the_chains_at_the_second_order_stand_against_the_refer
         native.hs.clone(),
         fixture::hamiltonian(&case, grid.nt),
     );
+    run.tci_fit = fit;
     run.solve_atomic();
     let lines: Vec<Line<'_>> = (0..2)
         .map(|spin| Line {
@@ -2653,10 +2678,13 @@ fn the_cost_of_the_rule_of_the_grid_against_the_cubes_on_the_real_times() {
     let order = std::num::NonZeroUsize::new(2).unwrap();
     let options = nqist::tci::forms::FormOptions {
         sites: 32,
+        checks: 200,
+    };
+    let fit = nqist::tci::TciOptions {
         tolerance: 1e-6,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_000A,
+        ..nqist::tci::TciOptions::default()
     };
     let small = Grid::small();
     let mut sink = Complex::ZERO;
@@ -2729,6 +2757,7 @@ fn the_cost_of_the_rule_of_the_grid_against_the_cubes_on_the_real_times() {
             frozen.hs.clone(),
             fixture::hamiltonian(&case, grid.nt),
         );
+        run.tci_fit = fit;
         run.solve_atomic();
         let run_lines: Vec<Line<'_>> = (0..2)
             .map(|spin| Line {
@@ -3511,18 +3540,18 @@ fn the_third_order_self_energy_by_the_rule_of_the_grid_is_the_xca_one() {
         .collect();
     // Everything by the rule of the grid.
     let sigma = sigma_of(&lines, &state, &grid, grid.nt + 1);
-    let (second, third, fourth) = (
+    let (second, third, fifth) = (
         std::num::NonZeroUsize::new(2).unwrap(),
         std::num::NonZeroUsize::new(3).unwrap(),
-        std::num::NonZeroUsize::new(4).unwrap(),
+        std::num::NonZeroUsize::new(5).unwrap(),
     );
-    // The fourth order is still refused on the real times.
+    // The fifth order is still refused on the real times.
     for refused in [
-        sigma.greater(0, fourth, 16, 10).is_err(),
-        sigma.lesser(0, fourth, 16, 10).is_err(),
-        sigma.left(0, fourth, 10, 32).is_err(),
+        sigma.greater(0, fifth, 16, 10).is_err(),
+        sigma.lesser(0, fifth, 16, 10).is_err(),
+        sigma.left(0, fifth, 10, 32).is_err(),
     ] {
-        assert!(refused, "the fourth order is built on the real times");
+        assert!(refused, "the fifth order is built on the real times");
     }
     // The classes of entries.
     const OFF: usize = 0;
@@ -3942,26 +3971,29 @@ fn the_third_order_self_energy_on_the_unit_cube_is_the_xca_one() {
     // the integrals on 32 nodes at the tolerance 1e-4, the looser options
     // the Matsubara test uses at the third order.
     let mut far = sigma_of(&lines, &state, &grid, 4);
-    let loose = || nqist::tci::forms::FormOptions {
-        sites: 32,
+    let loose = || nqist::tci::TciOptions {
         tolerance: 1e-4,
         search: nqist::tci::PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_0003,
+        ..nqist::tci::TciOptions::default()
     };
-    far.options = loose();
+    far.options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        checks: 200,
+    };
+    far.fit = loose();
     let near = sigma_of(&lines, &state, &grid, grid.nt + 1);
-    let (second, third, fourth) = (
+    let (second, third, fifth) = (
         std::num::NonZeroUsize::new(2).unwrap(),
         std::num::NonZeroUsize::new(3).unwrap(),
-        std::num::NonZeroUsize::new(4).unwrap(),
+        std::num::NonZeroUsize::new(5).unwrap(),
     );
-    // The fourth order is refused on the unit cube too.
+    // The fifth order is refused on the unit cube too.
     for refused in [
-        far.greater(0, fourth, 16, 10).is_err(),
-        far.left(0, fourth, 10, 32).is_err(),
+        far.greater(0, fifth, 16, 10).is_err(),
+        far.left(0, fifth, 10, 32).is_err(),
     ] {
-        assert!(refused, "the fourth order is built on the unit cube");
+        assert!(refused, "the fifth order is built on the unit cube");
     }
     // The second order alone, by the cube, against the engine of the
     // second order on a frozen state of the second order: the floor the
@@ -3969,7 +4001,11 @@ fn the_third_order_self_energy_on_the_unit_cube_is_the_xca_one() {
     let second_order = freeze(&case, &grid, Solver::Xca, 2, &[]);
     let (lines_of_two, state_of_two) = primitive(&second_order);
     let mut below = sigma_of(&lines_of_two, &state_of_two, &grid, 4);
-    below.options = loose();
+    below.options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        checks: 200,
+    };
+    below.fit = loose();
     let mut floor = [0.0f64; 2];
     for s in 0..state_of_two.hs.ns() {
         let stored: &dyn Stored = &second_order.pp_sigma[s];
@@ -4319,4 +4355,108 @@ fn the_rings_of_the_third_order_are_the_ones_of_the_xca_engine() {
             );
         }
     }
+}
+
+/// The Matsubara rings by Form S against the grid rule on a frozen
+/// second-order state: the continuous simplex interpolation must agree
+/// with the discrete rule and fill the cumulative TCI report.
+#[test]
+fn the_matsubara_rings_by_form_s_match_the_grid_rule() {
+    use nqist::tci::{PivotSearch, TciOptions, TciReport};
+
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Ppsc, 2, &[]);
+    let (lines, state) = primitive(&frozen);
+    let rings = green_of(&lines, &state, &grid);
+    let options = nqist::tci::forms::FormOptions {
+        sites: 32,
+        checks: 200,
+    };
+    let fit = TciOptions {
+        tolerance: 1e-6,
+        search: PivotSearch::BlockRook,
+        seed: 0x5EED_0009,
+        ..TciOptions::default()
+    };
+    let report = std::cell::RefCell::new(TciReport::default());
+    let order = std::num::NonZeroUsize::new(2).unwrap();
+    let mut worst = 0.0f64;
+    for s in 0..2 {
+        for m in [1usize, 4, 16, 32, 48, 60] {
+            let grid_value = rings.matsubara(s, order, m).unwrap();
+            let form_value = rings
+                .matsubara_forms(s, order, m, &options, &fit, &report)
+                .unwrap();
+            worst = worst.max(size(grid_value - form_value));
+            assert!(
+                size(grid_value - form_value) < 2e-3 * size(grid_value).max(1.0),
+                "sector {s}, m {m}: grid {grid_value}, Form S {form_value}"
+            );
+        }
+    }
+    println!("Matsubara rings by Form S against the grid rule: {worst:.3e}");
+    assert!(report.borrow().integrals > 0);
+}
+
+/// The third-order real-time and mixed rings by Form S against the
+/// grid rule on a frozen state: one pair of entries of each component
+/// at a moderate interpolation tolerance. Ignored by default because
+/// the fourth-order chain interpolation is much more expensive than
+/// the grid rule.
+#[test]
+#[ignore = "heavy: third-order real-time rings by Form S against the grid rule"]
+fn the_third_order_rings_by_form_s_match_the_grid_rule() {
+    use nqist::tci::{PivotSearch, TciOptions, TciReport};
+
+    let grid = Grid::small();
+    let case = named("steady");
+    let frozen = freeze(&case, &grid, Solver::Xca, 3, &[]);
+    let (lines, state) = primitive(&frozen);
+    let rings = green_of(&lines, &state, &grid);
+    let options = nqist::tci::forms::FormOptions {
+        sites: 12,
+        checks: 64,
+    };
+    let fit = TciOptions {
+        tolerance: 1e-3,
+        search: PivotSearch::BlockRook,
+        seed: 0x5EED_000A,
+        ..TciOptions::default()
+    };
+    let report = std::cell::RefCell::new(TciReport::default());
+    let order = std::num::NonZeroUsize::new(3).unwrap();
+    let (n, j, k) = (grid.nt, grid.nt / 2, grid.ntau / 2);
+    let mut worst = 0.0f64;
+    for s in 0..2 {
+        let greater = rings.greater(s, order, n, j).unwrap();
+        let greater_form = rings
+            .greater_forms(s, order, n, j, &options, &fit, &report)
+            .unwrap();
+        let lesser = rings.lesser(s, order, n, j).unwrap();
+        let lesser_form = rings
+            .lesser_forms(s, order, n, j, &options, &fit, &report)
+            .unwrap();
+        let left = rings.left(s, order, n, k).unwrap();
+        let left_form = rings
+            .left_forms(s, order, n, k, &options, &fit, &report)
+            .unwrap();
+        for (what, grid_value, form_value) in [
+            ("greater", greater, greater_form),
+            ("lesser", lesser, lesser_form),
+            ("left", left, left_form),
+        ] {
+            let d = size(grid_value - form_value);
+            worst = worst.max(d);
+            println!(
+                "sector {s}, {what}: grid {grid_value}, Form S {form_value}, {d:.3e} apart"
+            );
+            assert!(
+                d < 5e-3 * size(grid_value).max(1.0),
+                "sector {s}, {what}: {d:.3e} apart"
+            );
+        }
+    }
+    println!("third-order real-time rings by Form S: worst {worst:.3e}");
+    assert!(report.borrow().integrals > 0);
 }

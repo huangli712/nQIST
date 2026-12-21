@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use super::*;
 use crate::tci::contour::Branch;
 use crate::tci::interp::Site;
-use crate::tci::{PivotSearch, TciError, Termination};
+use crate::tci::{PivotSearch, TciError, TciOptions, Termination};
 use kadanoffbaym::complex::Complex;
 
 /// The options of the default layer of these tests: twelve nodes per
@@ -18,10 +18,18 @@ use kadanoffbaym::complex::Complex;
 fn options() -> FormOptions {
     FormOptions {
         sites: 12,
+        checks: 200,
+    }
+}
+
+/// The settings of the interpolations of the same tests: the relative
+/// tolerance 1e-9, the block rook search and the seed 0x5EED_0002.
+fn fit() -> TciOptions {
+    TciOptions {
         tolerance: 1e-9,
         search: PivotSearch::BlockRook,
-        checks: 200,
         seed: 0x5EED_0002,
+        ..TciOptions::default()
     }
 }
 
@@ -134,7 +142,7 @@ fn the_weights_sum_to_the_volume_of_the_simplexes() {
 fn the_integral_of_the_unit_integrand_is_the_volume() {
     // The integrand is one everywhere: a tensor of the rank one, and
     // the integral is the volume of the ordered simplices.
-    let integral = integrate(&across(), &|_| Complex::new(1.0, 0.0), &options())
+    let integral = integrate(&across(), &|_| Complex::new(1.0, 0.0), &options(), &fit())
         .unwrap()
         .unwrap();
     assert!(
@@ -164,7 +172,7 @@ fn the_cube_integral_is_the_integral_on_the_simplex() {
     let over = 1.7f64.exp() - 0.2f64.exp();
     for count in 1..=3 {
         let chain = Chain::along(stretch, count);
-        let integral = integrate(&chain, &exponential, &options())
+        let integral = integrate(&chain, &exponential, &options(), &fit())
             .unwrap()
             .unwrap();
         let factorial = (1..=count).map(|k| k as f64).product::<f64>();
@@ -187,12 +195,67 @@ fn the_cube_integral_is_the_integral_on_the_simplex() {
     }
 }
 
+/// The large-grid benchmark of the Form S core: a smooth four-vertex
+/// chain on 64 Gauss-Legendre nodes per coordinate at the tolerance
+/// `1e-7`. Ignored as a benchmark; run with `--ignored --nocapture` to
+/// read the rank, the error estimate and the evaluation count. The
+/// chain orders the
+/// four inner vertices in `[0, 12]`; in the gap variables the integral
+/// of `exp(t_2 + t_3 + t_4 + t_5)` is the Dirichlet form of the
+/// exponents `(4, 3, 2, 1, 0)`,
+/// `e^48/24 - e^36/6 + e^24/4 - e^12/6 + 1/24`, and the value is
+/// checked against it (the errors of the core are absolute: the
+/// integrand reaches `e^48`).
+#[test]
+#[ignore = "benchmark: the large-grid Form S integral (64 nodes, 4 vertices) against its closed form"]
+fn tci_large_grid_benchmark() {
+    let stretch = Stretch::new(Branch::Imaginary, 0.0, 12.0);
+    let chain = Chain::along(stretch, 4);
+    let settings = FormOptions {
+        sites: 64,
+        checks: 200,
+    };
+    let fit = TciOptions {
+        tolerance: 1e-7,
+        search: PivotSearch::BlockRook,
+        ..TciOptions::default()
+    };
+    let start = std::time::Instant::now();
+    let integral = integrate(&chain, &exponential, &settings, &fit)
+        .unwrap()
+        .expect("a non-zero smooth integrand");
+    let elapsed = start.elapsed();
+    let e = 12.0f64.exp();
+    let exact = ((e.powi(4) / 24.0 - e.powi(3) / 6.0) + e * e / 4.0) - e / 6.0 + 1.0 / 24.0;
+    let relative = size(integral.value - Complex::new(exact, 0.0)) / exact;
+    println!(
+        "TCI large-grid benchmark: termination {:?}, ranks {:?}, error {:.3e}, pointwise {:.3e}, evaluations {}, value {:.9e}, exact {:.9e}, relative {:.3e}, {:.2} s",
+        integral.termination,
+        integral.ranks,
+        integral.error,
+        integral.pointwise,
+        integral.evaluations,
+        integral.value.re,
+        exact,
+        relative,
+        elapsed.as_secs_f64()
+    );
+    assert!(matches!(integral.termination, Termination::Converged));
+    assert!(integral.ranks.iter().all(|&r| r <= settings.sites));
+    assert!(integral.evaluations > 0);
+    assert!(
+        relative < 1e-6,
+        "the integral {} against the closed form {exact:e}: relative {relative:e}",
+        integral.value
+    );
+}
+
 #[test]
 fn a_vanishing_integrand_has_no_integral() {
     // There is no tolerance scale to interpolate against.
     let chain = Chain::along(Stretch::new(Branch::Imaginary, 0.0, 1.0), 1);
     assert!(
-        integrate(&chain, &|_| Complex::ZERO, &options())
+        integrate(&chain, &|_| Complex::ZERO, &options(), &fit())
             .unwrap()
             .is_none()
     );
@@ -206,7 +269,7 @@ fn without_nodes_there_is_no_integral() {
         ..options()
     };
     assert!(matches!(
-        integrate(&chain, &exponential, &settings),
+        integrate(&chain, &exponential, &settings, &fit()),
         Err(TciError::EmptyDimension { at: 0 })
     ));
 }

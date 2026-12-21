@@ -40,7 +40,7 @@ fn main() {
             eps_do,
         },
     );
-    solver.set_xca_settings(cfg.xca);
+    cfg.apply_to(&mut solver);
 
     // -- equilibrium (Matsubara) stage
     let (log, mut gloc, mut delta, mut delta_cc) =

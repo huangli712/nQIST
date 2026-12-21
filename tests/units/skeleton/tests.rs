@@ -542,6 +542,82 @@ fn correlator_k_gives_an_even_pair_the_pairing_sign_of_its_lines() {
     }
 }
 
+/// The dedicated sign gate for an even pair with bosonic lines: at the
+/// third order every loop carrying both fermionic and bosonic lines
+/// keeps the fermionic-only statistics sign, the bosonic lines carry no
+/// backward minus and do not toggle the crossing parity.
+#[test]
+fn even_pair_with_bosonic_lines_keeps_the_fermionic_sign_rule() {
+    let hs = build(1, SectorClass::SpinResolved);
+    let (d, dcc) = bath(8, 5.0);
+    let (d0, d0_cc) = bath(8, 5.0);
+    let pp_ints = channels(&hs, 1, &d, &dcc);
+    let boson = BosonBath {
+        d0,
+        d0_cc,
+        blocks: crate::boson::docc_blocks(&hs),
+    };
+    let lines = lines(&pp_ints, Some(&boson));
+    let n = crate::xca::bridge::Operator::density(&hs).unwrap();
+    let pairs = [correlator_vertex(&hs, &n, &n).unwrap()];
+    assert!(!pairs[0].fermionic);
+    let k = 3usize;
+    let loops = correlator_k(&hs, &pairs, &lines, k);
+    assert!(!loops.is_empty());
+    let base = Complex::I * Complex::I * Complex::I;
+    let mut mixed_boson_fermion = 0usize;
+    let mut bosonic_only = 0usize;
+    for r in &loops {
+        let mut stat = 1.0f64;
+        let mut crossing = false;
+        let mut has_fermion = false;
+        let mut has_boson = false;
+        for (i, &(a, b, delta)) in r.lines.iter().enumerate() {
+            let line = lines
+                .iter()
+                .find(|line| std::ptr::eq(line.delta, delta))
+                .expect("the line of the loop");
+            if line.fermion {
+                has_fermion = true;
+                if line.backward {
+                    stat *= -1.0;
+                }
+                if (a < r.p) != (b < r.p) {
+                    crossing = !crossing;
+                }
+                let (a, b) = (a.min(b), a.max(b));
+                for &(c, d, delta2) in r.lines.iter().skip(i + 1) {
+                    let other = lines
+                        .iter()
+                        .find(|line| std::ptr::eq(line.delta, delta2))
+                        .expect("the line of the loop");
+                    if other.fermion && crosses(a, b, c.min(d), c.max(d)) {
+                        stat *= -1.0;
+                    }
+                }
+            } else {
+                has_boson = true;
+            }
+        }
+        if has_boson && has_fermion {
+            mixed_boson_fermion += 1;
+        }
+        if has_boson && !has_fermion {
+            bosonic_only += 1;
+        }
+        let sd = *r.gs.last().unwrap();
+        let sig = hs.sectors[sd].sig.as_i64() as f64;
+        let parity = if crossing { 1.0 } else { -1.0 };
+        assert_eq!(
+            r.prefactor,
+            base * Complex::new(stat * sig * parity, 0.0),
+            "the even-pair sign with bosonic lines"
+        );
+    }
+    assert!(mixed_boson_fermion > 0, "no loop mixes bosonic and fermionic lines");
+    assert!(bosonic_only > 0, "no loop has bosonic lines alone");
+}
+
 /// The operators of a pair must have one fermion parity each, the
 /// same one; an operator without blocks counts as even.
 #[test]

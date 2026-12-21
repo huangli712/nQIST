@@ -45,6 +45,7 @@
 //! (equilibrium Lehmann) and `EdEvolution::greens_ret/les/gtr` (the
 //! non-equilibrium samples).
 
+use crate::solver::ImpuritySolver;
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::types::GreenTimeStep;
 
@@ -442,6 +443,254 @@ pub fn wigner_spectral_at(
         .collect()
 }
 
+/// The component of the real-time Green's function a spectrum is built
+/// from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpectralComponent {
+    Retarded,
+    Lesser,
+    Greater,
+}
+
+/// Unified real-time spectral entry at the time `t_end`: the retarded,
+/// occupied or unoccupied spectrum of the single `GreenTimeStep`, with
+/// the window and broadening `eta`.
+pub fn spectral_from_gf_component(
+    gf: &GreenTimeStep,
+    t_end: i64,
+    h: f64,
+    omega: &[f64],
+    eta: f64,
+    window: Window,
+    component: SpectralComponent,
+) -> Vec<f64> {
+    match component {
+        SpectralComponent::Retarded => {
+            spectral_from_gf_windowed(gf, t_end, h, omega, eta, window)
+        }
+        SpectralComponent::Lesser => spectral_from_less_windowed(gf, t_end, h, omega, eta, window),
+        SpectralComponent::Greater => {
+            spectral_from_greater_windowed(gf, t_end, h, omega, eta, window)
+        }
+    }
+}
+
+/// Unified Wigner spectral entry at the time `t` from the full two-time
+/// Green's function, with the window and broadening `eta`.
+pub fn wigner_spectral_from_gf_component(
+    full: &GreenTimeStep,
+    t: i64,
+    tau_max: i64,
+    t_max: i64,
+    h: f64,
+    omega: &[f64],
+    eta: f64,
+    window: Window,
+    component: SpectralComponent,
+) -> Vec<f64> {
+    match component {
+        SpectralComponent::Retarded => {
+            wigner_spectral_from_gf(full, t, tau_max, t_max, h, omega, eta, window)
+        }
+        SpectralComponent::Lesser => {
+            wigner_less_from_gf(full, t, tau_max, t_max, h, omega, eta, window)
+        }
+        SpectralComponent::Greater => {
+            wigner_greater_from_gf(full, t, tau_max, t_max, h, omega, eta, window)
+        }
+    }
+}
+
+/// The Padé interpolation of accumulated values on complex points, by
+/// the continued fraction of Vidberg and Serene:
+/// `f(z) = a_1 / (1 + a_2 (z - z_1) / (1 + a_3 (z - z_2) / (...)))`.
+///
+/// # Errors
+///
+/// Mismatched lengths, fewer than two points, a non-finite point or
+/// value, or a vanishing reciprocal difference.
+pub fn pade_coefficients(
+    points: &[Complex],
+    values: &[Complex],
+) -> Result<Vec<Complex>, String> {
+    if points.len() != values.len() {
+        return Err(format!(
+            "Padé: {} points against {} values",
+            points.len(),
+            values.len()
+        ));
+    }
+    if points.len() < 2 {
+        return Err("Padé: at least two Matsubara points are needed".to_string());
+    }
+    for (k, (&z, &g)) in points.iter().zip(values).enumerate() {
+        if !z.re.is_finite() || !z.im.is_finite() || !g.re.is_finite() || !g.im.is_finite() {
+            return Err(format!("Padé: the sample {k} is not finite"));
+        }
+    }
+    let n = points.len();
+    let mut coeffs = vec![Complex::ZERO; n];
+    coeffs[0] = values[0];
+    let mut g = values.to_vec();
+    for p in 2..=n {
+        let base = points[p - 2];
+        let anchor = g[p - 2];
+        for i in (p - 1..n).rev() {
+            let denominator = (points[i] - base) * g[i];
+            if denominator.re == 0.0 && denominator.im == 0.0 {
+                return Err(format!(
+                    "Padé: the continued-fraction denominator of order {p} at index {i} vanishes"
+                ));
+            }
+            g[i] = (anchor - g[i]) / denominator;
+        }
+        coeffs[p - 1] = g[p - 1];
+    }
+    Ok(coeffs)
+}
+
+/// Evaluate a Vidberg-Serene Padé continued fraction at `z`.
+pub fn pade_evaluate(points: &[Complex], coeffs: &[Complex], z: Complex) -> Complex {
+    if coeffs.is_empty() {
+        return Complex::new(f64::NAN, f64::NAN);
+    }
+    if coeffs.len() == 1 {
+        return coeffs[0];
+    }
+    let mut denominator = Complex::ONE;
+    for j in (1..coeffs.len()).rev() {
+        if denominator.re == 0.0 && denominator.im == 0.0 {
+            return Complex::new(f64::NAN, f64::NAN);
+        }
+        denominator = Complex::ONE + coeffs[j] * (z - points[j - 1]) / denominator;
+    }
+    if denominator.re == 0.0 && denominator.im == 0.0 {
+        return Complex::new(f64::NAN, f64::NAN);
+    }
+    coeffs[0] / denominator
+}
+
+/// The retarded Padé function at the complex points `z`.
+///
+/// # Errors
+///
+/// The errors of [`pade_coefficients`] and a non-finite evaluation.
+pub fn pade_retarded(
+    points: &[Complex],
+    values: &[Complex],
+    z: &[Complex],
+) -> Result<Vec<Complex>, String> {
+    let coeffs = pade_coefficients(points, values)?;
+    let mut out = Vec::with_capacity(z.len());
+    for (k, &point) in z.iter().enumerate() {
+        let value = pade_evaluate(points, &coeffs, point);
+        if !value.re.is_finite() || !value.im.is_finite() {
+            return Err(format!("Padé: the retarded value at point {k} is not finite"));
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Equilibrium spectral function `A(ω) = -(1/π) Im G^R(ω + iη)` from
+/// Matsubara samples `G(iν_n)`, by Padé analytic continuation.
+///
+/// # Errors
+///
+/// The errors of [`pade_retarded`], a non-positive `eta`, a non-finite
+/// frequency, or a non-positive frequency sample.
+pub fn pade_spectral_from_points(
+    points: &[Complex],
+    values: &[Complex],
+    omega: &[f64],
+    eta: f64,
+) -> Result<Vec<f64>, String> {
+    if !eta.is_finite() || eta <= 0.0 {
+        return Err(format!("Padé: eta must be a positive finite number, got {eta}"));
+    }
+    if omega.iter().any(|w| !w.is_finite()) {
+        return Err("Padé: the frequency grid contains a non-finite value".to_string());
+    }
+    let z: Vec<Complex> = omega.iter().map(|&w| Complex::new(w, eta)).collect();
+    let g = pade_retarded(points, values, &z)?;
+    Ok(g.iter().map(|v| -v.im / std::f64::consts::PI).collect())
+}
+
+/// Equilibrium spectral function from the Matsubara frequencies `nu`
+/// (the real parts of `i nu`) and the samples `G(i nu)`.
+///
+/// # Errors
+///
+/// The errors of [`pade_spectral_from_points`].
+pub fn pade_spectral_from_matsubara(
+    nu: &[f64],
+    values: &[Complex],
+    omega: &[f64],
+    eta: f64,
+) -> Result<Vec<f64>, String> {
+    let points: Vec<Complex> = nu.iter().map(|&w| Complex::new(0.0, w)).collect();
+    pade_spectral_from_points(&points, values, omega, eta)
+}
+
+/// Equilibrium spectral functions of all entries of the `n x n`
+/// Matsubara Green's function: `values[k]` is the row-major matrix at
+/// `nu[k]`; the result is `[element][omega]`.
+///
+/// # Errors
+///
+/// Mismatched lengths or the errors of [`pade_spectral_from_matsubara`].
+pub fn pade_spectral_matrix_from_matsubara(
+    nu: &[f64],
+    values: &[Vec<Complex>],
+    omega: &[f64],
+    eta: f64,
+) -> Result<Vec<Vec<f64>>, String> {
+    if values.len() != nu.len() {
+        return Err(format!(
+            "Padé: {} frequencies against {} matrices",
+            nu.len(),
+            values.len()
+        ));
+    }
+    let width = values.first().map_or(0, |row| row.len());
+    if values.iter().any(|row| row.len() != width) {
+        return Err("Padé: the matrix entries have different widths".to_string());
+    }
+    let mut out = vec![Vec::with_capacity(omega.len()); width];
+    for element in 0..width {
+        let samples: Vec<Complex> = values.iter().map(|row| row[element]).collect();
+        if samples.iter().all(|z| z.re == 0.0 && z.im == 0.0) {
+            out[element] = vec![0.0; omega.len()];
+        } else {
+            out[element] = pade_spectral_from_matsubara(nu, &samples, omega, eta)?;
+        }
+    }
+    Ok(out)
+}
+
+impl ImpuritySolver {
+    /// Equilibrium spectral function `A(ω) = -(1/π) Im G^R(ω + iη)` of
+    /// all entries of the Matsubara Green's function, by Padé analytic
+    /// continuation of the first `count` positive Matsubara frequencies
+    /// from [`Self::get_gf_iw`]: one row per element (row-major `n x n`)
+    /// and one column per frequency.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::get_gf_iw`] and
+    /// [`pade_spectral_matrix_from_matsubara`].
+    pub fn get_spectral_function_pade(
+        &self,
+        omega: &[f64],
+        eta: f64,
+        count: usize,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let nu = Self::matsubara_frequencies(self.beta, count);
+        let values = self.get_gf_iw(&nu)?;
+        pade_spectral_matrix_from_matsubara(&nu, &values, omega, eta)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +778,56 @@ mod tests {
         for &v in &a {
             assert!((v - 0.01 / std::f64::consts::PI).abs() < 1e-12, "{v}");
         }
+    }
+
+    #[test]
+    fn pade_interpolates_the_samples_and_recovers_a_two_pole_spectrum() {
+        let beta = 5.0f64;
+        let nu: Vec<f64> = (0..12)
+            .map(|n| (2 * n + 1) as f64 * std::f64::consts::PI / beta)
+            .collect();
+        let (e1, e2, w1, w2) = (-0.4f64, 0.7f64, 0.35f64, 0.65f64);
+        let exact = |z: Complex| {
+            Complex::new(w1, 0.0) / (z - Complex::new(e1, 0.0))
+                + Complex::new(w2, 0.0) / (z - Complex::new(e2, 0.0))
+        };
+        let points: Vec<Complex> = nu.iter().map(|&w| Complex::new(0.0, w)).collect();
+        let values: Vec<Complex> = points.iter().map(|&z| exact(z)).collect();
+        let coeffs = pade_coefficients(&points, &values).expect("Padé coefficients");
+        let mut node_err = 0.0f64;
+        for (i, &z) in points.iter().enumerate() {
+            node_err = node_err.max((pade_evaluate(&points, &coeffs, z) - values[i]).abs());
+        }
+        assert!(node_err < 1e-8, "interpolation at the nodes: {node_err:e}");
+        let omega = omega_grid(3.0, 301);
+        let eta = 0.05f64;
+        let a = pade_spectral_from_matsubara(&nu, &values, &omega, eta).expect("Padé spectrum");
+        let mut worst = 0.0f64;
+        for (&om, &got) in omega.iter().zip(&a) {
+            let want = -exact(Complex::new(om, eta)).im / std::f64::consts::PI;
+            worst = worst.max((got - want).abs());
+        }
+        assert!(worst < 1e-6, "Padé spectrum against the poles: {worst:e}");
+        let sum = integrate_spectrum(&a, &omega);
+        let want_sum = 2.0 / std::f64::consts::PI
+            * (w1 * (3.0 / eta).atan() + w2 * (3.0 / eta).atan());
+        assert!(
+            (sum - want_sum).abs() < 1e-3,
+            "Padé sum {sum:.6} against the Lorentzian window {want_sum:.6}"
+        );
+    }
+
+    #[test]
+    fn pade_rejects_bad_samples() {
+        let points = [Complex::new(0.0, 1.0), Complex::new(0.0, 3.0)];
+        let values = [Complex::ONE, Complex::ZERO];
+        assert!(pade_coefficients(&points[..1], &values[..1]).is_err());
+        assert!(pade_coefficients(&points, &values[..1]).is_err());
+        assert!(pade_coefficients(&points, &values).is_err());
+        assert!(pade_coefficients(&points, &[Complex::ONE, Complex::ONE]).is_ok());
+        let good = [Complex::ONE, Complex::new(0.5, 0.0)];
+        assert!(pade_coefficients(&points, &good).is_ok());
+        let err = pade_spectral_from_matsubara(&[1.0, 3.0], &good, &[0.0], 0.0).unwrap_err();
+        assert!(err.contains("eta"), "{err}");
     }
 }

@@ -5,6 +5,7 @@
 //           in the components nQIST stores.
 
 use std::num::NonZeroUsize;
+use std::cell::RefCell;
 
 use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
@@ -15,7 +16,7 @@ use super::integrand::{
     Coincident, Line, Nested, Reader, Skeleton, State, read_block, read_line, self_energy, step,
 };
 use super::interp::{Site, Smooth};
-use super::options::TciError;
+use super::options::{TciError, TciOptions, TciReport};
 use super::weights::Weights;
 
 /// The self-energy of the hybridization expansion on a state of
@@ -30,6 +31,8 @@ pub struct Sigma<'a, 'p, 'l> {
     pub reader: Smooth,
     /// The options of the integrals on the unit cube.
     pub options: FormOptions,
+    /// The settings of the interpolations of the unit-cube integrals.
+    pub fit: TciOptions,
     /// The steps of the imaginary and of the real grid.
     pub steps: (f64, f64),
     /// The weights of the rule of the grid, for the stretches it
@@ -42,6 +45,8 @@ pub struct Sigma<'a, 'p, 'l> {
     /// and the interpolation of a cube that reaches into the band is not
     /// accurate.
     pub layer: usize,
+    /// The cumulative report of the Form S integrals built here.
+    pub report: RefCell<TciReport>,
 }
 
 /// The powers of `i`.
@@ -287,7 +292,16 @@ impl Sigma<'_, '_, '_> {
                             })
                             .fold(Complex::ZERO, |sum, value| sum + value)
                     };
-                    if let Some(integral) = integrate(&chain, &integrand, &self.options)? {
+                    if let Some(integral) =
+                        integrate(&chain, &integrand, &self.options, &self.fit)?
+                    {
+                        self.report.borrow_mut().record(
+                            integral.termination,
+                            &integral.ranks,
+                            integral.error,
+                            integral.pointwise,
+                            integral.evaluations,
+                        );
                         *entry += integral.value * scale;
                     }
                 }
@@ -312,6 +326,7 @@ impl Sigma<'_, '_, '_> {
         stored: Stored,
         runs: &dyn Fn(usize) -> Vec<(Vec<Run>, f64, usize, usize)>,
     ) -> Result<DenseMat, TciError> {
+        self.report.borrow_mut().record_grid(order.get());
         let dim = self.state.hs.sectors[out].dim;
         let mut data = vec![Complex::ZERO; dim * dim];
         for level in 1..=order.get() {
@@ -682,10 +697,8 @@ impl Sigma<'_, '_, '_> {
     /// over the orders `1..=order`: the chains from the origin to `I(m)`,
     /// the product of the first order and the integrals of the others on
     /// the ordered simplex between the two points, every order times
-    /// `1/i`. The second order keeps the integral on the unit cube; the
-    /// third order runs along the chain over the nodes of the grid, over
-    /// an interval shorter than the window subdivided into five
-    /// sub-intervals, with the weights of the window five.
+    /// `1/i`. The integrals from the second order on are evaluated on the
+    /// unit cube by Form S, at every order up to the third.
     ///
     /// # Errors
     ///
@@ -713,57 +726,6 @@ impl Sigma<'_, '_, '_> {
                 )]
             }
         };
-        if order.get() == 3 {
-            // The first two orders keep the integrals on the unit cube; the
-            // third runs along the chain over the grid nodes, subdividing an
-            // interval shorter than the window five.
-            let dim = self.state.hs.sectors[out].dim;
-            let two = NonZeroUsize::new(2).unwrap();
-            let lower = self.between(
-                out,
-                two,
-                &ends,
-                Coincident::Later,
-                Stored::Matsubara,
-                &cubes,
-            )?;
-            let mut data = lower.raw().to_vec();
-            let chains = self.chains(out, 3);
-            if !chains.is_empty() {
-                let runs = |inner: usize| {
-                    if m == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(
-                            vec![
-                                Run {
-                                    branch: Branch::Imaginary,
-                                    lo: 0,
-                                    hi: m,
-                                    down: false,
-                                };
-                                inner
-                            ],
-                            dtau.powi(inner as i32),
-                            0,
-                            0,
-                        )]
-                    }
-                };
-                let fast_weights =
-                    Weights::new(5, self.state.path.nt().max(self.state.path.ntau()));
-                self.third_order(
-                    &chains,
-                    &ends,
-                    Coincident::Later,
-                    Stored::Matsubara,
-                    &runs,
-                    &fast_weights,
-                    &mut data,
-                )?;
-            }
-            return Ok(DenseMat::from_vec(dim, dim, data));
-        }
         self.between(
             out,
             order,

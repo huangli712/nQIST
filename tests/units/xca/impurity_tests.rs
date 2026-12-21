@@ -11,7 +11,7 @@ use crate::ed::{BathCoupling, EdReference};
 use crate::hamilton::LocalHamiltonian::SingleBand;
 use crate::hilbert::{SectorClass, build};
 use crate::xca::grid::kernel;
-use kadanoffbaym::types::{Contour, ContourGreen};
+use kadanoffbaym::types::{Contour, ContourGreen, Sign};
 
 /// The single-band dimer: the impurity level `eps_d = -1` (up) and `0`
 /// (down) with the interaction `u`, one bath site of energy `eps_b =
@@ -235,6 +235,46 @@ fn gf_iw_and_sigma_iw_approach_the_lehmann_reference_with_the_order() {
     }
     assert!(worst[2].0 <= 2e-3, "G(i nu) at the order 3: {worst:?}");
     assert!(worst[2].1 <= 6e-3, "Sigma(i nu) at the order 3: {worst:?}");
+}
+
+/// The equilibrium spectral function by Padé analytic continuation of
+/// the Matsubara Green's function is the exact Lehmann spectrum of the
+/// atomic limit, where XCA is exact; the zero off-diagonal elements
+/// give zero spectra instead of a singular interpolation.
+#[test]
+fn pade_spectral_of_the_atom_is_the_lehmann_spectrum() {
+    let (nt, ntau, beta, h, kt, u, eps_d) = (4usize, 128usize, 5.0, 0.02, 5, 1.0, -1.0);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = SingleBand {
+        mu: 0.0,
+        u: vec![u; nt + 2],
+        eps_up: vec![eps_d; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let mut solver =
+        ImpuritySolver::with_solver(nt, ntau, beta, h, kt, Solver::Xca, 1, hs, ham);
+    solver.solve_atomic();
+    solver
+        .pp_step(MATSUBARA, &[])
+        .expect("the Matsubara step of the atom");
+    let weights = [0.0, eps_d - u / 2.0, -u / 2.0, eps_d].map(|e| (-beta * e).exp());
+    let z: f64 = weights.iter().sum();
+    let n_d = (weights[2] + weights[3]) / z;
+    let level = eps_d - u / 2.0;
+    let omega = crate::spectral::omega_grid(3.0, 241);
+    let eta = 0.05f64;
+    let a = solver
+        .get_spectral_function_pade(&omega, eta, 16)
+        .expect("Padé spectrum of the atom");
+    let lorentz = |om: f64, e: f64| eta / (std::f64::consts::PI * ((om - e).powi(2) + eta * eta));
+    let mut worst = 0.0f64;
+    for (&om, &got) in omega.iter().zip(&a[0]) {
+        let want = (1.0 - n_d) * lorentz(om, level) + n_d * lorentz(om, level + u);
+        worst = worst.max((got - want).abs());
+    }
+    println!("Padé atomic spectrum: worst {worst:.3e}");
+    assert!(worst < 1e-5, "atomic Padé spectrum: {worst:e}");
+    assert!(a[1].iter().all(|&x| x == 0.0), "the off-diagonal spectrum must vanish");
 }
 
 /// The Matsubara frequencies are the fermionic ones, ascending; the
@@ -522,6 +562,82 @@ fn correlators_of_ppsc_and_tci_agree_with_xca_on_the_dimer() {
                 "{family:?} order {order}: ret {dr:e}, less {dl:e}, lmix {dm:e}"
             );
         }
+    }
+}
+
+/// The third-order TCI frequency-axis entries and correlators against
+/// the XCA engine on the dimer. Heavy: the order 3 chains and rings on
+/// the 64-point Matsubara grid; ignored by default and registered in
+/// `scripts/heavy_gates.list`.
+#[test]
+#[ignore = "heavy: TCI(3) frequency axis and correlators against XCA on the dimer"]
+fn tci_order3_frequency_axis_and_correlators_match_xca() {
+    let (nt, ntau, beta, h, kt) = (5usize, 64usize, 5.0, 0.02, 5);
+    let (u, eps_d, eps_b, v) = (1.0, -1.0, 0.5, 0.4);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = SingleBand {
+        mu: 0.0,
+        u: vec![u; nt + 2],
+        eps_up: vec![eps_d; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+    let fwd: Vec<f64> = (0..=ntau)
+        .map(|m| v * v * kernel(m as f64 / ntau as f64, eps_b * beta))
+        .collect();
+    let bwd: Vec<f64> = (0..=ntau)
+        .map(|m| {
+            let t = (ntau - m) as f64 / ntau as f64;
+            -v * v * kernel(t, eps_b * beta)
+        })
+        .collect();
+    let (delta, delta_cc) = (green(&contour, &fwd), green(&contour, &bwd));
+    let build_solver = |family: Solver| {
+        let mut s = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            family,
+            3,
+            hs.clone(),
+            ham.clone(),
+        );
+        s.solve_atomic();
+        let pp_ints = get_pp_ints(&delta, &delta_cc, &s);
+        if family == Solver::Xca {
+            s.pp_step(MATSUBARA, &pp_ints).expect("XCA Matsubara");
+        } else {
+            for _ in 0..12 {
+                s.pp_step(MATSUBARA, &pp_ints);
+            }
+        }
+        s
+    };
+    let xca = build_solver(Solver::Xca);
+    let tci = build_solver(Solver::Tci);
+    let nu = ImpuritySolver::matsubara_frequencies(beta, 10);
+    let (ga, sa) = (xca.get_gf_iw(&nu).unwrap(), xca.get_sigma_iw(&nu).unwrap());
+    let (gb, sb) = (tci.get_gf_iw(&nu).unwrap(), tci.get_sigma_iw(&nu).unwrap());
+    let (mut dg, mut ds) = (0.0f64, 0.0f64);
+    for k in 0..nu.len() {
+        for i in 0..ga[k].len() {
+            dg = dg.max((ga[k][i] - gb[k][i]).abs());
+            ds = ds.max((sa[k][i] - sb[k][i]).abs());
+        }
+    }
+    assert!(dg <= 1e-4, "order 3 G(i nu): {dg:e}");
+    assert!(ds <= 1e-4, "order 3 Sigma(i nu): {ds:e}");
+    let xca_eq = xca.get_default_correlators().unwrap();
+    let tci_eq = tci.get_default_correlators().unwrap();
+    for ((name, a), (_, b)) in tci_eq.iter().zip(&xca_eq) {
+        let d = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).abs())
+            .fold(0.0f64, f64::max);
+        assert!(d <= 1e-4, "order 3 correlator {name}: {d:e}");
     }
 }
 

@@ -572,6 +572,29 @@ fn holstein_dimer_tci_nca_oca_vs_ed() {
     assert!(errors[1] < 1.0e-2, "TCI(2): {errors:?}");
 }
 
+/// `Solver::Tci` with the bosonic line at the third order in
+/// equilibrium, against the exact Holstein reference: the third-order
+/// chains (Form S) and rings with the phonon. Heavy.
+#[test]
+#[ignore = "heavy: TCI order 3 with the phonon; registered in scripts/heavy_gates.list"]
+fn holstein_dimer_tci_xca3_vs_ed() {
+    let ham = mk_ham(U_HUB, NT + 2);
+    let ed = ed_reference(&ham, G_EP, NPH, 1.0);
+    let (g, iters) = solve_matsubara(&ham, Solver::Tci, 3, 1.0);
+    let mut err = [0.0f64; 2];
+    for o in 0..2 {
+        for m in 1..NTAU {
+            err[o] = err[o].max((g[o][m] - ed.greens_tau(o, BETA * m as f64 / NTAU as f64)).abs());
+        }
+    }
+    println!(
+        "holstein TCI order 3 ({iters} pp iterations): max |G-Ged| up {:+.6e} dn {:+.6e}",
+        err[0], err[1]
+    );
+    assert!((err[0] - err[1]).abs() < 1e-8, "spin symmetry: {err:?}");
+    assert!(err[0] < 2.0e-3, "TCI(3): {err:?}");
+}
+
 // ------------------------------------------------------------------
 // real-time dimer: stationarity + g quench against EdEvolution
 // ------------------------------------------------------------------

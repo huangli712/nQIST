@@ -149,6 +149,299 @@ fn normalize_rescales_mat_and_shifts_pp_mu() {
     assert!((tr - 1.0).abs() < 1e-12);
 }
 
+/// Every Matsubara normalization scheme leaves the normalized atomic
+/// state alone, and the grid schemes of Ppsc and TCI agree with the
+/// classic rescaling on a one-step dimer state.
+#[test]
+fn grid_normalization_schemes_agree() {
+    use crate::dmft::set_bwd_from_fwd_mat;
+    use crate::ppsc::nca::Hybridization;
+    use kadanoffbaym::types::{Contour, ContourGreen, Sign};
+
+    let schemes = [
+        Normalization::Classic,
+        Normalization::Root,
+        Normalization::OdeRoot,
+        Normalization::OdeClassic,
+        Normalization::OdeGRoot,
+        Normalization::OdeGClassic,
+    ];
+    for scheme in schemes {
+        let mut solver = bench_solver(4, 32, 3);
+        solver.solve_atomic();
+        solver.normalization = scheme;
+        let before_mu = solver.pp_mu;
+        let before: Vec<Vec<Complex>> = solver
+            .pp_g
+            .iter()
+            .map(|g| (0..=solver.ntau).flat_map(|m| g.mat.block(m).to_vec()).collect())
+            .collect();
+        let _ = solver.normalize_ppgf();
+        assert!(
+            (solver.pp_mu - before_mu).abs() < 1e-5,
+            "{scheme:?}: pp_mu moved from {before_mu} to {}",
+            solver.pp_mu
+        );
+        for (s, old) in before.iter().enumerate() {
+            let now: Vec<Complex> = (0..=solver.ntau)
+                .flat_map(|m| solver.pp_g[s].mat.block(m).to_vec())
+                .collect();
+            let worst = old
+                .iter()
+                .zip(&now)
+                .map(|(a, b)| (*a - *b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(worst < 2e-3, "{scheme:?}, sector {s}: {worst:e}");
+        }
+    }
+
+    let build = |scheme: Normalization, family: Solver| {
+        let (nt, ntau, beta, h, kt) = (4usize, 32usize, 5.0, 0.02, 3);
+        let hs = build(1, SectorClass::SpinResolved);
+        let ham = SingleBand {
+            mu: 0.0,
+            u: vec![1.0; nt + 2],
+            eps_up: vec![-1.0; nt + 2],
+            eps_do: vec![0.0; nt + 2],
+        };
+        let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+        let fwd: Vec<Complex> = (0..=ntau)
+            .map(|m| {
+                Complex::new(
+                    0.16 * crate::xca::grid::kernel(m as f64 / ntau as f64, 0.5 * beta),
+                    0.0,
+                )
+            })
+            .collect();
+        let mut delta = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        for m in 0..=ntau {
+            delta.mat.block_mut(m)[0] = fwd[m];
+        }
+        let mut solver = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            family,
+            1,
+            hs.clone(),
+            ham,
+        );
+        solver.normalization = scheme;
+        solver.solve_atomic();
+        let mut cc = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+        set_bwd_from_fwd_mat(&mut cc, &delta);
+        let ints = vec![
+            Hybridization {
+                delta: &delta,
+                op_cre_fl: hs.flavor(0, 0, true),
+                op_ann_fl: hs.flavor(0, 0, false),
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &cc,
+                op_cre_fl: hs.flavor(0, 0, false),
+                op_ann_fl: hs.flavor(0, 0, true),
+                fermion: true,
+                backward: true,
+            },
+            Hybridization {
+                delta: &delta,
+                op_cre_fl: hs.flavor(0, 1, true),
+                op_ann_fl: hs.flavor(0, 1, false),
+                fermion: true,
+                backward: false,
+            },
+            Hybridization {
+                delta: &cc,
+                op_cre_fl: hs.flavor(0, 1, false),
+                op_ann_fl: hs.flavor(0, 1, true),
+                fermion: true,
+                backward: true,
+            },
+        ];
+        for _ in 0..8 {
+            let _ = solver.pp_step(MATSUBARA, &ints);
+        }
+        solver
+    };
+
+    for family in [Solver::Ppsc, Solver::Tci] {
+        let classic = build(Normalization::Classic, family);
+        for scheme in schemes {
+            let solver = build(scheme, family);
+            let dg = classic
+                .pp_g
+                .iter()
+                .zip(&solver.pp_g)
+                .map(|(a, b)| {
+                    (0..=classic.ntau)
+                        .map(|m| {
+                            a.mat
+                                .block(m)
+                                .iter()
+                                .zip(b.mat.block(m))
+                                .map(|(x, y)| (*x - *y).abs())
+                                .fold(0.0f64, f64::max)
+                        })
+                        .fold(0.0f64, f64::max)
+                })
+                .fold(0.0f64, f64::max);
+            assert!(
+                dg < 5e-3,
+                "{family:?} {scheme:?} against classic: {dg:e}"
+            );
+            let dens: f64 = solver
+                .pp_g
+                .iter()
+                .map(|g| {
+                    let d = g.size1;
+                    -(0..d)
+                        .map(|i| g.mat.block(solver.ntau)[i * d + i].re)
+                        .sum::<f64>()
+                })
+                .sum();
+            assert!(
+                (dens - 1.0).abs() < 1e-7,
+                "{family:?} {scheme:?}: dens {dens}"
+            );
+        }
+    }
+}
+
+/// The TCI solver exposes typed errors and the cumulative Form S report.
+#[test]
+fn tci_typed_errors_and_report_are_exposed() {
+    use crate::ppsc::nca::Hybridization;
+    use crate::tci::TciError;
+    use kadanoffbaym::types::{Contour, ContourGreen, Sign};
+
+    let (nt, ntau, beta, h, kt) = (2usize, 16usize, 5.0, 0.02, 3);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = SingleBand {
+        mu: 0.0,
+        u: vec![1.0; nt + 2],
+        eps_up: vec![-1.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+    let mut delta = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for m in 0..=ntau {
+        delta.mat.block_mut(m)[0] = Complex::new(
+            0.04 * crate::xca::grid::kernel(m as f64 / ntau as f64, 0.5 * beta),
+            0.0,
+        );
+    }
+    let forward = |spin: usize, hs: &crate::hilbert::HilbertSpace| Hybridization {
+        delta: &delta,
+        op_cre_fl: hs.flavor(0, spin, true),
+        op_ann_fl: hs.flavor(0, spin, false),
+        fermion: true,
+        backward: false,
+    };
+    let build_tci = || {
+        let mut solver = ImpuritySolver::with_solver(
+            nt,
+            ntau,
+            beta,
+            h,
+            kt,
+            Solver::Tci,
+            2,
+            hs.clone(),
+            ham.clone(),
+        );
+        solver.solve_atomic();
+        solver
+    };
+    let mut solver = build_tci();
+    let ints = vec![forward(0, &hs), forward(1, &hs)];
+    solver
+        .try_update_sigma_tci(MATSUBARA, &ints)
+        .expect("the typed TCI self-energy step");
+    let report = solver.tci_report();
+    assert!(report.integrals > 0, "no Form S integral was recorded");
+    assert!(report.max_rank > 0, "the report has no rank");
+    assert!(report.max_error.is_finite());
+    assert!(report.last_termination.is_some());
+    solver.reset_tci_report();
+    assert_eq!(solver.tci_report().integrals, 0);
+
+    let bosonic_delta = delta.clone();
+    let bad = vec![Hybridization {
+        delta: &bosonic_delta,
+        op_cre_fl: hs.flavor(0, 0, true),
+        op_ann_fl: hs.flavor(0, 0, false),
+        fermion: false,
+        backward: false,
+    }];
+    let err = solver
+        .try_update_sigma_tci(MATSUBARA, &bad)
+        .expect_err("a bosonic channel in pp_ints must fail");
+    assert!(
+        matches!(&err, TciError::BadInput(message) if message.contains("bosonic hybridization channel")),
+        "{err:?}"
+    );
+
+    let mut ppsc = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Solver::Ppsc,
+        1,
+        hs.clone(),
+        ham,
+    );
+    let err = ppsc
+        .try_update_sigma_tci(MATSUBARA, &[])
+        .expect_err("the typed TCI entry must refuse another family");
+    assert!(matches!(err, TciError::BadInput(_)), "{err:?}");
+}
+
+/// The multi-mode boson helper builds the summed propagator of the modes
+/// and the explicit XCA equilibrium lines.
+#[test]
+fn boson_modes_are_summed_and_reach_the_xca_lines() {
+    let mut solver = bench_solver(4, 32, 3);
+    let modes = [(0.7f64, 0.09f64), (1.2f64, 0.04f64)];
+    solver.set_boson_modes(&modes).expect("the two modes");
+    let bath = solver.boson.as_ref().expect("the boson bath");
+    let mut want = crate::boson::green_from_eps_phonon(
+        solver.nt,
+        solver.ntau,
+        solver.beta,
+        solver.h,
+        modes[0].0,
+    );
+    crate::boson::scale_boson_propagator(&mut want, modes[0].1);
+    let mut second = crate::boson::green_from_eps_phonon(
+        solver.nt,
+        solver.ntau,
+        solver.beta,
+        solver.h,
+        modes[1].0,
+    );
+    crate::boson::scale_boson_propagator(&mut second, modes[1].1);
+    crate::boson::add_boson_propagator(&mut want, &second);
+    // The solver counts the boson vertex once and stores half of the sum.
+    crate::boson::scale_boson_propagator(&mut want, 0.5);
+    for m in 0..=solver.ntau {
+        assert!(
+            (bath.d0.mat.block(m)[0] - want.mat.block(m)[0]).abs() < 1e-12,
+            "m = {m}"
+        );
+    }
+    assert!(solver.xca_boson_lines.is_some());
+    let lines = solver.xca_boson_lines.as_ref().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].poles.len(), 4);
+    assert!(solver.set_boson_modes(&[]).is_err());
+}
+
 #[test]
 fn density_matrix_branches() {
     // Matsubara branch: rho = -mat[ntau]
@@ -1149,4 +1442,101 @@ fn chain_grid_report_gives_the_smallest_resolving_grid() {
             g.len()
         );
     }
+}
+
+/// The unified `Result` surface propagates TCI/XCA family errors and
+/// names which post-processing backend each solver family uses.
+#[test]
+fn solver_error_surface_and_postprocessing_backends() {
+    use crate::dmft::get_gf_verts;
+    use crate::ppsc::nca::Hybridization;
+    use crate::tci::TciError;
+    use kadanoffbaym::types::{Contour, ContourGreen, Sign};
+
+    let (nt, ntau, beta, h, kt) = (4usize, 16usize, 5.0, 0.02, 5);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = SingleBand {
+        mu: 0.0,
+        u: vec![1.0; nt + 2],
+        eps_up: vec![-1.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, h * nt as f64, beta);
+    let mut delta = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for m in 0..=ntau {
+        delta.mat.block_mut(m)[0] = Complex::new(
+            0.04 * crate::xca::grid::kernel(m as f64 / ntau as f64, 0.5 * beta),
+            0.0,
+        );
+    }
+    let bad = [Hybridization {
+        delta: &delta,
+        op_cre_fl: hs.flavor(0, 0, true),
+        op_ann_fl: hs.flavor(0, 0, false),
+        fermion: false,
+        backward: false,
+    }];
+
+    let mut tci = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Solver::Tci,
+        1,
+        hs.clone(),
+        ham.clone(),
+    );
+    tci.solve_atomic();
+    assert_eq!(tci.correlator_backend(), "shared-xca-evaluator");
+    assert_eq!(tci.pole_form_backend(), "shared-xca-dlr-fit");
+    let err = tci
+        .try_pp_step(MATSUBARA, &bad)
+        .expect_err("a bosonic line must be a typed TCI failure");
+    assert!(matches!(err, SolverError::Tci(TciError::BadInput(_))), "{err:?}");
+    let verts = get_gf_verts(&tci);
+    let err = tci
+        .try_get_spgf_mat(&verts, &bad)
+        .expect_err("the Matsubara Green's function must return the typed failure");
+    assert!(matches!(err, SolverError::Tci(TciError::BadInput(_))), "{err:?}");
+
+    let mut xca = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Solver::Xca,
+        1,
+        hs.clone(),
+        ham.clone(),
+    );
+    xca.solve_atomic();
+    assert_eq!(xca.correlator_backend(), "xca-native");
+    assert_eq!(xca.pole_form_backend(), "xca-native-poles");
+    let err = xca
+        .try_pp_step(0, &[])
+        .expect_err("the short real-time grid must be an XCA error");
+    assert!(matches!(err, SolverError::Xca(_)), "{err:?}");
+    assert!(err.to_string().contains("real-time steps need nt >= kt"), "{err}");
+    let xverts = get_gf_verts(&xca);
+    let err = xca
+        .try_get_spgf_full(&xverts, &[], -1)
+        .expect_err("a negative end step must be an error");
+    assert!(matches!(err, SolverError::Unsupported(_)), "{err:?}");
+
+    let ppsc = ImpuritySolver::with_solver(
+        nt,
+        ntau,
+        beta,
+        h,
+        kt,
+        Solver::Ppsc,
+        1,
+        hs,
+        ham,
+    );
+    assert_eq!(ppsc.correlator_backend(), "shared-xca-evaluator");
+    assert_eq!(ppsc.pole_form_backend(), "shared-xca-dlr-fit");
 }

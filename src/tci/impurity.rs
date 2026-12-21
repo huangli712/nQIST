@@ -16,12 +16,12 @@ use super::options::TciError;
 use super::solver::{rows, self_energies, write_rows};
 use super::weights::{StartUp, Weights};
 use crate::ppsc::nca::{BosonBath, GfVertex, Hybridization};
-use crate::solver::ImpuritySolver;
+use crate::solver::{ImpuritySolver, Solver};
 
-/// Reports an error of the integrals as the end of the step of
+/// Names an error of the integrals as the end of the step of
 /// `Solver::Tci` that met it.
-fn stop(error: TciError) -> ! {
-    panic!("Solver::Tci: {error:?}")
+fn message(error: TciError) -> String {
+    format!("Solver::Tci: {error}")
 }
 
 /// The order of the solver as the chains and the rings take it.
@@ -160,21 +160,21 @@ fn prepare_lines<'a>(
     ntau: usize,
     pp_ints: &[Hybridization<'a>],
     boson: Option<&'a BosonBath>,
-) -> Result<PreparedLines<'a>, String> {
+) -> Result<PreparedLines<'a>, TciError> {
     let mut forward: Vec<(usize, usize, &ContourGreen)> = Vec::new();
     let mut backward: Vec<(usize, usize, &ContourGreen)> = Vec::new();
     for h in pp_ints {
         if !h.fermion {
-            return Err(
+            return Err(TciError::BadInput(
                 "a bosonic hybridization channel in pp_ints; pass the bosonic bath through set_boson_bath"
                     .to_string(),
-            );
+            ));
         }
         if h.delta.ntau != ntau {
-            return Err(format!(
+            return Err(TciError::BadInput(format!(
                 "a hybridization channel on {} imaginary-time points, the solver has {ntau}",
                 h.delta.ntau
-            ));
+            )));
         }
         if h.backward {
             backward.push((h.op_cre_fl, h.op_ann_fl, h.delta));
@@ -192,18 +192,18 @@ fn prepare_lines<'a>(
                 .map(|m| (fwd.mat.block(m)[0] + bwd.mat.block(ntau - m)[0]).abs())
                 .fold(0.0f64, f64::max);
             if worst > BACKWARD_TOL * scale {
-                return Err(format!(
+                return Err(TciError::BadInput(format!(
                     "the backward channel ({ann}, {cre}) violates Delta_cc(tau) = -Delta(beta - tau) by {worst:e}"
-                ));
+                )));
             }
         }
     }
     if let Some(bath) = boson {
         if bath.d0.ntau != ntau || bath.d0_cc.ntau != ntau {
-            return Err(format!(
+            return Err(TciError::BadInput(format!(
                 "the bosonic propagators are on {} and {} imaginary-time points, the solver has {ntau}",
                 bath.d0.ntau, bath.d0_cc.ntau
-            ));
+            )));
         }
         let fwd = &bath.d0;
         let bwd = &bath.d0_cc;
@@ -214,9 +214,9 @@ fn prepare_lines<'a>(
             .map(|m| (bwd.mat.block(m)[0] - fwd.mat.block(ntau - m)[0]).abs())
             .fold(0.0f64, f64::max);
         if worst > BACKWARD_TOL * scale {
-            return Err(format!(
+            return Err(TciError::BadInput(format!(
                 "the bosonic d0_cc violates d0_cc(tau) = d0(beta - tau) by {worst:e}"
-            ));
+            )));
         }
     }
     let mut lines = PreparedLines { lines: Vec::new() };
@@ -294,15 +294,23 @@ fn rings<'a, 'p, 'l>(
 /// the grid, written into `pp_sigma`; at a real time `tstp` the row
 /// `tstp` of every sector by the rule of the grid on every stretch of
 /// the real times, the rows beyond the first order. An integral that
-/// fails ends the step with a panic that names the solver family.
-pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hybridization<'_>]) {
+/// fails returns an error that names the solver family.
+pub(crate) fn try_update_sigma_typed(
+    solver: &mut ImpuritySolver,
+    tstp: i64,
+    pp_ints: &[Hybridization<'_>],
+) -> Result<(), TciError> {
+    if tstp != MATSUBARA && tstp < 0 {
+        return Err(TciError::BadInput(format!(
+            "Solver::Tci: the self-energy step {tstp} is not on the real-time axis"
+        )));
+    }
     let order = order(solver);
     if tstp == MATSUBARA {
         let energies = {
-            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
-                .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())?;
             let lines = prepared.as_lines();
-            self_energies(solver, &lines, order, &solver.tci_options).unwrap_or_else(|e| stop(e))
+            self_energies(solver, &lines, order, &solver.tci_options)?
         };
         for (s, sector) in energies.iter().enumerate() {
             for (m, block) in sector.iter().enumerate() {
@@ -319,34 +327,65 @@ pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hy
     } else {
         let n = tstp as usize;
         let the_rows = {
-            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
-                .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+            let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())?;
             let lines = prepared.as_lines();
-            rows(solver, &lines, order, &solver.tci_options, n, n).unwrap_or_else(|e| stop(e))
+            rows(solver, &lines, order, &solver.tci_options, n, n)?
         };
         write_rows(solver, n, the_rows);
     }
+    Ok(())
+}
+
+/// [`try_update_sigma_typed`] with the error of the solver family
+/// formatted for the string-returning solver API.
+pub(crate) fn try_update_sigma(
+    solver: &mut ImpuritySolver,
+    tstp: i64,
+    pp_ints: &[Hybridization<'_>],
+) -> Result<(), String> {
+    try_update_sigma_typed(solver, tstp, pp_ints).map_err(message)
+}
+
+/// The step of the self-energy of `Solver::Tci` at `tstp`, panicking on
+/// an error of [`Self::try_update_sigma`].
+pub(crate) fn update_sigma(solver: &mut ImpuritySolver, tstp: i64, pp_ints: &[Hybridization<'_>]) {
+    try_update_sigma(solver, tstp, pp_ints).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The Matsubara component of the Green's functions of the vertices
 /// `verts` on the propagators of `solver`, as
 /// [`ImpuritySolver::get_spgf_mat`] returns it: the rings of the orders
 /// `1..=order` from the origin to every point of the imaginary axis.
-pub(crate) fn green_matsubara(
+pub(crate) fn try_green_matsubara_typed(
     solver: &ImpuritySolver,
     verts: &[GfVertex],
     pp_ints: &[Hybridization<'_>],
-) -> Vec<Vec<Complex>> {
-    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
-        .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+) -> Result<Vec<Vec<Complex>>, TciError> {
+    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())?;
     let lines = prepared.as_lines();
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);
+    if order.get() < 3 {
+        solver.tci_report.borrow_mut().record_grid(order.get());
+    }
     (0..verts.len())
         .map(|pair| {
             (0..=solver.ntau)
-                .map(|m| rings.matsubara(pair, order, m).unwrap_or_else(|e| stop(e)))
+                .map(|m| {
+                    if order.get() >= 3 {
+                        rings.matsubara_forms(
+                            pair,
+                            order,
+                            m,
+                            &solver.tci_options,
+                            &solver.tci_fit,
+                            &solver.tci_report,
+                        )
+                    } else {
+                        rings.matsubara(pair, order, m)
+                    }
+                })
                 .collect()
         })
         .collect()
@@ -360,12 +399,17 @@ pub(crate) fn green_matsubara(
 /// axis, packed as the native kernel packs them: `less(j, n) = G^<(j, n)`
 /// and `ret(n, j) = G^>(n, j) + [G^<(j, n)]^dag`, the equal times
 /// included.
-pub(crate) fn green_time_step(
+pub(crate) fn try_green_time_step_typed(
     solver: &ImpuritySolver,
     verts: &[GfVertex],
     tstp: i64,
     pp_ints: &[Hybridization<'_>],
-) -> Vec<GreenTimeStep> {
+) -> Result<Vec<GreenTimeStep>, TciError> {
+    if tstp < 0 {
+        return Err(TciError::BadInput(format!(
+            "Solver::Tci: the Green's function step {tstp} is not on the real-time axis"
+        )));
+    }
     let (nt, ntau) = (solver.nt, solver.ntau);
     let contour = Contour::new(
         nt as i64,
@@ -375,31 +419,139 @@ pub(crate) fn green_time_step(
         nt as f64 * solver.h,
         solver.beta,
     );
-    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())
-        .unwrap_or_else(|e| panic!("Solver::Tci: {e}"));
+    let prepared = prepare_lines(solver.ntau, pp_ints, solver.boson.as_ref())?;
     let lines = prepared.as_lines();
     let state = state(solver);
     let rings = rings(solver, &state, verts, &lines);
     let order = order(solver);
     let n = tstp as usize;
+    if order.get() < 3 {
+        solver.tci_report.borrow_mut().record_grid(order.get());
+    }
     let mut out: Vec<GreenTimeStep> = verts
         .iter()
         .map(|_| GreenTimeStep::new(&contour, tstp, Sign::Fermi, Complex::ZERO))
         .collect();
     for (pair, g) in out.iter_mut().enumerate() {
         for j in 0..=n {
-            let lesser = rings.lesser(pair, order, n, j).unwrap_or_else(|e| stop(e));
-            let greater = rings.greater(pair, order, n, j).unwrap_or_else(|e| stop(e));
+            let (lesser, greater) = if order.get() >= 3 {
+                (
+                    rings.lesser_forms(
+                        pair,
+                        order,
+                        n,
+                        j,
+                        &solver.tci_options,
+                        &solver.tci_fit,
+                        &solver.tci_report,
+                    )?,
+                    rings.greater_forms(
+                        pair,
+                        order,
+                        n,
+                        j,
+                        &solver.tci_options,
+                        &solver.tci_fit,
+                        &solver.tci_report,
+                    )?,
+                )
+            } else {
+                (
+                    rings.lesser(pair, order, n, j)?,
+                    rings.greater(pair, order, n, j)?,
+                )
+            };
             let idx = g.less.idx(j as i64, tstp);
             g.less.block_mut(idx)[0] = lesser;
             let idx = g.ret.idx(tstp, j as i64);
             g.ret.block_mut(idx)[0] = greater + lesser.conj();
         }
         for m in 0..=ntau as i64 {
-            g.lmix.raw_block_at_mut(0, m)[0] = rings
-                .left(pair, order, n, m as usize)
-                .unwrap_or_else(|e| stop(e));
+            g.lmix.raw_block_at_mut(0, m)[0] = if order.get() >= 3 {
+                rings.left_forms(
+                    pair,
+                    order,
+                    n,
+                    m as usize,
+                    &solver.tci_options,
+                    &solver.tci_fit,
+                    &solver.tci_report,
+                )?
+            } else {
+                rings.left(pair, order, n, m as usize)?
+            };
         }
     }
-    out
+    Ok(out)
+}
+
+/// [`try_green_time_step_typed`] with the error of the solver family
+/// formatted for the string-returning solver API.
+pub(crate) fn try_green_time_step(
+    solver: &ImpuritySolver,
+    verts: &[GfVertex],
+    tstp: i64,
+    pp_ints: &[Hybridization<'_>],
+) -> Result<Vec<GreenTimeStep>, String> {
+    try_green_time_step_typed(solver, verts, tstp, pp_ints).map_err(message)
+}
+
+/// The Green's functions of the vertices `verts` of `Solver::Tci` at
+/// the real time `tstp`, panicking on an error of
+/// [`Self::try_green_time_step`].
+pub(crate) fn green_time_step(
+    solver: &ImpuritySolver,
+    verts: &[GfVertex],
+    tstp: i64,
+    pp_ints: &[Hybridization<'_>],
+) -> Vec<GreenTimeStep> {
+    try_green_time_step(solver, verts, tstp, pp_ints).unwrap_or_else(|e| panic!("{e}"))
+}
+
+impl ImpuritySolver {
+    /// The step of the self-energy of `Solver::Tci` with its typed
+    /// [`TciError`].
+    pub fn try_update_sigma_tci(
+        &mut self,
+        tstp: i64,
+        pp_ints: &[Hybridization<'_>],
+    ) -> Result<(), TciError> {
+        if self.solver != Solver::Tci {
+            return Err(TciError::BadInput(
+                "try_update_sigma_tci needs Solver::Tci".to_string(),
+            ));
+        }
+        try_update_sigma_typed(self, tstp, pp_ints)
+    }
+
+    /// The Matsubara Green's functions of `Solver::Tci` with their typed
+    /// [`TciError`].
+    pub fn try_get_spgf_mat_tci(
+        &self,
+        verts: &[GfVertex],
+        pp_ints: &[Hybridization<'_>],
+    ) -> Result<Vec<Vec<Complex>>, TciError> {
+        if self.solver != Solver::Tci {
+            return Err(TciError::BadInput(
+                "try_get_spgf_mat_tci needs Solver::Tci".to_string(),
+            ));
+        }
+        try_green_matsubara_typed(self, verts, pp_ints)
+    }
+
+    /// The real-time Green's functions of `Solver::Tci` with their typed
+    /// [`TciError`].
+    pub fn try_get_spgf_tci(
+        &self,
+        verts: &[GfVertex],
+        tstp: i64,
+        pp_ints: &[Hybridization<'_>],
+    ) -> Result<Vec<GreenTimeStep>, TciError> {
+        if self.solver != Solver::Tci {
+            return Err(TciError::BadInput(
+                "try_get_spgf_tci needs Solver::Tci".to_string(),
+            ));
+        }
+        try_green_time_step_typed(self, verts, tstp, pp_ints)
+    }
 }

@@ -67,15 +67,30 @@ fn stencil(x: f64, n: usize, p: usize) -> (usize, Vec<f64>) {
 /// The weights of the Lagrange polynomial of the degree `p` through the
 /// nodes `start..=start + p` at `x`: the weight of every node. A node gets
 /// the weight one there and the others zero.
+///
+/// With `N = prod_i (x - start - i)` the weight of the node `i` is
+/// `(-1)^(p - i) N / ((x - start - i) i! (p - i)!)`: one product for all
+/// of them and a fixed number of operations each, against the products
+/// of `p` factors of every weight.
 pub(crate) fn lagrange(x: f64, start: usize, p: usize) -> Vec<f64> {
-    (0..=p)
-        .map(|i| {
-            (0..=p)
-                .filter(|&j| j != i)
-                .map(|j| (x - (start + j) as f64) / (i as f64 - j as f64))
-                .product()
-        })
-        .collect()
+    if let Some(node) = (0..=p).find(|&i| x == (start + i) as f64) {
+        let mut weights = vec![0.0; p + 1];
+        weights[node] = 1.0;
+        return weights;
+    }
+    let whole = (0..=p).map(|i| x - (start + i) as f64).product::<f64>();
+    let mut weights = Vec::with_capacity(p + 1);
+    let mut below = 1.0;
+    let mut above = (1..=p).map(|i| i as f64).product::<f64>();
+    for i in 0..=p {
+        let sign = if (p - i) % 2 == 0 { 1.0 } else { -1.0 };
+        weights.push(sign * whole / ((x - (start + i) as f64) * below * above));
+        below *= (i + 1) as f64;
+        if i < p {
+            above /= (p - i) as f64;
+        }
+    }
+    weights
 }
 
 /// The local Lagrange interpolation of the degree `p` on `0..=n` at `x`

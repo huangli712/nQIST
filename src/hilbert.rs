@@ -7,8 +7,8 @@ use kadanoffbaym::complex::Complex;
 use kadanoffbaym::linalg::DenseMat;
 use kadanoffbaym::types::Sign;
 
-/// Spin degeneracy of the fermionic impurity problems (always 2).
-const SPIN_DEG: usize = 2;
+/// Default spin degeneracy of the fermionic impurity problems.
+pub const SPIN_DEG: usize = 2;
 
 /// Sector classification strategy (which quantum numbers are
 /// conserved). Blueprint `hilbert_space_base::init(norb, 2,
@@ -63,9 +63,12 @@ impl COp {
 pub struct HilbertSpace {
     /// Number of orbitals (spin+orbital quantum numbers per spin).
     pub norb: usize,
+    /// Number of spin/flavor copies per orbital (2 for spin-1/2;
+    /// 1 for spinless; N for SU(N)).
+    pub spin_deg: usize,
     /// Symmetry sectors.
     pub sectors: Vec<Sector>,
-    /// `2 * norb * SPIN_DEG` operators: annihilation flavors first
+    /// `2 * norb * spin_deg` operators: annihilation flavors first
     /// (spin-major, orbital-minor), then creation flavors
     /// (blueprint flavor(orb, spin, dag) = dag*norb*2 + spin*norb + orb).
     pub ops: Vec<COp>,
@@ -80,8 +83,13 @@ impl HilbertSpace {
     /// (`cre = true`) operator for (orb, spin).
     pub fn flavor(&self, orb: usize, spin: usize, cre: bool) -> usize {
         assert!(orb < self.norb, "flavor: orb out of range");
-        assert!(spin < SPIN_DEG, "flavor: spin out of range");
-        (cre as usize) * self.norb * SPIN_DEG + spin * self.norb + orb
+        assert!(spin < self.spin_deg, "flavor: spin out of range");
+        (cre as usize) * self.norb * self.spin_deg + spin * self.norb + orb
+    }
+
+    /// Number of fermionic flavors `norb * spin_deg`.
+    pub fn nflavor(&self) -> usize {
+        self.norb * self.spin_deg
     }
 
     /// Number of sectors.
@@ -89,9 +97,9 @@ impl HilbertSpace {
         self.sectors.len()
     }
 
-    /// Total Fock-space dimension `2^(2*norb)`.
+    /// Total Fock-space dimension `2^(norb * spin_deg)`.
     pub fn nh(&self) -> usize {
-        1usize << (self.norb * SPIN_DEG)
+        1usize << self.nflavor()
     }
 }
 
@@ -120,16 +128,39 @@ fn apply_op(norb: usize, orb: usize, spin: usize, cre: bool, psi: u64) -> (u64, 
     }
 }
 
-/// Build the Fock space `2^(2*norb)` classified into sectors and
-/// construct all c/cdag operator blocks (blueprint `init`).
+/// Build the spin-1/2 Fock space `2^(2*norb)` classified into sectors
+/// and construct all c/cdag operator blocks (blueprint `init`).
 pub fn build(norb: usize, class: SectorClass) -> HilbertSpace {
+    build_spin(norb, SPIN_DEG, class)
+}
+
+/// Build a spinless fermionic Fock space (`spin_deg = 1`, one flavor
+/// per orbital).
+pub fn build_spinless(norb: usize) -> HilbertSpace {
+    build_spin(norb, 1, SectorClass::ParticleNumber)
+}
+
+/// Build an SU(N)-symmetric Fock space (`spin_deg = n`, sectors
+/// resolved by the particle number of every flavor class).
+pub fn build_sun(norb: usize, n: usize) -> HilbertSpace {
+    build_spin(norb, n, SectorClass::SpinResolved)
+}
+
+/// Build a Fock space with `spin_deg` flavors per orbital. The
+/// `ParticleNumber` class works for every `spin_deg`; `SpinResolved`
+/// labels sectors by the occupation of every flavor class (for
+/// `spin_deg = 2` this is the usual `(N_spin0, N_spin1)` layout).
+pub fn build_spin(norb: usize, spin_deg: usize, class: SectorClass) -> HilbertSpace {
     assert!(norb >= 1, "hilbert::build: norb must be >= 1");
-    assert!(norb <= 31, "hilbert::build: norb too large");
-    let nflavor = norb * SPIN_DEG;
+    assert!(spin_deg >= 1, "hilbert::build: spin_deg must be >= 1");
+    let nflavor = norb * spin_deg;
+    assert!(nflavor <= 62, "hilbert::build: too many flavors for the u64 Fock basis");
     let nh = 1usize << nflavor;
     let ns = match class {
         SectorClass::ParticleNumber => nflavor + 1,
-        SectorClass::SpinResolved => (norb + 1) * (norb + 1),
+        SectorClass::SpinResolved => (norb + 1).checked_pow(spin_deg as u32).expect(
+            "hilbert::build: the SpinResolved sector count overflows usize",
+        ),
     };
 
     let mut sectors: Vec<Sector> = Vec::new();
@@ -148,15 +179,21 @@ pub fn build(norb: usize, class: SectorClass) -> HilbertSpace {
     }
     for psi in 0..nh {
         // per-spin occupation counts
-        let mut nspin = [0usize; SPIN_DEG];
-        for spin in 0..SPIN_DEG {
+        let mut nspin = vec![0usize; spin_deg];
+        for (spin, count) in nspin.iter_mut().enumerate() {
             let bits = (psi >> (spin * norb)) & ((1usize << norb) - 1);
-            nspin[spin] = bits.count_ones() as usize;
+            *count = bits.count_ones() as usize;
         }
         let np: usize = nspin.iter().sum();
         let sector = match class {
             SectorClass::ParticleNumber => np,
-            SectorClass::SpinResolved => nspin[0] * (norb + 1) + nspin[1],
+            SectorClass::SpinResolved => {
+                let mut index = 0usize;
+                for &count in &nspin {
+                    index = index * (norb + 1) + count;
+                }
+                index
+            }
         };
         ninv[psi] = sectors[sector].dim;
         sector_of[psi] = sector;
@@ -165,15 +202,15 @@ pub fn build(norb: usize, class: SectorClass) -> HilbertSpace {
         sectors[sector].sig = if np % 2 == 0 { Sign::Bose } else { Sign::Fermi };
         sectors[sector].npart = match class {
             SectorClass::ParticleNumber => vec![np],
-            SectorClass::SpinResolved => vec![nspin[0], nspin[1]],
+            SectorClass::SpinResolved => nspin.clone(),
         };
     }
 
     // c and cdag operators (blueprint init_c_cdag / set_operator_matrix_{c,cdag})
-    let nf = norb * SPIN_DEG * 2;
+    let nf = norb * spin_deg * 2;
     let mut ops = Vec::with_capacity(nf);
     for cre in [false, true] {
-        for spin in 0..SPIN_DEG {
+        for spin in 0..spin_deg {
             for orb in 0..norb {
                 ops.push(build_cop(norb, &sectors, &ninv, &sector_of, orb, spin, cre));
             }
@@ -182,6 +219,7 @@ pub fn build(norb: usize, class: SectorClass) -> HilbertSpace {
 
     HilbertSpace {
         norb,
+        spin_deg,
         sectors,
         ops,
         ninv,

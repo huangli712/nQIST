@@ -255,17 +255,18 @@ fn with_chains<'s, 'l, T>(
         reader: Smooth::new(path, degree),
         options: FormOptions {
             sites: options.sites,
-            tolerance: options.tolerance,
-            search: options.search,
             checks: options.checks,
-            seed: options.seed,
         },
+        fit: solver.tci_fit,
         steps: (solver.beta / ntau as f64, solver.h),
         // The rule of the grid of the window of the solver (or of the
         // real-time options), over every interval of the two axes,
         // without the start-up rows.
         weights: Weights::new(window, nt.max(ntau)),
         layer,
+        report: std::cell::RefCell::new(super::options::TciReport::default()),
     };
-    use_them(&sigma)
+    let out = use_them(&sigma);
+    solver.tci_report.borrow_mut().merge(&sigma.report.into_inner());
+    out
 }

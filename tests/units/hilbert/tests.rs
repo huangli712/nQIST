@@ -174,3 +174,33 @@ fn two_band_c_op_block() {
     assert_eq!(*t, 3); // (N_up, N_dn) = (1, 0)
     assert_eq!(re(m.get(0, 0)), -1.0);
 }
+
+#[test]
+fn spinless_and_sun_flavor_spaces_build() {
+    let spinless = build_spinless(1);
+    assert_eq!(spinless.spin_deg, 1);
+    assert_eq!(spinless.nflavor(), 1);
+    assert_eq!(spinless.nh(), 2);
+    assert_eq!(spinless.ns(), 2);
+    assert_eq!(spinless.ops.len(), 2);
+    assert_eq!(spinless.flavor(0, 0, false), 0);
+    assert_eq!(spinless.flavor(0, 0, true), 1);
+    assert_eq!(spinless.sectors[0].states, vec![0]);
+    assert_eq!(spinless.sectors[1].states, vec![1]);
+
+    let sun = build_sun(1, 3);
+    assert_eq!(sun.spin_deg, 3);
+    assert_eq!(sun.nflavor(), 3);
+    assert_eq!(sun.nh(), 8);
+    assert_eq!(sun.ns(), 8);
+    assert_eq!(sun.ops.len(), 6);
+    for state in 1usize..8 {
+        let sector = sun.sector_of[state];
+        assert_eq!(sun.sectors[sector].states, vec![state as u64]);
+        assert_eq!(sun.sectors[sector].npart.iter().sum::<usize>(), state.count_ones() as usize);
+    }
+    for spin in 0..3 {
+        assert_eq!(sun.flavor(0, spin, false), spin);
+        assert_eq!(sun.flavor(0, spin, true), spin + 3);
+    }
+}

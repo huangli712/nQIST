@@ -119,6 +119,33 @@ pub fn run_equilibrium(
     )
 }
 
+/// Equilibrium Bethe DMFT loop with a local Einstein Holstein phonon:
+/// the single-mode phonon `omega0` with physical coupling `g` in
+/// `H_ph = omega0 b^dag b + g (b + b^dag) n_up n_dn` is attached as a
+/// fixed bosonic bath through [`ImpuritySolver::set_boson_modes`] (the
+/// phonon is local, so there is no bosonic Weiss field), and the
+/// standard single-band Bethe loop [`run_equilibrium`] runs with the
+/// phonon in the self-energy and Green's-function diagrams at every
+/// iteration.
+///
+/// # Errors
+///
+/// The validation errors of [`ImpuritySolver::set_boson_modes`].
+pub fn run_equilibrium_holstein(
+    solver: &mut ImpuritySolver,
+    omega0: f64,
+    coupling: f64,
+    linear_mixing: f64,
+    errmax: f64,
+    itermax: usize,
+) -> Result<(EquilibriumLog, ContourGreen, ContourGreen, ContourGreen), String> {
+    if !coupling.is_finite() {
+        return Err("Holstein DMFT: the coupling must be finite".to_string());
+    }
+    solver.set_boson_modes(&[(omega0, coupling * coupling)])?;
+    Ok(run_equilibrium(solver, linear_mixing, errmax, itermax))
+}
+
 /// `run_equilibrium` with a per-iteration probe hook, called after
 /// the bath update of every iteration with `(iter, solver, Gloc,
 /// Delta, Delta_cc, spgf)` — the spgf is the pre-mixing NCA local
@@ -579,10 +606,11 @@ pub fn get_pp_ints_multi<'a>(
 ) -> Vec<Hybridization<'a>> {
     let hs = &solver.hs;
     let norb = hs.norb;
-    let mut out = Vec::with_capacity(4 * norb);
+    let spin_deg = hs.spin_deg;
+    let mut out = Vec::with_capacity(2 * norb * spin_deg);
     for orb in 0..norb {
-        for spin in 0..2 {
-            let c = 2 * orb + spin;
+        for spin in 0..spin_deg {
+            let c = spin_deg * orb + spin;
             let cre = hs.flavor(orb, spin, true);
             let ann = hs.flavor(orb, spin, false);
             out.push(Hybridization {
@@ -609,9 +637,9 @@ pub fn get_pp_ints_multi<'a>(
 /// the two-band case.
 pub fn get_gf_verts_multi(solver: &ImpuritySolver) -> Vec<GfVertex> {
     let hs = &solver.hs;
-    let mut out = Vec::with_capacity(2 * hs.norb);
+    let mut out = Vec::with_capacity(hs.nflavor());
     for orb in 0..hs.norb {
-        for spin in 0..2 {
+        for spin in 0..hs.spin_deg {
             out.push(GfVertex {
                 op_ann_fl: hs.flavor(orb, spin, false),
                 op_cre_fl: hs.flavor(orb, spin, true),
@@ -626,13 +654,13 @@ pub fn get_gf_verts_multi(solver: &ImpuritySolver) -> Vec<GfVertex> {
 pub(crate) fn check_bath_map(solver: &ImpuritySolver, bath_map: &[usize], nchan: usize) {
     assert_eq!(
         nchan,
-        2 * solver.hs.norb,
-        "multi driver: expected 2*norb bath channels"
+        solver.hs.nflavor(),
+        "multi driver: expected norb*spin_deg bath channels"
     );
     assert_eq!(
         bath_map.len(),
         nchan,
-        "bath_map must have 2*norb entries (one per spin-orbital channel)"
+        "bath_map must have norb*spin_deg entries (one per spin-orbital channel)"
     );
     assert!(
         bath_map.iter().all(|&c| c < nchan),
@@ -671,7 +699,7 @@ pub fn run_equilibrium_multi(
         solver.beta,
     );
     let mk = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
-    let nchan = 2 * solver.hs.norb;
+    let nchan = solver.hs.nflavor();
     check_bath_map(solver, bath_map, nchan);
     let mut gloc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
     let mut delta = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
@@ -723,6 +751,353 @@ pub fn run_equilibrium_multi(
     solver.update_density_matrix(MATSUBARA);
     log.converged = converged;
     (log, gloc, delta, delta_cc)
+}
+
+/// General equilibrium DMFT driver for the spin-resolved local Hilbert
+/// space: the self-consistency is a user-supplied Weiss-field update
+/// `update_bath(solver, gloc, delta)` acting on all `2 * norb` channels;
+/// `delta_cc` is mirrored from `delta` after every update. This is the
+/// extension point beyond the Bethe `t^2 Gloc[bath_map[c]]` rule: an
+/// arbitrary lattice dispersion or bath transform can be implemented in
+/// the closure using the solver's frequency-axis and local-Green's
+/// function entries, while `LocalHamiltonian::Terms` models run through
+/// the same loop unchanged.
+pub fn run_equilibrium_general<F>(
+    solver: &mut ImpuritySolver,
+    linear_mixing: f64,
+    errmax: f64,
+    itermax: usize,
+    mut update_bath: F,
+) -> (
+    EquilibriumLog,
+    Vec<ContourGreen>,
+    Vec<ContourGreen>,
+    Vec<ContourGreen>,
+)
+where
+    F: FnMut(&ImpuritySolver, &[ContourGreen], &mut [ContourGreen]),
+{
+    set_xca_hyb_tolerance(solver, errmax);
+    let nt = solver.nt;
+    let ntau = solver.ntau;
+    let contour = Contour::new(
+        nt as i64,
+        ntau as i64,
+        1,
+        1,
+        nt as f64 * solver.h,
+        solver.beta,
+    );
+    let mk = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let nchan = solver.hs.nflavor();
+    let mut gloc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta_cc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut gtmps: Vec<ContourGreen> = (0..nchan).map(|_| mk()).collect();
+
+    let mut log = EquilibriumLog::default();
+    log.atomic_line = solver.solve_atomic();
+    let verts = get_gf_verts_multi(solver);
+    let prog = crate::progress::Progress::new("dmft eq", itermax);
+    let mut converged = false;
+    for iter in 1..=itermax {
+        let pp_ints = get_pp_ints_multi(&delta, &delta_cc, solver);
+        if let Some(line) = solver.pp_step(MATSUBARA, &pp_ints) {
+            log.dens_lines.push(line);
+        }
+        let g_new = solver.get_spgf_mat(&verts, &pp_ints);
+        for c in 0..nchan {
+            for m in 0..=ntau {
+                let old = gloc[c].mat.block(m)[0];
+                let mixed = Complex::new(linear_mixing, 0.0) * old
+                    + Complex::new(1.0 - linear_mixing, 0.0) * g_new[c][m];
+                gloc[c].mat.block_mut(m)[0] = mixed;
+            }
+        }
+        update_bath(solver, &gloc, &mut delta);
+        for c in 0..nchan {
+            set_bwd_from_fwd_mat(&mut delta_cc[c], &delta[c]);
+        }
+        let mut err = 0.0f64;
+        for c in 0..nchan {
+            err = err.max(gtmps[c].distance_at(&gloc[c], MATSUBARA));
+        }
+        prog.step(iter, &format!("err={err:.3e} nchan={nchan}"));
+        for c in 0..nchan {
+            for m in 0..=ntau {
+                let v = gloc[c].mat.block(m)[0];
+                gtmps[c].mat.block_mut(m)[0] = v;
+            }
+        }
+        log.iter_lines.push(iter_line(iter, err));
+        if err < errmax {
+            converged = true;
+            break;
+        }
+    }
+    solver.update_density_matrix(MATSUBARA);
+    log.converged = converged;
+    (log, gloc, delta, delta_cc)
+}
+
+/// General equilibrium DMFT driver with a self-consistent bosonic
+/// (phonon) bath: the Bethe fermionic self-consistency follows
+/// `run_equilibrium_multi` (`tvec` and `bath_map`), while
+/// `update_boson(solver, gloc, bath)` produces the physical bosonic bath
+/// (its `d0`/`d0_cc` propagators and vertex `blocks`) on every DMFT
+/// iteration. The driver stores the returned bath through
+/// [`ImpuritySolver::set_boson_bath`] and includes its change in the
+/// convergence criterion together with the local Green's function, so
+/// a fixed bath reduces to `run_equilibrium_multi` with Holstein modes,
+/// and a bath update that depends on the local solution reaches a joint
+/// fermionic-bosonic fixed point.
+///
+/// # Errors
+///
+/// The error of `update_boson`, when it cannot build the bath.
+pub fn run_equilibrium_boson_general<F>(
+    solver: &mut ImpuritySolver,
+    tvec: &[f64],
+    bath_map: &[usize],
+    linear_mixing: f64,
+    errmax: f64,
+    itermax: usize,
+    mut update_boson: F,
+) -> Result<
+    (
+        EquilibriumLog,
+        Vec<ContourGreen>,
+        Vec<ContourGreen>,
+        Vec<ContourGreen>,
+        crate::ppsc::nca::BosonBath,
+    ),
+    String,
+>
+where
+    F: FnMut(
+        &mut ImpuritySolver,
+        &[ContourGreen],
+        &mut crate::ppsc::nca::BosonBath,
+    ) -> Result<(), String>,
+{
+    set_xca_hyb_tolerance(solver, errmax);
+    let nt = solver.nt;
+    let ntau = solver.ntau;
+    let contour = Contour::new(
+        nt as i64,
+        ntau as i64,
+        1,
+        1,
+        nt as f64 * solver.h,
+        solver.beta,
+    );
+    let mk = || ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    let nchan = solver.hs.nflavor();
+    check_bath_map(solver, bath_map, nchan);
+    let mut gloc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut delta_cc = (0..nchan).map(|_| mk()).collect::<Vec<_>>();
+    let mut gtmps: Vec<ContourGreen> = (0..nchan).map(|_| mk()).collect();
+
+    let mut bath = match solver.boson.clone() {
+        Some(mut current) => {
+            // undo the half-counting scaling of `set_boson_bath`: the
+            // closure receives the physical bath
+            crate::boson::scale_boson_propagator(&mut current.d0, 2.0);
+            crate::boson::scale_boson_propagator(&mut current.d0_cc, 2.0);
+            current
+        }
+        None => crate::ppsc::nca::BosonBath {
+            d0: ContourGreen::new(&contour, Sign::Bose, Complex::ZERO),
+            d0_cc: ContourGreen::new(&contour, Sign::Bose, Complex::ZERO),
+            blocks: crate::boson::docc_blocks(&solver.hs),
+        },
+    };
+    let boson_distance = |a: &crate::ppsc::nca::BosonBath,
+                          b: &crate::ppsc::nca::BosonBath| -> f64 {
+        let mut worst = 0.0f64;
+        for m in 0..=ntau {
+            worst = worst.max((a.d0.mat.block(m)[0] - b.d0.mat.block(m)[0]).abs());
+            worst = worst.max((a.d0_cc.mat.block(m)[0] - b.d0_cc.mat.block(m)[0]).abs());
+        }
+        worst
+    };
+
+    let mut log = EquilibriumLog::default();
+    log.atomic_line = solver.solve_atomic();
+    let verts = get_gf_verts_multi(solver);
+    let tsq = Complex::new(tvec[0] * tvec[0], 0.0);
+    let prog = crate::progress::Progress::new("dmft eq", itermax);
+    let mut converged = false;
+    for iter in 1..=itermax {
+        let pp_ints = get_pp_ints_multi(&delta, &delta_cc, solver);
+        if let Some(line) = solver.pp_step(MATSUBARA, &pp_ints) {
+            log.dens_lines.push(line);
+        }
+        let g_new = solver.get_spgf_mat(&verts, &pp_ints);
+        for c in 0..nchan {
+            for m in 0..=ntau {
+                let old = gloc[c].mat.block(m)[0];
+                let mixed = Complex::new(linear_mixing, 0.0) * old
+                    + Complex::new(1.0 - linear_mixing, 0.0) * g_new[c][m];
+                gloc[c].mat.block_mut(m)[0] = mixed;
+                delta[c].mat.block_mut(m)[0] = tsq * gloc[bath_map[c]].mat.block(m)[0];
+            }
+            set_bwd_from_fwd_mat(&mut delta_cc[c], &delta[c]);
+        }
+        let before = bath.clone();
+        update_boson(solver, &gloc, &mut bath)?;
+        solver.set_boson_bath(Some(bath.clone()));
+        let mut err = boson_distance(&before, &bath);
+        for c in 0..nchan {
+            err = err.max(gtmps[c].distance_at(&gloc[c], MATSUBARA));
+        }
+        prog.step(iter, &format!("err={err:.3e} nchan={nchan}"));
+        for c in 0..nchan {
+            for m in 0..=ntau {
+                let v = gloc[c].mat.block(m)[0];
+                gtmps[c].mat.block_mut(m)[0] = v;
+            }
+        }
+        log.iter_lines.push(iter_line(iter, err));
+        if err < errmax {
+            converged = true;
+            break;
+        }
+    }
+    solver.update_density_matrix(MATSUBARA);
+    log.converged = converged;
+    Ok((log, gloc, delta, delta_cc, bath))
+}
+
+/// General START-window driver: `set_t0` and the start-window iteration
+/// of the multi-band Bethe driver, with the Weiss-field update supplied
+/// by `update_bath(solver, gloc, delta, step)` for every step
+/// `0..=kt`. `delta_cc` is mirrored from `delta` at the updated row.
+pub fn run_start_window_general<F>(
+    solver: &mut ImpuritySolver,
+    gloc: &mut [ContourGreen],
+    delta: &mut [ContourGreen],
+    delta_cc: &mut [ContourGreen],
+    errmax: f64,
+    itermax: usize,
+    mut update_bath: F,
+) -> StartLog
+where
+    F: FnMut(&ImpuritySolver, &[ContourGreen], &mut [ContourGreen], i64),
+{
+    set_xca_hyb_tolerance(solver, errmax);
+    solver.set_t0();
+    let kt = solver.kt as i64;
+    let verts = get_gf_verts_multi(solver);
+    let contour = Contour::new(
+        solver.nt as i64,
+        solver.ntau as i64,
+        1,
+        1,
+        solver.nt as f64 * solver.h,
+        solver.beta,
+    );
+    let nchan = gloc.len();
+    assert_eq!(delta.len(), nchan, "start window: delta channel count");
+    assert_eq!(delta_cc.len(), nchan, "start window: delta_cc channel count");
+    let mut gtmps: Vec<ContourGreen> = (0..nchan)
+        .map(|_| ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO))
+        .collect();
+    let mut log = StartLog::default();
+    let prog = crate::progress::Progress::new("dmft start", itermax);
+    for iter in 1..=itermax {
+        let pp_ints = get_pp_ints_multi(delta, delta_cc, solver);
+        solver.pp_step(kt, &pp_ints);
+        for n in 0..=kt {
+            let pp_ints = get_pp_ints_multi(delta, delta_cc, solver);
+            let gfs = solver.get_spgf(&verts, n, &pp_ints);
+            for c in 0..nchan {
+                set_gloc_row(&mut gloc[c], &gfs[c]);
+            }
+            update_bath(solver, gloc, delta, n);
+            for c in 0..nchan {
+                set_bwd_from_fwd_tstp(n, &mut delta_cc[c], &delta[c]);
+            }
+        }
+        let mut err = 0.0f64;
+        for c in 0..nchan {
+            err = err.max(gtmps[c].distance_at(&gloc[c], kt));
+            let ts = timestep_at(&gloc[c], kt);
+            set_timestep_at(&mut gtmps[c], &ts);
+        }
+        prog.step(iter, &format!("err={err:.3e}"));
+        log.start_lines.push(start_iter_line(iter, err));
+        if err < errmax {
+            log.converged = true;
+            break;
+        }
+    }
+    log
+}
+
+/// General real-time DMFT sweep: per step `extrapolate_timestep`,
+/// `iter_rtime` iterations `{pp_step -> spgf -> update_bath(solver,
+/// gloc, delta, tstp) -> mirror delta_cc}`, then the local observables.
+/// The closure has the same contract as [`run_start_window_general`].
+pub fn run_realtime_general<F, P>(
+    solver: &mut ImpuritySolver,
+    gloc: &mut [ContourGreen],
+    delta: &mut [ContourGreen],
+    delta_cc: &mut [ContourGreen],
+    iter_rtime: usize,
+    from: i64,
+    to: i64,
+    mut update_bath: F,
+    mut probe: P,
+) -> (Vec<String>, Vec<String>)
+where
+    F: FnMut(&ImpuritySolver, &[ContourGreen], &mut [ContourGreen], i64),
+    P: FnMut(i64, &ImpuritySolver),
+{
+    let verts = get_gf_verts_multi(solver);
+    let nchan = gloc.len();
+    assert_eq!(delta.len(), nchan, "realtime: delta channel count");
+    assert_eq!(delta_cc.len(), nchan, "realtime: delta_cc channel count");
+    let mut tstp_lines = Vec::new();
+    let mut obs_lines = Vec::new();
+    let prog = crate::progress::Progress::new("dmft rt", (to - from + 1).max(0) as usize);
+    let mut previous = crate::progress::enabled().then(|| gloc.to_vec());
+    let mut err = 0.0f64;
+    for tstp in from..=to {
+        solver.extrapolate_timestep(tstp - 1);
+        for _ in 1..=iter_rtime {
+            let pp_ints = get_pp_ints_multi(delta, delta_cc, solver);
+            solver.pp_step(tstp, &pp_ints);
+            let gfs = solver.get_spgf(&verts, tstp, &pp_ints);
+            for c in 0..nchan {
+                set_gloc_row(&mut gloc[c], &gfs[c]);
+            }
+            if let Some(prev) = &mut previous {
+                err = 0.0;
+                for (p, g) in prev.iter_mut().zip(gloc.iter()) {
+                    err = err.max(p.distance_at(g, tstp));
+                    set_timestep_at(p, &timestep_at(g, tstp));
+                }
+            }
+            update_bath(solver, gloc, delta, tstp);
+            for c in 0..nchan {
+                set_bwd_from_fwd_tstp(tstp, &mut delta_cc[c], &delta[c]);
+            }
+        }
+        solver.update_density_matrix(tstp);
+        let line = observable_line(solver, tstp);
+        probe(tstp, solver);
+        tstp_lines.push(tstp_line(tstp as usize));
+        obs_lines.push(line);
+        let detail = if iter_rtime >= 2 {
+            format!("err={err:.3e}")
+        } else {
+            String::new()
+        };
+        prog.step((tstp - from + 1) as usize, &detail);
+    }
+    (tstp_lines, obs_lines)
 }
 
 /// Two-band START window: `set_t0`, then iterate {pp_step(kt) ->
@@ -789,6 +1164,77 @@ pub fn run_start_window_multi(
     log
 }
 
+/// The `obs:` line of one real-time step of the multi-band drivers.
+fn observable_line(solver: &ImpuritySolver, tstp: i64) -> String {
+    if solver.hs.norb == 1 {
+        // single-band AFM format (blueprint
+        // single_band_hubbard_afm_bethe.cpp); m is printed as
+        // (n_up - n_dn)/2
+        let o = crate::observable::update_exp_vals(solver, tstp);
+        format!(
+            "obs: {} {} {} {} {} {} {}",
+            tstp,
+            crate::io::fmt_g6(tstp as f64 * solver.h),
+            crate::io::fmt_g6(o.n_up),
+            crate::io::fmt_g6(o.n_dn),
+            crate::io::fmt_g6(o.docc),
+            crate::io::fmt_g6(0.5 * (o.n_up - o.n_dn)),
+            crate::io::fmt_g6(o.trace)
+        )
+    } else if solver.hs.norb == 3 {
+        // three-band format: the observable set of the C++
+        // update_exp_vals print (three_band_hubbard.hpp); `n` is
+        // the total density n1 + n2 + n3
+        let obs = crate::observable::update_exp_vals_three_band(solver, tstp);
+        format!(
+            "obs: {} {} {} {} {} {} {} {}",
+            tstp,
+            crate::io::fmt_g6(tstp as f64 * solver.h),
+            crate::io::fmt_g6(obs.n1 + obs.n2 + obs.n3),
+            crate::io::fmt_g6(obs.d1),
+            crate::io::fmt_g6(obs.d2),
+            crate::io::fmt_g6(obs.d3),
+            crate::io::fmt_g6(obs.m),
+            crate::io::fmt_g6(obs.q)
+        )
+    } else if solver.hs.norb == 2 {
+        let obs = crate::observable::update_exp_vals_two_band(solver, tstp);
+        format!(
+            "obs: {} {} {} {} {} {} {} {} {}",
+            tstp,
+            crate::io::fmt_g6(tstp as f64 * solver.h),
+            crate::io::fmt_g6(obs.p13),
+            crate::io::fmt_g6(obs.puu),
+            crate::io::fmt_g6(obs.pud),
+            crate::io::fmt_g6(obs.pdd),
+            crate::io::fmt_g6(obs.p04),
+            crate::io::fmt_g6(obs.n1 + obs.n2),
+            crate::io::fmt_g6(obs.q)
+        )
+    } else {
+        // generic orbital-resolved format: `obs: tstp t n m e_int q
+        // n_0 d_0 n_1 d_1 ...`
+        let obs = crate::observable::update_exp_vals_multiband(solver, tstp);
+        let mut line = format!(
+            "obs: {} {} {} {} {} {}",
+            tstp,
+            crate::io::fmt_g6(tstp as f64 * solver.h),
+            crate::io::fmt_g6(obs.n.iter().sum::<f64>()),
+            crate::io::fmt_g6(obs.m),
+            crate::io::fmt_g6(obs.e_int),
+            crate::io::fmt_g6(obs.q)
+        );
+        for orb in 0..solver.hs.norb {
+            line.push_str(&format!(
+                " {} {}",
+                crate::io::fmt_g6(obs.n[orb]),
+                crate::io::fmt_g6(obs.d[orb])
+            ));
+        }
+        line
+    }
+}
+
 /// Two-band real-time sweep with the multiplet-observable table
 /// (`obs: tstp t p13 puu pud pdd p04 n Q`, blueprint
 /// two_band_hubbard_bethe.cpp). With the progress lines on
@@ -846,73 +1292,7 @@ where
             }
         }
         solver.update_density_matrix(tstp);
-        let line = if solver.hs.norb == 1 {
-            // single-band AFM format (blueprint
-            // single_band_hubbard_afm_bethe.cpp); m is printed as
-            // (n_up - n_dn)/2
-            let o = crate::observable::update_exp_vals(solver, tstp);
-            format!(
-                "obs: {} {} {} {} {} {} {}",
-                tstp,
-                crate::io::fmt_g6(tstp as f64 * solver.h),
-                crate::io::fmt_g6(o.n_up),
-                crate::io::fmt_g6(o.n_dn),
-                crate::io::fmt_g6(o.docc),
-                crate::io::fmt_g6(0.5 * (o.n_up - o.n_dn)),
-                crate::io::fmt_g6(o.trace)
-            )
-        } else if solver.hs.norb == 3 {
-            // three-band format: the observable set of the C++
-            // update_exp_vals print (three_band_hubbard.hpp); `n` is
-            // the total density n1 + n2 + n3
-            let obs = crate::observable::update_exp_vals_three_band(solver, tstp);
-            format!(
-                "obs: {} {} {} {} {} {} {} {}",
-                tstp,
-                crate::io::fmt_g6(tstp as f64 * solver.h),
-                crate::io::fmt_g6(obs.n1 + obs.n2 + obs.n3),
-                crate::io::fmt_g6(obs.d1),
-                crate::io::fmt_g6(obs.d2),
-                crate::io::fmt_g6(obs.d3),
-                crate::io::fmt_g6(obs.m),
-                crate::io::fmt_g6(obs.q)
-            )
-        } else if solver.hs.norb == 2 {
-            let obs = crate::observable::update_exp_vals_two_band(solver, tstp);
-            format!(
-                "obs: {} {} {} {} {} {} {} {} {}",
-                tstp,
-                crate::io::fmt_g6(tstp as f64 * solver.h),
-                crate::io::fmt_g6(obs.p13),
-                crate::io::fmt_g6(obs.puu),
-                crate::io::fmt_g6(obs.pud),
-                crate::io::fmt_g6(obs.pdd),
-                crate::io::fmt_g6(obs.p04),
-                crate::io::fmt_g6(obs.n1 + obs.n2),
-                crate::io::fmt_g6(obs.q)
-            )
-        } else {
-            // generic orbital-resolved format: `obs: tstp t n m e_int q
-            // n_0 d_0 n_1 d_1 ...`
-            let obs = crate::observable::update_exp_vals_multiband(solver, tstp);
-            let mut line = format!(
-                "obs: {} {} {} {} {} {}",
-                tstp,
-                crate::io::fmt_g6(tstp as f64 * solver.h),
-                crate::io::fmt_g6(obs.n.iter().sum::<f64>()),
-                crate::io::fmt_g6(obs.m),
-                crate::io::fmt_g6(obs.e_int),
-                crate::io::fmt_g6(obs.q)
-            );
-            for orb in 0..solver.hs.norb {
-                line.push_str(&format!(
-                    " {} {}",
-                    crate::io::fmt_g6(obs.n[orb]),
-                    crate::io::fmt_g6(obs.d[orb])
-                ));
-            }
-            line
-        };
+        let line = observable_line(solver, tstp);
         probe(tstp, solver);
         tstp_lines.push(tstp_line(tstp as usize));
         obs_lines.push(line);

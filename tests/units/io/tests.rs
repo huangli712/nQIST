@@ -270,6 +270,73 @@ fn case_config_solver_and_xca_settings() {
 }
 
 #[test]
+fn case_config_tci_settings() {
+    let base = BENCH_CASE.replace("order = 1", "order = 3");
+    let cfg = CaseConfig::from_str(&format!(
+        "{base}solver = \"tci\"\n\
+         tci_sites = 16\ntci_checks = 50\ntci_tolerance = 1e-5\n\
+         tci_max_rank = 64\ntci_max_sweeps = 7\ntci_search = \"full\"\n\
+         tci_rook_sweeps = 5\ntci_seed = 123\ntci_window = 2\ntci_degree = 4\n\
+         rt_twotime_tol = 1e-7\nrt_twotime_max_rank = 99\n"
+    ))
+    .expect("config");
+    assert_eq!(cfg.solver, Solver::Tci);
+    assert_eq!(cfg.order, 3);
+    assert_eq!(
+        cfg.tci_options,
+        FormOptions {
+            sites: 16,
+            checks: 50,
+        }
+    );
+    assert_eq!(
+        cfg.tci_fit,
+        TciOptions {
+            tolerance: 1e-5,
+            max_rank: 64,
+            max_sweeps: 7,
+            search: PivotSearch::Full,
+            rook_sweeps: 5,
+            seed: 123,
+        }
+    );
+    assert_eq!(
+        cfg.tci_realtime,
+        TciRealtimeOptions {
+            window: Some(2),
+            degree: Some(4),
+        }
+    );
+    assert_eq!(cfg.rt_twotime_tol, 1e-7);
+    assert_eq!(cfg.rt_twotime_max_rank, 99);
+    // absent keys keep the solver defaults
+    let defaults = CaseConfig::from_str(&format!("{BENCH_CASE}solver = \"tci\"\n")).expect("config");
+    assert_eq!(defaults.tci_options, FormOptions::DEFAULT);
+    assert_eq!(defaults.tci_fit, TciOptions::SOLVER_DEFAULT);
+    assert_eq!(defaults.tci_realtime, TciRealtimeOptions::default());
+    assert_eq!(defaults.rt_twotime_tol, 1e-9);
+    assert_eq!(defaults.rt_twotime_max_rank, usize::MAX);
+    // named search, strict otherwise
+    let e = CaseConfig::from_str(&format!(
+        "{BENCH_CASE}solver = \"tci\"\ntci_search = \"rook\"\n"
+    ))
+    .unwrap_err();
+    assert!(e.contains("tci_search") && e.contains("block_rook"), "{e}");
+    // the fit validation reaches the parser
+    let e = CaseConfig::from_str(&format!(
+        "{BENCH_CASE}solver = \"tci\"\ntci_max_rank = 0\n"
+    ))
+    .unwrap_err();
+    assert!(e.contains("the tci_* keys") && e.contains("rank"), "{e}");
+    // the general normalization key reaches the solver settings
+    let cfg = CaseConfig::from_str(&format!(
+        "{BENCH_CASE}solver = \"tci\"\nnormalization = \"odeG+classic\"\n"
+    ))
+    .expect("config");
+    assert_eq!(cfg.normalization, Normalization::OdeGClassic);
+}
+
+#[test]
 fn case_config_missing_field() {
     let e = CaseConfig::from_str("nt = 300\n").unwrap_err();
     assert!(e.contains("ntau"), "unexpected error: {e}");
@@ -330,4 +397,46 @@ fn log_lines_match_cpp_source() {
         obs_line(6, 0.12, 0.499999, 0.499999, 0.1),
         "obs: 6 0.12 0.499999 0.499999 0.1"
     );
+}
+
+#[test]
+fn case_config_boson_modes_reach_the_solver() {
+    let cfg = CaseConfig::from_str(&format!(
+        "{BENCH_CASE}solver = \"ppsc\"\nboson_omega = [0.7, 1.2]\n\
+         boson_lambda_sq = [0.09, 0.04]\n"
+    ))
+    .expect("config");
+    assert_eq!(cfg.boson_omega, vec![0.7, 1.2]);
+    assert_eq!(cfg.boson_lambda_sq, vec![0.09, 0.04]);
+    let hs = crate::hilbert::build(1, crate::hilbert::SectorClass::SpinResolved);
+    let ham = crate::hamilton::LocalHamiltonian::SingleBand {
+        mu: 0.0,
+        u: vec![2.0; 6],
+        eps_up: vec![0.0; 6],
+        eps_do: vec![0.0; 6],
+    };
+    let mut solver = crate::solver::ImpuritySolver::with_solver(
+        4,
+        16,
+        5.0,
+        0.02,
+        3,
+        crate::solver::Solver::Ppsc,
+        1,
+        hs,
+        ham,
+    );
+    cfg.try_apply_to(&mut solver).expect("boson modes apply");
+    assert!(solver.boson.is_some());
+    let lines = solver.xca_boson_lines.as_ref().expect("explicit XCA lines");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].poles.len(), 4);
+
+    let bad = CaseConfig::from_str(&format!(
+        "{BENCH_CASE}solver = \"ppsc\"\nboson_omega = [0.7, 1.2]\n\
+         boson_lambda_sq = [0.09]\n"
+    ))
+    .expect("the lengths are checked when applying");
+    let err = bad.try_apply_to(&mut solver).unwrap_err();
+    assert!(err.contains("boson_omega") && err.contains("boson_lambda_sq"), "{err}");
 }

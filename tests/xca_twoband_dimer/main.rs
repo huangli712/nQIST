@@ -419,6 +419,20 @@ fn kanamori_dimer_realtime_xca3_vs_ed() {
     check_kanamori_dimer_realtime(3, 6, NTAU, RealtimeChecks::StationarityAndQuench);
 }
 
+/// Two-band real-time XCA(4) validation: the Kanamori stationarity and
+/// J-quench legs of the order-3 gate, on `ntau = 64` (the smallest grid
+/// above the `beta * w_max = 50` of the equilibrium engine). The
+/// fourth-order chain evaluator is substantially heavier, so the atomic
+/// and density legs of the lower orders are not repeated; the gate is
+/// kept ignored and registered in `scripts/heavy_gates.list`.
+/// Measured 2026-12-20 (release): TTI drift 8.964e-8, the Kanamori
+/// J-quench error 2.706e-6, in 3 h 43 min.
+#[test]
+#[ignore = "heavy: about 3 h 45 min in release; registered in scripts/heavy_gates.list"]
+fn kanamori_dimer_realtime_xca4_vs_ed() {
+    check_kanamori_dimer_realtime(4, 6, 64, RealtimeChecks::KanamoriStationarityAndQuench);
+}
+
 /// The Kanamori stationarity leg of [`kanamori_dimer_realtime_xca3_vs_ed`]
 /// alone, for quick iterations on it; the full gate is the tier 2 one.
 /// Measured 2026-12-10 (release): TTI drift 6.690e-8, the value of the
@@ -481,6 +495,8 @@ enum RealtimeChecks {
     StationarityQuenchScaling,
     Stationarity,
     KanamoriStationarity,
+    /// the Kanamori stationarity leg and the Kanamori quench leg alone
+    KanamoriStationarityAndQuench,
 }
 
 /// Which parameter is quenched after the START window of the real-time
@@ -828,7 +844,10 @@ fn check_kanamori_dimer_realtime_quench(
     // -- leg 1: no-quench stationarity (TTI) pre-gate, both variants
     if !matches!(checks, RealtimeChecks::Quench) {
         // v = 0 bisect: the atomic leg must be exactly stationary
-        if !matches!(checks, RealtimeChecks::KanamoriStationarity) {
+        if !matches!(
+            checks,
+            RealtimeChecks::KanamoriStationarity | RealtimeChecks::KanamoriStationarityAndQuench
+        ) {
             let solver = run("density atomic", &density, 0.0);
             let obs0 = nqist::observable::update_exp_vals_two_band(&solver, 0);
             let mut drift = 0.0f64;
@@ -843,7 +862,11 @@ fn check_kanamori_dimer_realtime_quench(
             assert!(drift < 1e-8, "atomic leg must be stationary: {drift:.3e}");
         }
         for (tag, h) in [("density", &density), ("kanamori", &ham_eq)] {
-            if matches!(checks, RealtimeChecks::KanamoriStationarity) && tag == "density" {
+            if matches!(
+                checks,
+                RealtimeChecks::KanamoriStationarity | RealtimeChecks::KanamoriStationarityAndQuench
+            ) && tag == "density"
+            {
                 continue;
             }
             let solver = run(tag, h, 1.0);
@@ -877,7 +900,9 @@ fn check_kanamori_dimer_realtime_quench(
         }
         if !matches!(
             checks,
-            RealtimeChecks::StationarityAndQuench | RealtimeChecks::StationarityQuenchScaling
+            RealtimeChecks::StationarityAndQuench
+                | RealtimeChecks::StationarityQuenchScaling
+                | RealtimeChecks::KanamoriStationarityAndQuench
         ) {
             return tti;
         }
@@ -964,6 +989,9 @@ fn check_kanamori_dimer_realtime_quench(
     let variants = [("density quench", &density_q), ("kanamori quench", &ham_q)];
     let mut worst = [0.0f64; 2];
     for (vi, (case, h)) in variants.iter().enumerate() {
+        if matches!(checks, RealtimeChecks::KanamoriStationarityAndQuench) && vi == 0 {
+            continue;
+        }
         let ev = ed_reference(h, 1.0);
         worst[vi] = quench_error(vi, case, h, &ev, 1.0);
     }
@@ -977,13 +1005,16 @@ fn check_kanamori_dimer_realtime_quench(
     // while the gates passed an empty hybridization list), order 3 on
     // the chain evaluator 1.719e-5 / 1.681e-5 (nt = 6, ntau = 96,
     // 2026-12-09). `Solver::Tci` at the order 2 on the short grid
-    // (nt = 6, ntau = 24, the J quench) measures 2.482e-4 / 3.083e-4.
-    // Orders >= 4 keep the pre-fix budget until measured.
+    // (nt = 6, ntau = 24, the J quench) measures 2.482e-4 / 3.083e-4,
+    // order 4 on the chain evaluator 2.706e-6 (the Kanamori J quench
+    // alone, nt = 6, ntau = 64, 2026-12-20). Orders >= 5 keep the
+    // pre-fix budget until measured.
     let budget = match (sel, order) {
         (Solver::Tci, 2) => 1.0e-3,
         (_, 1) => 7.0e-2,
         (_, 2) => 1.0e-2,
         (_, 3) => 1.0e-4,
+        (_, 4) => 1.0e-5,
         _ => 7.0e-2,
     };
     assert!(
@@ -999,10 +1030,12 @@ fn check_kanamori_dimer_realtime_quench(
     // a factor below 2 (measured 1.44) where the NCA errors agree
     // to 2 percent.
     let track = if order == 2 { 2.0 } else { 1.1 };
-    assert!(
-        worst[1] < track * worst[0],
-        "kanamori quench error must track density: {worst:?}"
-    );
+    if !matches!(checks, RealtimeChecks::KanamoriStationarityAndQuench) {
+        assert!(
+            worst[1] < track * worst[0],
+            "kanamori quench error must track density: {worst:?}"
+        );
+    }
 
     // -- leg 3: hybridization scaling of the OCA quench error. OCA is
     // fourth order in the hybridization, so halving the couplings must

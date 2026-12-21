@@ -73,6 +73,58 @@ pub fn green_from_eps_phonon(
     g
 }
 
+/// Add every stored component of `src` into `dst` (both on the same
+/// contour).
+pub fn add_boson_propagator(dst: &mut ContourGreen, src: &ContourGreen) {
+    assert_eq!(dst.nt, src.nt, "add_boson_propagator: nt mismatch");
+    assert_eq!(dst.ntau, src.ntau, "add_boson_propagator: ntau mismatch");
+    for m in 0..=src.ntau {
+        dst.mat.block_mut(m)[0] += src.mat.block(m)[0];
+    }
+    for n in 0..=(src.nt as i64) {
+        for j in 0..=n {
+            dst.ret.raw_block_at_mut(n, j)[0] += src.ret.raw_block_at(n, j)[0];
+            dst.less.raw_block_at_mut(j, n)[0] += src.less.raw_block_at(j, n)[0];
+        }
+        for m in 0..=(src.ntau as i64) {
+            dst.lmix.raw_block_at_mut(n, m)[0] += src.lmix.raw_block_at(n, m)[0];
+        }
+    }
+}
+
+/// Sum of free phonon propagators of the modes `(omega, lambda^2)`:
+/// `D0 = sum_k lambda_k^2 D0_free(omega_k)`, with the coupling counted
+/// once (`lambda_k = g_k` of the Holstein Hamiltonian).
+pub fn multi_mode_phonon(
+    nt: usize,
+    ntau: usize,
+    beta: f64,
+    h: f64,
+    modes: &[(f64, f64)],
+) -> Result<ContourGreen, String> {
+    if modes.is_empty() {
+        return Err("a bosonic bath needs at least one mode".to_string());
+    }
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut d0 = ContourGreen::new(&contour, Sign::Bose, Complex::ZERO);
+    for (k, &(omega, coupling_sq)) in modes.iter().enumerate() {
+        if !omega.is_finite() || omega <= 0.0 {
+            return Err(format!(
+                "bosonic mode {k}: the frequency {omega} is not a finite positive number"
+            ));
+        }
+        if !coupling_sq.is_finite() || coupling_sq < 0.0 {
+            return Err(format!(
+                "bosonic mode {k}: the coupling squared {coupling_sq} is not a finite non-negative number"
+            ));
+        }
+        let mut one = green_from_eps_phonon(nt, ntau, beta, h, omega);
+        scale_boson_propagator(&mut one, coupling_sq);
+        add_boson_propagator(&mut d0, &one);
+    }
+    Ok(d0)
+}
+
 /// Bosonic backward Matsubara component: `bwd(m) = +fwd(N - m)`
 /// (periodic continuation; no fermionic minus).
 pub fn set_bwd_from_fwd_boson_mat(bwd: &mut ContourGreen, fwd: &ContourGreen) {
@@ -199,6 +251,9 @@ fn number_blocks(hs: &HilbertSpace, spin: usize) -> Vec<(usize, kadanoffbaym::li
 /// for the single-band Hilbert space (the Holstein driver's boson
 /// `pp_int` operator).
 pub fn docc_blocks(hs: &HilbertSpace) -> Vec<(usize, kadanoffbaym::linalg::DenseMat)> {
+    if hs.spin_deg < 2 {
+        return Vec::new();
+    }
     let nu = number_blocks(hs, 0);
     let nd = number_blocks(hs, 1);
     let mut out = Vec::new();

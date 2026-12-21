@@ -3753,3 +3753,486 @@ Library, by module: `xca::evaluator::tests`:
 - Non-diagonal hybridization, four or more bands and the self-consistent
   real-time DMFT above the order 2: not touched by this work, as in the
   audit of the same day.
+
+## Session 2026-12-19: capability matrix updates (NCA/OCA, XCA, TCI)
+
+### Delivered in this pass
+
+- **TCI error/API surface.** `ImpuritySolver::try_update_sigma` and
+  `try_get_spgf` now return TCI failures as `Err` instead of panicking;
+  the typed entries `try_update_sigma_tci`, `try_get_spgf_mat_tci` and
+  `try_get_spgf_tci` expose `crate::tci::TciError` directly (including
+  `TciError::BadInput`). TCI options are public fields of
+  `ImpuritySolver` and reachable from TOML through the `tci_*` keys.
+- **TCI interpolation report.** Form S integrals record their
+  `Termination`, bond ranks, core error and pointwise check in
+  `TciReport`; `ImpuritySolver::tci_report()` returns the cumulative
+  report and `reset_tci_report()` clears it. The third-order Matsubara
+  self-energy now goes through Form S as well (the grid-rule third
+  order stays available for the real-time rows and the rings).
+- **Shared post-processing.** The Matsubara self-energy and Green's
+  function of `Solver::Ppsc` and `Solver::Tci` share the public
+  frequency-axis code in `src/common.rs` instead of repeating the XCA
+  DLR fitting path.
+- **Native frequency axis of Ppsc and TCI.** `get_gf_iw` and
+  `get_sigma_iw` for `Solver::Ppsc` and `Solver::Tci` no longer fit the
+  DLR basis: `get_gf_iw` is the direct Matsubara Fourier transform of
+  the native grid Green's function by high-order Filon quadrature on
+  the imaginary axis; `get_sigma_iw` is the Matsubara Dyson equation
+  with the directly transformed hybridization. The DLR pole form
+  remains available through `get_gf_poles`; `Solver::Xca` keeps its
+  native DLR pole route.
+- **Normalization schemes.** `ImpuritySolver::normalization` (TOML key
+  `normalization`) selects `Classic`, `Root`, `OdeRoot`, `OdeClassic`,
+  `OdeGRoot` or `OdeGClassic` for the Matsubara step of `Ppsc` and
+  `Tci`. The grid implementation is in `src/normalization.rs`: it solves
+  the Matsubara Dyson equation on the solver's own grid, with Newton
+  (the derivative `Tr[(G*G)(beta)]`) and a bisection fallback; the ODE
+  entries follow the root along `alpha Sigma` from the atomic
+  propagator. `Solver::Xca` keeps its DLR six-scheme implementation in
+  `src/xca/solver.rs`; the two families are independent.
+- **Equilibrium spectral function.** `src/spectral.rs` provides Padé
+  analytic continuation by the Vidberg-Serene continued fraction
+  (`pade_coefficients`, `pade_evaluate`, `pade_spectral_from_matsubara`,
+  `omega_grid`, `auto_eta`) and the solver entry
+  `get_spectral_function_pade`. Real-time spectra use the unified
+  `spectral_from_gf_component` entry, and
+  `wigner_spectral_from_gf_component` on the full two-time Green's
+  function, which select the retarded, lesser or greater
+  `SpectralComponent` of the existing Fourier/Wigner back ends.
+- **TCI gates (status measured in release on 2026-12-19).** Six
+  ignored integration gates were added and registered in
+  `scripts/heavy_gates.list`; two of them pass, the others have not
+  run to completion:
+  - `threeband_dimer_realtime_tci_nca_vs_ed` (three-band TCI(1), the
+    J quench in real time): passes in 12.87 s, worst
+    `|G - G_ed|` 6.552e-2.
+  - `holstein_dimer_tci_xca3_vs_ed` (TCI(3) with the phonon, eight
+    pseudo-particle iterations): passes in 5029 s, worst
+    `|G - G_ed|` 3.828e-4 (up and dn alike); it had been stopped at
+    40 min before it could finish.
+  - `threeband_dimer_tci_oca_vs_ed` (three-band TCI(2), density):
+    unfinished after 75 min; the first pseudo-particle iteration
+    alone took 33 min (48.7 min in a second run next to another
+    gate), so the gate needs hours as written.
+  - `kanamori_dimer_realtime_xca4_vs_ed` (two-band XCA(4) in real
+    time): unfinished after 40 min.
+  - `threeband_kanamori_bz_tci_oca_vs_ed` and
+    `threeband_dimer_realtime_tci_oca_vs_ed`: never run to
+    completion.
+  The lib unit gate
+  `tci_order3_frequency_axis_and_correlators_match_xca` (the TCI(3)
+  frequency axis and correlators against the XCA engine; the gate
+  scripts take integration targets only, so it is run by
+  `cargo test --release --lib <name> -- --ignored`) passes in
+  2312 s. The large-grid Form S benchmark of
+  `tests/units/tci/forms_tests.rs` (64 nodes per coordinate, four
+  vertices; 0.4 s in debug) now checks its integral against the
+  closed form of the ordered chain, to `1.5e-7`.
+
+### Still open from the audit
+
+- Form S/TCI tensor compression now has explicit ring paths:
+  `Green::matsubara_forms`, `Green::greater_forms`, `Green::lesser_forms`
+  and `Green::left_forms` integrate the third-order Matsubara,
+  greater/lesser and mixed rings on the continuous ordered simplexes
+  (the first two orders stay on the grid-rule kernels). The solver path
+  of `Solver::Tci` at the third order uses them; the direct tight ring
+  gates (about `1e-10` against the XCA engine) keep the grid-rule
+  methods. The Form S paths agree with the grid rule to `7.1e-10` on
+  the Matsubara second-order test and `5.5e-7` on the third-order
+  real-time/mixed test at sites 12, tolerance `1e-3`.
+- Multi-pole bosonic baths are still propagated as one stored
+  `BosonBath` (`d0`/`d0_cc`); `ImpuritySolver::set_boson_modes` builds
+  the summed multi-mode propagator and the explicit multi-pole XCA
+  equilibrium lines together, so the native NCA/OCA, TCI and XCA paths
+  share one summed bath with one vertex. The local Einstein Holstein
+  driver `dmft::run_equilibrium_holstein` attaches the fixed phonon
+  bath to the single-band Bethe self-consistency loop and is gated by
+  `holstein_bethe_dmft_converges_and_agrees_across_families` (Ppsc,
+  TCI and XCA order-1 parity); the dedicated even-operator boson sign
+  gate is
+  `skeleton::tests::even_pair_with_bosonic_lines_keeps_the_fermionic_sign_rule`,
+  verifying that bosonic lines carry no backward minus and do not
+  toggle the fermionic crossing parity.
+- General spin-1/2 bath DMFT is available through
+  `dmft::run_equilibrium_general`, whose user-supplied Weiss-field
+  update acts on all `2 * norb` channels and works with
+  `LocalHamiltonian::Terms`; it reduces exactly to the Bethe multi
+  driver for the identity update and is gated with a non-diagonal
+  channel-mixing bath. The start-window and real-time drivers of a
+  general lattice (`dmft::run_start_window_general`,
+  `dmft::run_realtime_general`) and the spinless/SU(N) Hilbert
+  spaces (`hilbert::build_spin`, `build_spinless`, `build_sun`) were
+  added later in this session (the ordered roadmap, #3 and #4
+  below). Local Hilbert spaces beyond the Fock flavour classes (spin-1
+  atoms, bosonic local levels) remain open.
+- Transport observables now include the generic operator-string
+  expectation `observable::expectation_value` / `expectation_terms`
+  and the Bethe-lattice Matsubara kinetic energy
+  `observable::bethe_kinetic_energy` (with the analytic pole sum
+  `green_square_matsubara_from_poles`); the tests cover density
+  operator strings and the finite-temperature non-interacting Bethe
+  semicircle. Full two-particle vertices remain open (the Matsubara
+  susceptibilities came with #5 below; the dedicated current
+  observables landed on 2026-12-20, see the next session).
+- XCA high-order work: the two-band real-time order-4 gate
+  `kanamori_dimer_realtime_xca4_vs_ed` is registered in
+  `scripts/heavy_gates.list` (it has not run to completion, see the
+  verification at the end of this session), and the chain evaluator
+  hot integral now
+  reuses its fine-grid and origin-subtraction scratch buffers instead
+  of allocating per vertex block (the chain reference gates stay
+  green). An alternating six-round release A/B benchmark of the chain
+  evaluator (40 repetitions of order 3 on 32 skeletons, 20 repetitions
+  of order 4 on 27 skeletons) found old/new median times of
+  `0.037108/0.036941 s` (order 3) and `0.087051/0.086406 s`
+  (order 4), i.e. differences within run-to-run noise; the single-run
+  12-16% differences seen earlier were not reproducible. The scratch
+  reuse is therefore recorded as allocation cleanup without a claimed
+  speedup, and deeper algorithmic optimization for production-scale
+  multi-band order 4 remains open.
+
+## Session 2026-12-19: implementation of the ordered gap-closure roadmap
+
+- **#1 unified error surface.** `src/solver.rs` now defines
+  `SolverError` (`Ppsc`, `Xca`, `Tci(TciError)`, `Unsupported`) with
+  `Display`/`Error` and `From<TciError>`. `try_pp_step`,
+  `try_get_spgf_mat` and `try_get_spgf_full` return `Result`; the
+  legacy `pp_step`, `get_spgf_mat` and `get_spgf_full` are panic
+  wrappers. `pp_step` on `Solver::Tci` and `Solver::Xca` now uses the
+  fallible update paths, and the Matsubara channel capture remains on
+  the `Ppsc`/`Tci` path. `correlator_backend` and `pole_form_backend`
+  name the shared-XCA post-processing boundary of `Ppsc`/`Tci`.
+- **#2 TCI report and Form S coverage.** `TciReport` records
+  `grid_calls`, `grid_max_order` and `last_rule` alongside the Form S
+  `Termination`/rank/error statistics, and `Green` carries the rings
+  of the third order by Form S (`matsubara_forms` from the second
+  order) next to the rule of the grid. The fourth order stays refused
+  (`Solver::Tci` takes 1, 2 and 3): it was measured against the XCA
+  engine on 2026-12-19 and fell short, see "The fourth order of the
+  TCI" under the verification below. Remaining: `Sigma::lesser` and
+  short real-time stretches still use the rule of the grid.
+- **#3 general DMFT drivers and bosonic baths.**
+  `dmft::run_start_window_general` and `dmft::run_realtime_general`
+  take user-supplied Weiss-field updates on every channel and step;
+  `dmft::run_equilibrium_boson_general` takes a bosonic-bath update
+  closure and checks both `Gloc` and the bosonic propagator change.
+  Unit tests cover identity/mixed updates and fixed/alternate Holstein
+  baths. Remaining: no built-in general lattice dispersion/DOS builder
+  and no concrete RPA/phonon self-energy closure beyond the supplied
+  closure.
+- **#4 flavor generality.** `hilbert::build_spin`, `build_spinless` and
+  `build_sun` support `spin_deg = 1, 2, ...`; `HilbertSpace::nflavor`,
+  sectors, XCA bridge classes, DMFT channel builders and the generic
+  observables use `nflavor`. Spinless and SU(3) models run through
+  the general DMFT drivers. Remaining: arbitrary non-Fock local
+  Hilbert spaces (for example spin-1 atoms or bosonic local levels)
+  still need a separate representation layer.
+- **#5 susceptibility and spectral backends.** `observable` adds
+  `operator_expectation`, `susceptibility_matsubara`,
+  `density_susceptibility`, `spin_susceptibility`,
+  `pairing_susceptibility_matsubara`, `heisenberg_derivative` and
+  `heisenberg_derivative_terms` (the Heisenberg derivative
+  `i <[H, O]>` of an operator string, a building block for current
+  operators; the dedicated current observables came on 2026-12-20,
+  see the next session). The
+  equilibrium spectral function has one analytic-continuation
+  backend, the Padé one; a maximum-entropy backend that had been
+  added without being asked for was removed again, and no neural
+  network backend is planned. Testing depth: the three
+  susceptibilities against the atomic-limit closed forms (worst
+  `3.2e-5` against `1e-4`), the Heisenberg derivative against the
+  analytic commutator of a diagonal Hamiltonian. Remaining: a full
+  four-point two-particle vertex (decided against for now) and
+  momentum-resolved/two-particle channels (the non-equilibrium
+  current and energy-current observables were delivered on
+  2026-12-20, see the next session).
+- **#6 XCA higher-order work.** Existing two-band XCA(3)/(4) and
+  three-band XCA(1..3) gates remain registered, and the large two-band
+  XCA(3) sigma/green chain-evaluator tests run as ignored lib tests
+  (`cargo test --release --lib <name> -- --ignored`; release: 14 s
+  and 10 s, both pass). A
+  loop interchange of the propagator-index contraction in
+  `src/xca/chain.rs::integrate` was measured against the original
+  code on the two-band order-3 self-energy evaluator (4224
+  skeletons, release, three alternating rounds): the means are
+  13.83 s on both sides, inside the run-to-run spread of 13.0-14.5 s,
+  so it was reverted. A `perf` profile of the same gate (later that
+  night) puts 75 percent of the samples in three functions: `Cut::step`
+  (37 percent, the contraction over the tuples of the ranks of the
+  open lines), the `up_to` closure of `integrate` (21 percent) and
+  `integrate` itself (15 percent); `malloc` and `free` take 3 percent
+  together and the kernel fitting is below 1 percent. Three loop
+  invariants were then hoisted out of these loops (the propagator
+  contraction `w` and the factors of the closing tuples in `Cut::step`,
+  the origin term in `integrate`): the output was bit for bit the same
+  (a fingerprint of every entry the chain evaluator produces on the
+  gate), and nine alternating old/new pairs gave +2.4 percent on the
+  mean with a spread of 3.0 percent (eight pairs faster, one slower),
+  inside the run-to-run noise, so they were reverted too. What the hot
+  loops do is the enumeration of the rank tuples itself; the lever
+  left is algorithmic (a contraction order that does not enumerate the
+  tuples of the open lines one by one), not local. No reproducible
+  algorithmic speedup of the multi-band order-3/4 evaluator exists; it
+  remains open.
+- **#7 configuration and docs.** `CaseConfig` reads `boson_omega` and
+  `boson_lambda_sq` and installs the summed modes through
+  `try_apply_to`/`set_boson_modes`; `examples/tci_atomic.rs` adds a
+  minimal TCI example. The TCI order documentation now says 1..4.
+
+### Verification of the implementation (2026-12-19, later the same day)
+
+A skeptical pass over the items above, from the working tree:
+
+- `cargo check --tests` had left the examples out: four of them
+  (`single_band_hubbard_afm_bethe`,
+  `single_band_hubbard_holstein_bethe`, `three_band_hubbard_bethe`,
+  `two_band_hubbard_bethe`) did not compile, because the
+  `solver.set_xca_settings(cfg.xca)` call on their specialized config
+  structs had been replaced by `cfg.apply_to(..)`, which exists on
+  `CaseConfig` only. The four calls carry their `HEAD` text again;
+  `cargo check --all-targets` is the gate from now on.
+- Three unit-level entries (`xca::tests`, `xca::impurity::tests`) in
+  `scripts/heavy_gates.list` aborted `scripts/heavy_gates.sh` (`error:
+  no test target named 'xca::tests'`, exit 101 under `set -e`): the
+  gate scripts take integration targets only. They are removed from
+  the list; the lib gates are run by hand (see "TCI gates").
+- The new integration gates had never run to completion; their
+  registry entries carry the measured status.
+- A loop interchange in `src/xca/chain.rs::integrate` was measured
+  (13.83 s on both sides) and reverted, and so were three loop-invariant
+  hoists in the same file (+2.4 percent on the mean of nine pairs,
+  inside the noise); see #6.
+- Not delivered by the roadmap, although its items had been marked
+  done at first: the NeCA continuation backend (a typo for nothing,
+  see above) and the full two-particle vertex (#5), and the dedicated
+  current and energy-current observables until 2026-12-20; a
+  reproducible algorithmic speedup of the multi-band order-3/4
+  evaluator (#6); the fourth order of the TCI (#2), refused again
+  after the measurement below; and the heavy gates listed under "TCI
+  gates" above that have not run to completion.
+- **The fourth order of the TCI: measured, and refused again.**
+  Letting `Stored::factor` in `src/tci/sigma.rs` run to the fourth
+  order broke the default-suite gate
+  `the_components_nqist_stores_are_built_where_their_factors_are_measured`
+  in `tests/tci_dimer`, which asks for `Err(TciError::BadOptions)`
+  there under the rule "beyond what is measured the answer is an
+  error, never a guess": with the fourth order accepted the four calls
+  of the gate compute instead of failing, and did not finish in
+  25 minutes. The fourth order was then measured against the XCA
+  engine on the frozen real-time state of the order 4 of the dimer
+  (the engine's term: its row at the order 4 minus its row at the
+  order 3; the chains by the rule of the grid), on the first sector:
+  - the greater component, `(16, 1)`: the chains
+    1.25121e-8 + 1.46443e-8 i, the engine 1.25027e-8 + 1.46360e-8 i
+    (0.07 percent); `(16, 10)`: 2.295e-11 + 7.872e-11 i against
+    2.235e-11 + 7.683e-11 i (2.7 percent); `(10, 5)`: 6.609e-9 +
+    2.734e-8 i against 6.272e-9 + 2.607e-8 i (5.4 percent).
+  - the left mixing next to the far end of the imaginary axis,
+    `(10, 60)`: -2.095e-9 - 2.677e-9 i against -2.135e-9 - 2.684e-9 i
+    (1.9 percent); on the smaller terms of `(5, 60)` and `(3, 62)`
+    the distance grows beyond that.
+  - the Matsubara component (Form S) did not finish one entry in
+    fifteen minutes at the settings of the dimer fixture.
+  The phase of the chains is the engine's throughout (within
+  0.06 degrees on the greater component), so the factor, a power of
+  `i` that is the same at every order from the second on, is the right
+  one; the distance is the one of the rule of the grid, which at the
+  fourth order is the plain nested sum over the tuples of the grid
+  without the subdivisions the third order has, and is accurate over
+  long stretches only. Two facts close the matter for the solver: the
+  lesser component always takes the rule of the grid and is a nested
+  sum over the whole contour at every vertex, `1e9` tuples an entry on
+  the smallest grid the XCA reference runs on (`ntau >= 50` for the
+  DLR basis of `Lambda = 50`); and the gate above would have to wait
+  for the fourth order on the unit cube. The refusal is restored in
+  `Stored::factor`, at the four Form S entry points of `Green` and in
+  the order check of `Solver::Tci`; the unit gate
+  `the_fourth_order_of_the_tci_is_refused` holds it. To let the fourth
+  order in, the rule of the grid needs its program along the chain at
+  the fourth order too, then the measurement above on every component
+  and gates like the ones of the third order.
+- The susceptibilities have a value-level gate now,
+  `the_susceptibilities_of_the_atom_are_the_closed_forms`: in the atom
+  the density, spin and pairing susceptibilities stand from the closed
+  forms of the four states by 1.4e-5, 1.4e-6 and 3.2e-5 at most (the
+  correlator is fitted to the DLR basis twice on its way). The first
+  closed form written for the pairing susceptibility was wrong (the
+  symmetric two-term form of an operator with itself): the Lehmann sum
+  of `T Δ(τ) Δ†(0)` has the empty site alone, and the solver had been
+  right.
+
+## Session 2026-12-20: the currents, the weights of the TCI reader, and the heavy gates
+
+### The currents (the last open observable of #5)
+
+`observable` adds the particle and energy currents of an impurity in
+real time, built in one pass by `currents(solver, verts, pp_ints,
+bath_energy)` into `Currents { particle, per_vertex, energy }`
+(`particle_current` and `energy_current` are its one-pass wrappers),
+on the low-level `flux_from_greens`: `2 Re [g * f * delta]^<(t, t)`,
+the lesser component at equal times of the contour convolution, its
+Matsubara part carrying the correlations of the initial state. The
+particle current is `d<N_imp>/dt` over the forward hybridization
+channel of every vertex, the current through each channel (spin
+resolved when the vertices are) its terms before the sum. The energy
+current is the contact current `-d<H_bath>/dt`, the hybridization of a
+vertex weighted by the energy of its single bath level: the impurity
+energy (`impurity_energy`, `<H_loc>` of the density matrix) changes by
+this current minus the change of the bond energy `<H_T>`, so it is not
+the rate of the impurity energy. `ed` adds `EdEvolution::expectation`
+(the equal-time expectation of a tracked operator) and
+`impurity_hamiltonian_terms`.
+
+Two errors of the first version were caught by the tests, not by
+reading: the sign (the integrated current was the exact negative of the
+density change) and the target of the energy check (the bath-energy
+current was compared with the impurity energy change). The exact
+noninteracting check `the_fluxes_of_a_noninteracting_level_are_the_rates_of_its_observables`
+(one level and one bath level by the Dyson equation of KB, a level
+quench at `t = 0`) now stands at 5.9e-12 (the integrated particle
+current against the density change), 2.7e-12 (the integrated energy
+current against the energy the bath loses) and 2.1e-10 (the flux
+without a quench). The ED gate is the crate `tests/current_dimer` (the
+spectral-quench dimer, `nt = 200`, `ntau = 96`, `U` quenched `2.0 ->
+2.4`), integrated up to four times against the exact density, the
+exact particle numbers of the two bath sites and the exact bath
+energy; measured:
+
+| solver | particle vs ED | particle vs own density | a channel vs its bath site | energy vs the energy the bath loses | solver, currents |
+| --- | --- | --- | --- | --- | --- |
+| NCA | 5.11e-4 | 4.88e-9 | 5.55e-3 | 4.40e-3 | 0.65 s, 0.02 s |
+| XCA(1) | 5.11e-4 | 4.88e-9 | 5.55e-3 | 4.40e-3 | 1.0 s, 0.45 s |
+| OCA | 8.53e-5 | 5.87e-9 | 1.56e-4 | 1.00e-4 | 94 s, 62 s |
+| XCA(2) | 8.53e-5 | 5.87e-9 | 1.56e-4 | 1.00e-4 | 86 s, 53 s |
+
+(in release, 2026-12-20). The identity against the solver's own
+density holds to `5.9e-9` (the budget is `1e-7`); the ED budgets are
+`2e-3`, `2e-2` and `2e-2`, about four times the worst of the series.
+The first order errs on the current through each channel by a
+spurious circulating current between the two baths (5.5e-3, opposite
+signs on the two channels): it cancels in the total particle current
+and does not cancel in the bath-energy-weighted energy current. XCA(1)
+stands within a relative `3e-7` of NCA and XCA(2) within `2e-6` of OCA
+(their real-time kernels are different implementations of the same
+diagrams). The two order-2 tests (2.6 and 2.3 minutes) are ignored and
+registered; the cost of the currents is one evaluation of all the
+Green's function rows (`try_get_spgf` at every step: the solver stores
+the pseudo-particle propagators and not `G`), which is why the three
+fluxes are built in one pass.
+
+### The weights of the TCI reader
+
+A 25 s `perf` sample of the three-band TCI(2) equilibrium gate
+(`threeband_dimer_tci_oca_vs_ed`, whose first pseudo-particle
+iteration took 1997 s) showed 86.85% of the self time in
+`tci::interp::lagrange`, the weights of the Lagrange interpolation of
+the propagators between the grid points, and 7.25% in the reader that
+calls it. `lagrange` took the products of `p` factors for each of the
+`p + 1` weights and allocated a `Vec` per call. It now takes one
+product `N` and the closed normalization: the weight of the node `i`
+is `(-1)^(p - i) N / ((x - start - i) i! (p - i)!)`. The unit gate
+`the_lagrange_weights_are_their_definition` compares it with the
+direct products at the degrees 1..24 on the nodes and in between at
+every start of the stencil: bit-identical up to the degree 3, at most
+1.0e-15 for a weight and 1.5e-16 on the sum at the degree 24,
+relative to the weights (which reach 2.1e4 there). The TCI unit group
+passes (75), the default suite of `tests/tci_dimer` passes (31) with
+every printed line identical to the run before the change.
+
+Speed, by alternating runs: the default suite of `tests/tci_dimer`,
+four pairs old/new (ABBA, ABBA): new 35.0-45.6 s, old 47.2-49.6 s, the
+mean 38.0 s against 48.0 s, 1.26x; the first pseudo-particle
+iteration of the three-band gate, three processes side by side: old
+2148.4 s, new 1759.6 s, 1.22x, with `G(0)` identical to the printed
+digits. An allocation-free form was built on top of it (forward and
+backward products instead of the divisions, a table of the inverse
+factorials, a fixed-size array instead of the `Vec`): on the same
+iteration it measured 1814.0 s and on the `ntau = 32` twin 1005.1 s
+against 892.6 s for the kept form, that is no gain, and it was
+reverted. A micro-benchmark of the forms alone explains why: the
+degree of the reader is `min(16, nt, ntau)`, so on a six-step
+real-time grid it is 6, where the old form costs 66.5 ns a call, the
+kept form 44.4 ns and the best allocation-free variant 27.3 ns, and
+the cost of the gate is the number of calls, not the cost of one. At
+the degree 16 the old form costs 447.9 ns and the kept form 127.5 ns.
+
+The same runs gave the scaling of the gate with the imaginary-time
+grid: the first iteration takes 1832 s at `ntau = 64` and 893 s at
+`ntau = 32`, linear in `ntau` to the accuracy of this pair. With the
+interpolation sped up by a fifth and the cost linear in the grid, the
+two three-band TCI(2) equilibrium gates cannot run in an hour at any
+grid that keeps the accuracy; by decision they stay on the default
+`ntau = 64` and are annotated with their hours (3 h 24 min for the
+density-type gate, 6 h 09 min for the full Kanamori one, whose
+iteration costs 1.8x).
+
+### The heavy gates, measured
+
+- `threeband_dimer_tci_oca_vs_ed` ran to completion for the first
+  time and passes: converged after 6 pseudo-particle iterations (the
+  first at 1832 s), 12254 s in release (3 h 24 min), max `|G - G_ed|`
+  `4.32e-4 / 6.33e-4 / 8.59e-4` against the budget `2e-3`, the digits
+  of the native OCA gate `threeband_dimer_oca_vs_ed` (`4.32e-4 /
+  6.33e-4 / 8.59e-4`): the TCI second order reproduces the native OCA
+  on three bands. Its `ntau = 32` twin (not kept) converged after 6
+  iterations in 6455 s with `5.99e-4 / 7.64e-4 / 9.33e-4`.
+- `threeband_kanamori_bz_tci_oca_vs_ed` ran to completion for the
+  first time and passes: converged after 6 pseudo-particle iterations
+  (the first at 3328 s, 1.8x the density-type gate), 22135 s in release
+  (6 h 09 min), max `|G - G_ed|` `2.48e-4 / 3.20e-4 / 6.53e-4` against
+  the budget `1.5e-3`, the digits of the native OCA gate
+  `threeband_kanamori_bz_oca_vs_ed` (`2.481919e-4 / 3.202987e-4 /
+  6.529094e-4`). A first run was cut by its 6 h cap just short of the
+  end.
+- `threeband_dimer_realtime_tci_oca_vs_ed` is not runnable as
+  written: on `nt = 24`, `ntau = 64` (the stationarity and the J-quench
+  leg) one equilibrium iteration of its first leg took 3773 s, the first
+  equilibrium stage was not over after 3 h, and the gate has never
+  completed. By decision it is kept, annotated with that.
+- `kanamori_dimer_realtime_xca4_vs_ed` now runs the Kanamori
+  stationarity leg and the Kanamori J-quench leg alone, on `ntau = 64`
+  (the smallest grid above the `beta * w_max = 50` of the equilibrium
+  engine), through the new `RealtimeChecks::KanamoriStationarityAndQuench`.
+  It ran to completion for the first time and passes, in 13415 s (3 h
+  43 min): the stationarity drift `8.964e-8` (growing from `4.28e-8`
+  over the six steps), the level of the third order, under the `1e-6`
+  gate, and the Kanamori J-quench error `2.706e-6`, where the third
+  order measures `1.7e-5` on `ntau = 96`. The budget of the order is
+  now `1.0e-5`, set from that measurement; the pre-fix `7.0e-2` stood
+  under which the run passed. The time: the stationarity leg 90 min
+  (the equilibrium 22 min, the six start steps 66 min, the propagation
+  2 min); the quench leg 20 min of equilibrium, 70 min of start steps,
+  2 min of propagation and 41 min for the comparison of its four
+  points in the two modes. A first run was cut by its 3 h cap at the
+  first compared point (`1.33e-6`).
+- `currents_dimer_oca_vs_ed` and `currents_dimer_xca2_vs_ed` are
+  registered (3 min each).
+- `scripts/heavy_gates.list` was checked against the built test
+  binaries, not just listed (`scripts/heavy_gates.sh --list` only
+  prints): of its 61 entries every test exists in its target and is
+  ignored, which the script's `--ignored --exact` invocation needs.
+  The check found one numerical gate ignored but never registered, so
+  run by no round: `the_third_order_rings_by_form_s_match_the_grid_rule`
+  (third-order real-time rings by Form S against the rule of the grid),
+  which passes with a worst deviation of `5.511e-7` against its `5e-3`
+  gate in 5.7 s; it is registered now. The other ignored tests outside
+  the list are diagnostics, feasibility measurements and the
+  feasibility tables of `tci_ranks`: the `form_s` tables print their
+  deviations against the nested Gregory integrals without asserting
+  them (their one assert only anchors the nested reference to the
+  frozen self-energy before the tables), so they are not gates.
+
+### Still open
+
+- A reproducible algorithmic speedup of the multi-band order-3/4
+  evaluator (#6), kept pending by decision: the three
+  micro-optimizations tried (a reused scratch buffer, the loop order of
+  the `Z` precomputation, hoisted loop invariants) all measured within
+  the noise and were reverted, and `perf` puts about 75% of the time in
+  `Cut::step` and `integrate` themselves against 3% in allocation, so
+  what is left is a change of the structure of the evaluation, without
+  evidence of its gain. The same holds for the TCI reader beyond the
+  fifth won above.
+- The fourth order of the TCI, refused (see the previous session).

@@ -891,6 +891,92 @@ fn backward_channels_and_the_xca_input_conventions_are_checked() {
     );
 }
 
+/// The `try_*` entries of `ImpuritySolver` on `Solver::Tci` return the
+/// errors of its lines and rings as `Err` instead of panicking.
+#[test]
+fn tci_solver_errors_come_back_through_the_try_entries() {
+    use crate::dmft::set_bwd_from_fwd_mat;
+    use crate::hamilton::LocalHamiltonian;
+    use crate::hilbert::{SectorClass, build};
+    use crate::ppsc::nca::{GfVertex, Hybridization};
+    use crate::solver::{ImpuritySolver, Solver};
+    use kadanoffbaym::types::{Contour, ContourGreen, MATSUBARA, Sign};
+
+    let (nt, ntau, beta, h) = (2usize, 8usize, 4.0f64, 0.05f64);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = LocalHamiltonian::SingleBand {
+        mu: 0.0,
+        u: vec![2.0; nt + 2],
+        eps_up: vec![0.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let contour = Contour::new(nt as i64, ntau as i64, 1, 1, nt as f64 * h, beta);
+    let mut fwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    for m in 0..=ntau {
+        let tau = beta * m as f64 / ntau as f64;
+        fwd.mat.block_mut(m)[0] = Complex::new(-0.1 * (-tau).exp(), 0.0);
+    }
+    let mut bwd = ContourGreen::new(&contour, Sign::Fermi, Complex::ZERO);
+    set_bwd_from_fwd_mat(&mut bwd, &fwd);
+    let ann = hs.flavor(0, 0, false);
+    let cre = hs.flavor(0, 0, true);
+    let forward = Hybridization {
+        delta: &fwd,
+        op_cre_fl: cre,
+        op_ann_fl: ann,
+        fermion: true,
+        backward: false,
+    };
+    let bosonic = || Hybridization {
+        delta: &fwd,
+        op_cre_fl: cre,
+        op_ann_fl: ann,
+        fermion: false,
+        backward: false,
+    };
+    let verts = [GfVertex {
+        op_ann_fl: ann,
+        op_cre_fl: cre,
+    }];
+    let mut solver =
+        ImpuritySolver::with_solver(nt, ntau, beta, h, 2, Solver::Tci, 1, hs, ham);
+    solver.solve_atomic();
+    solver
+        .try_update_sigma(MATSUBARA, &[forward])
+        .expect("a valid Matsubara step through the try entry");
+    let err = solver
+        .try_update_sigma(MATSUBARA, &[bosonic()])
+        .err()
+        .expect("a bosonic pp_ints channel is refused");
+    assert!(
+        err.starts_with("Solver::Tci:") && err.contains("bosonic hybridization channel"),
+        "{err}"
+    );
+    let err = solver
+        .try_update_sigma(0, &[bosonic()])
+        .err()
+        .expect("a bosonic pp_ints channel is refused in real time");
+    assert!(
+        err.starts_with("Solver::Tci:") && err.contains("bosonic hybridization channel"),
+        "{err}"
+    );
+    let err = solver
+        .try_update_sigma(-2, &[])
+        .err()
+        .expect("a step off the contour is refused");
+    assert!(err.contains("not on the real-time axis"), "{err}");
+    let err = solver
+        .try_get_spgf(&verts, -1, &[])
+        .err()
+        .expect("a negative real-time step is refused");
+    assert!(err.contains("not on the real-time axis"), "{err}");
+    let err = solver
+        .try_get_spgf(&verts, 0, &[bosonic()])
+        .err()
+        .expect("a bosonic pp_ints channel is refused by the rings");
+    assert!(err.contains("bosonic hybridization channel"), "{err}");
+}
+
 #[test]
 fn tci_realtime_options_reach_the_rows_and_the_rings() {
     use crate::dmft::set_bwd_from_fwd_mat;
@@ -1009,5 +1095,47 @@ fn tci_realtime_options_reach_the_rows_and_the_rings() {
     assert!(
         diff > 1e-14,
         "the real-time options must reach the rows/rings: {diff:e}"
+    );
+}
+
+/// The fourth order of the TCI is refused by the solver. The factor of
+/// the chains is measured against the XCA engine up to the third order;
+/// beyond what is measured the answer is an error, never a guess. It was
+/// measured on 2026-12-19 and fell short: over fifteen steps of the
+/// greater component the chains stand 0.07 percent from the engine, over
+/// five and six steps 3 to 5 percent, the rule of the grid having no
+/// subdivisions at the fourth order; the lesser component is a nested
+/// sum over the whole contour at every vertex, a billion tuples an entry
+/// on the smallest grid the XCA reference runs on.
+#[test]
+fn the_fourth_order_of_the_tci_is_refused() {
+    use crate::hamilton::LocalHamiltonian;
+    use crate::hilbert::{SectorClass, build};
+    use crate::solver::{ImpuritySolver, Solver};
+
+    let (nt, ntau, beta, h) = (1usize, 4usize, 4.0f64, 0.1f64);
+    let hs = build(1, SectorClass::SpinResolved);
+    let ham = LocalHamiltonian::SingleBand {
+        mu: 0.0,
+        u: vec![2.0; nt + 2],
+        eps_up: vec![0.0; nt + 2],
+        eps_do: vec![0.0; nt + 2],
+    };
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = ImpuritySolver::with_solver(nt, ntau, beta, h, 1, Solver::Tci, 4, hs, ham);
+    }))
+    .unwrap_err();
+    let message = |payload: Box<dyn std::any::Any + Send>| -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else {
+            String::new()
+        }
+    };
+    assert!(
+        message(payload).contains("TCI solver supports the orders 1, 2 and 3"),
+        "the fourth order of the TCI must be refused"
     );
 }

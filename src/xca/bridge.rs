@@ -60,7 +60,7 @@ impl Model {
     /// blocks must be the nQIST sectors.
     pub fn new(hs: &HilbertSpace, ham: &LocalHamiltonian, tstp: i64) -> Result<Model, String> {
         let dim = hs.nh();
-        let n = 2 * hs.norb;
+        let n = hs.nflavor();
         let h_loc = ed::hamiltonian_at(ham, hs, &[], &[], tstp).raw().to_vec();
         // the annihilation operators come first in `hs.ops`
         let mut c_mats = vec![vec![Complex::ZERO; dim * dim]; n];
@@ -78,7 +78,7 @@ impl Model {
         let conserved = hs.sectors.first().map_or(0, |sec| sec.npart.len());
         let classes: Vec<usize> = match conserved {
             1 => vec![0; n],
-            2 => (0..n).map(|a| a / hs.norb).collect(),
+            c if c == hs.spin_deg => (0..n).map(|a| a / hs.norb).collect(),
             _ => {
                 return Err(format!(
                     "{conserved} conserved sector numbers: no flavour classes"
@@ -401,7 +401,7 @@ impl Operator {
         for s in 0..hs.ns() {
             let mut sum: Option<(usize, DenseMat)> = None;
             for (coeff, ops) in terms {
-                if ops.iter().any(|&(mode, _)| mode >= 2 * hs.norb) {
+                if ops.iter().any(|&(mode, _)| mode >= hs.nflavor()) {
                     return Err(format!("operator string {ops:?}: mode out of range"));
                 }
                 let mut m = DenseMat::zeros(hs.sectors[s].dim);
@@ -463,7 +463,7 @@ impl Operator {
     /// The total density of `orb` (both spins).
     pub fn density_of(hs: &HilbertSpace, orb: usize) -> Result<Operator, String> {
         let mut terms = Vec::new();
-        for spin in 0..2 {
+        for spin in 0..hs.spin_deg {
             let mode = spin * hs.norb + orb;
             terms.push((Complex::ONE, vec![(mode, true), (mode, false)]));
         }
@@ -473,7 +473,7 @@ impl Operator {
     /// The total density.
     pub fn density(hs: &HilbertSpace) -> Result<Operator, String> {
         let mut terms = Vec::new();
-        for spin in 0..2 {
+        for spin in 0..hs.spin_deg {
             for orb in 0..hs.norb {
                 let mode = spin * hs.norb + orb;
                 terms.push((Complex::ONE, vec![(mode, true), (mode, false)]));
@@ -484,6 +484,12 @@ impl Operator {
 
     /// The total `S_z = (N_up - N_dn) / 2`.
     pub fn spin_z(hs: &HilbertSpace) -> Result<Operator, String> {
+        if hs.spin_deg != 2 {
+            return Err(format!(
+                "spin_z needs two spin flavours, the space has {}",
+                hs.spin_deg
+            ));
+        }
         let mut terms = Vec::new();
         for orb in 0..hs.norb {
             terms.push((Complex::new(0.5, 0.0), vec![(orb, true), (orb, false)]));
@@ -495,6 +501,12 @@ impl Operator {
 
     /// `S_+ = sum_orb c^dag_orb,up c_orb,dn` (`down`: `S_-`).
     pub fn spin_flip(hs: &HilbertSpace, down: bool) -> Result<Operator, String> {
+        if hs.spin_deg != 2 {
+            return Err(format!(
+                "spin_flip needs two spin flavours, the space has {}",
+                hs.spin_deg
+            ));
+        }
         let mut terms = Vec::new();
         for orb in 0..hs.norb {
             let (up, dn) = (orb, hs.norb + orb);
@@ -551,16 +563,28 @@ impl Operator {
 /// `S_+ S_-` and `n n`; a multi-band model adds `n_a n_b` (orbitals
 /// `a` and `b`). Every entry is `(name, operator at tau, operator at 0)`.
 pub fn default_correlators(hs: &HilbertSpace) -> Result<Vec<(String, Operator, Operator)>, String> {
-    let (sz, n) = (Operator::spin_z(hs)?, Operator::density(hs)?);
-    let mut out = vec![
-        ("Sz-Sz".to_string(), sz.clone(), sz),
-        (
-            "S+-S-".to_string(),
-            Operator::spin_flip(hs, false)?,
-            Operator::spin_flip(hs, true)?,
-        ),
-        ("n-n".to_string(), n.clone(), n),
-    ];
+    let n = Operator::density(hs)?;
+    if hs.spin_deg == 2 {
+        let sz = Operator::spin_z(hs)?;
+        let mut out = vec![
+            ("Sz-Sz".to_string(), sz.clone(), sz),
+            (
+                "S+-S-".to_string(),
+                Operator::spin_flip(hs, false)?,
+                Operator::spin_flip(hs, true)?,
+            ),
+            ("n-n".to_string(), n.clone(), n),
+        ];
+        if hs.norb >= 2 {
+            out.push((
+                "na-nb".to_string(),
+                Operator::density_of(hs, 0)?,
+                Operator::density_of(hs, 1)?,
+            ));
+        }
+        return Ok(out);
+    }
+    let mut out = vec![("n-n".to_string(), n.clone(), n)];
     if hs.norb >= 2 {
         out.push((
             "na-nb".to_string(),

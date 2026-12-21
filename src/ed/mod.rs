@@ -159,7 +159,7 @@ impl EdReference {
         phonon: Option<&PhononSpec>,
     ) -> EdReference {
         let h = joint_hamiltonian(ham, hs_imp, bath, terms, -1, phonon);
-        let nmodes = 2 * hs_imp.norb + bath.len();
+        let nmodes = hs_imp.nflavor() + bath.len();
         let dim = h.size();
         let (evals, evecs) = eigh(&h);
         let emin = evals.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -646,6 +646,14 @@ impl EdEvolution {
         Complex::new(0.0, 1.0) * self.operator_trace(b, n, a, np)
     }
 
+    /// `<X_a(t_n)>` of the tracked even operator `a` at the time `t_n`:
+    /// `Tr[rho0 X_a(t_n)]`, the expectation value of a number-like
+    /// operator along the quench.
+    pub fn expectation(&self, a: usize, n: usize) -> Complex {
+        let x = self.operator_index(a);
+        trace_prod(&self.rho0, &self.o_t[x][n])
+    }
+
     fn one_parity(&self, a: usize, b: usize) {
         let (x, y) = (self.operator_index(a), self.operator_index(b));
         assert!(
@@ -703,6 +711,47 @@ fn impurity_energy(ham: &LocalHamiltonian, hs: &HilbertSpace, psi: u64, tstp: i6
     panic!("ed: impurity pattern {psi:b} not found in any sector");
 }
 
+/// The impurity part of `ham` at `tstp` as one tracked operator of
+/// [`EdEvolution::build_quench_tracking_with_layout`]: the diagonal energy
+/// of every impurity occupation pattern (read off the solver Hamiltonian,
+/// so the reference is convention-identical to the solver) on the
+/// projector of the pattern, `prod_m n_m^b (1 - n_m)^(1 - b)` over the
+/// modes `m` of `hs`, expanded into operator strings. Diagonal energies
+/// only: the off-diagonal elements of the Hamiltonian do not enter.
+pub fn impurity_hamiltonian_terms(
+    ham: &LocalHamiltonian,
+    hs: &HilbertSpace,
+    tstp: i64,
+) -> Vec<Vec<(Complex, Vec<(usize, bool)>)>> {
+    let nmode = hs.nflavor();
+    let mut terms = Vec::new();
+    for pattern in 0..(1u64 << nmode) {
+        let energy = impurity_energy(ham, hs, pattern, tstp);
+        if energy == 0.0 {
+            continue;
+        }
+        let (filled, empty): (Vec<usize>, Vec<usize>) =
+            (0..nmode).partition(|&m| (pattern >> m) & 1 == 1);
+        for selection in 0..(1usize << empty.len()) {
+            let mut ops = Vec::with_capacity(2 * nmode);
+            for &m in &filled {
+                ops.push((m, true));
+                ops.push((m, false));
+            }
+            let mut sign = 1.0;
+            for (k, &m) in empty.iter().enumerate() {
+                if (selection >> k) & 1 == 1 {
+                    ops.push((m, true));
+                    ops.push((m, false));
+                    sign = -sign;
+                }
+            }
+            terms.push((Complex::new(sign * energy, 0.0), ops));
+        }
+    }
+    vec![terms]
+}
+
 fn apply_term(h: &mut DenseMat, lay: &Layout, coeff: Complex, ops: &[(usize, bool)]) {
     for idx in 0..lay.dim() {
         let (f, p) = lay.split(idx);
@@ -757,7 +806,7 @@ fn joint_hamiltonian(
     tstp: i64,
     phonon: Option<&PhononSpec>,
 ) -> DenseMat {
-    let imp_modes = 2 * hs_imp.norb;
+    let imp_modes = hs_imp.nflavor();
     let lay = Layout::new(imp_modes + bath.len(), phonon.map_or(1, |p| p.nph));
     let dim = lay.dim();
     let mut h = DenseMat::zeros(dim);

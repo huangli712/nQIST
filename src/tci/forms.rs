@@ -12,7 +12,7 @@ use kadanoffbaym::complex::Complex;
 
 use super::contour::Branch;
 use super::interp::Site;
-use super::options::{PivotSearch, TciError, TciOptions, Termination};
+use super::options::{TciError, TciOptions, Termination};
 use super::tt::TensorTrain;
 use super::{Fit, Rng};
 
@@ -179,21 +179,22 @@ impl Chain {
 }
 
 /// The options of an integral on the unit cube.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormOptions {
     /// The Gauss-Legendre nodes per coordinate.
     pub sites: usize,
-    /// The tolerance of the interpolation, relative to the mean absolute
-    /// value of the integrand on a sample of the cube: the scale of an
-    /// integral, where a tolerance relative to the largest value would
-    /// leave the bulk of a peaked integrand below the tolerance.
-    pub tolerance: f64,
-    /// The search for the pivots of the interpolation.
-    pub search: PivotSearch,
     /// The index tuples of the random check of the interpolation, away
     /// from its pivots.
     pub checks: usize,
-    /// The seed of the random numbers of the sample and of the check.
-    pub seed: u64,
+}
+
+impl FormOptions {
+    /// The defaults of the solver: 32 Gauss-Legendre nodes per
+    /// coordinate and 200 random check tuples.
+    pub const DEFAULT: Self = Self {
+        sites: 32,
+        checks: 200,
+    };
 }
 
 /// An integral on the unit cube and what its interpolation cost.
@@ -256,6 +257,7 @@ pub fn integrate(
     chain: &Chain,
     integrand: &dyn Fn(&[Site]) -> Complex,
     options: &FormOptions,
+    fit: &TciOptions,
 ) -> Result<Option<Integral>, TciError> {
     let (nodes, gauss) =
         gauss_legendre(NonZeroUsize::new(options.sites).ok_or(TciError::EmptyDimension { at: 0 })?);
@@ -265,7 +267,7 @@ pub fn integrate(
         let u: Vec<f64> = index.iter().map(|&k| nodes[k]).collect();
         integrand(&chain.sites(&u))
     };
-    let mut rng = Rng::new(options.seed);
+    let mut rng = Rng::new(fit.seed);
     let mut total = 0.0f64;
     for _ in 0..SAMPLE {
         total += size(at(&draw(&mut rng, coordinates, options.sites)));
@@ -275,9 +277,12 @@ pub fn integrate(
         return Ok(None);
     }
     let settings = TciOptions {
-        tolerance: options.tolerance * scale,
-        search: options.search,
-        ..TciOptions::default()
+        tolerance: fit.tolerance * scale,
+        max_rank: fit.max_rank,
+        max_sweeps: fit.max_sweeps,
+        search: fit.search,
+        rook_sweeps: fit.rook_sweeps,
+        seed: fit.seed,
     };
     let dimensions = vec![options.sites; coordinates];
     let mut fit = Fit::new(&at, &dimensions)?;
